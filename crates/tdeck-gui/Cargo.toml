@@ -10,11 +10,17 @@ description = "imgui-rs frontend for TermuxDeck (Wayland / X11 sessions)"
 
 [features]
 default = []
-sdl2 = ["dep:sdl2", "dep:imgui-sdl2-support"]
+sdl2 = [
+    "dep:sdl2",
+    "dep:imgui-sdl2-support",
+    "dep:imgui-glow-renderer",
+    "dep:glow",
+]
 
 [dependencies]
 tdeck-core.workspace = true
 imgui.workspace = true
+thiserror.workspace = true
 
 [dependencies.sdl2]
 version = "0.37"
@@ -23,3 +29,14 @@ optional = true
 [dependencies.imgui-sdl2-support]
 version = "0.13"
 optional = true
+
+[dependencies.imgui-glow-renderer]
+version = "0.13"
+optional = true
+
+[dependencies.glow]
+version = "0.14"
+optional = true
+
+[dev-dependencies]
+tempfile = "3"
