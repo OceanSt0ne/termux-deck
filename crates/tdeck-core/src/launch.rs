@@ -20,6 +20,7 @@ use crate::models::{ContainerInfo, DxvkProfile, GameConfig};
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners::{self, WineRuntime};
 use crate::session::{SessionInfo, SessionMode};
+use crate::tweaks::ServicesMode;
 use crate::x11::X11Session;
 
 /// All inputs needed to build one Wine command line.
@@ -116,7 +117,15 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
     args.extend(wine_args);
 
     let display = display_for(spec.session, spec.display);
-    let tweak_env = spec.game.tweaks.environment();
+    let mut tweaks = spec.game.tweaks.clone();
+    if let Some(mode) = &spec.container.services_mode {
+        tweaks.services_mode = if mode.eq_ignore_ascii_case("essential") {
+            ServicesMode::Essential
+        } else {
+            ServicesMode::Full
+        };
+    }
+    let tweak_env = tweaks.environment();
     let child_env = env::build(&EnvironmentSpec {
         prefix: spec.prefix,
         container: &spec.container.path,
@@ -318,7 +327,7 @@ pub fn launch_game(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::containers::create_container;
+    use crate::containers::{create_container, load_container, set_services_mode};
     use crate::models::{DriverProfile, GameConfig, WineArch};
 
     fn fixture(tmp: &Path) -> (GameConfig, ContainerInfo, PreparedDriver, WineRuntime) {
@@ -459,6 +468,52 @@ mod tests {
         s.dxvk = Some(&dxvk);
         let plan = build_plan(&s).unwrap();
         assert_eq!(plan.env["WINEDLLOVERRIDES"], crate::env::DXVK_DLL_OVERRIDES);
+    }
+
+    #[test]
+    fn container_services_mode_overrides_game_tweaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let (game, _container, driver, runtime) = fixture(tmp.path());
+        let services = ["plugplay=d", "spooler=d", "wuauserv=d"];
+
+        set_services_mode(&paths, "witcher", "essential").unwrap();
+        let container = load_container(&paths, "witcher").unwrap();
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        let overrides = plan.env.get("WINEDLLOVERRIDES").expect("service overrides");
+        for entry in services {
+            assert!(
+                overrides.split(';').any(|part| part == entry),
+                "missing {entry} in {overrides}"
+            );
+        }
+
+        set_services_mode(&paths, "witcher", "full").unwrap();
+        let container = load_container(&paths, "witcher").unwrap();
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        let overrides = plan.env.get("WINEDLLOVERRIDES").map(String::as_str).unwrap_or("");
+        for entry in services {
+            assert!(
+                !overrides.split(';').any(|part| part == entry),
+                "unexpected {entry} in {overrides}"
+            );
+        }
     }
 
     #[test]

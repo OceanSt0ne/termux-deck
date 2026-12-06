@@ -19,6 +19,12 @@ use crate::util::{
 /// Metadata file written at the root of every container.
 pub const META_FILE: &str = ".tdeck-container.toml";
 
+/// Android storage locations mapped into a new container when present.
+const ANDROID_DRIVE_MAPS: [(&str, &str); 2] = [
+    ("d", "/sdcard/Download"),
+    ("e", "/sdcard/Games"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ContainerMeta {
     #[serde(default)]
@@ -62,9 +68,8 @@ pub fn create_container(
             .map_err(|e| Error::io(format!("create {}", path.join("drive_c/windows/syswow64").display()), e))?;
     }
     ensure_symlink(Path::new("../drive_c"), &path.join("dosdevices/c:"))?;
-    ensure_symlink(Path::new("../drive_c"), &path.join("dosdevices/d:"))?;
 
-    let meta = ContainerMeta {
+    let mut meta = ContainerMeta {
         arch,
         wine_version: None,
         created_at: now_unix(),
@@ -72,8 +77,42 @@ pub fn create_container(
         services_mode: None,
         drive_maps: Vec::new(),
     };
+    link_auto_drives(&path, &auto_drive_candidates(), &mut meta);
     write_meta(&path, &meta)?;
     load_container(paths, name)
+}
+
+/// Host directories that exist and should be mapped into a fresh container.
+fn auto_drive_candidates() -> Vec<(&'static str, PathBuf)> {
+    // Unit tests must not depend on the host's `/sdcard` contents.
+    if cfg!(test) {
+        return Vec::new();
+    }
+    ANDROID_DRIVE_MAPS
+        .iter()
+        .map(|(letter, target)| (*letter, PathBuf::from(target)))
+        .filter(|(_, target)| target.is_dir())
+        .collect()
+}
+
+/// Best-effort links for existing host directories; absent targets are skipped.
+fn link_auto_drives(path: &Path, candidates: &[(&str, PathBuf)], meta: &mut ContainerMeta) {
+    for (letter, target) in candidates {
+        if !target.is_dir() {
+            continue;
+        }
+        let link = path.join("dosdevices").join(format!("{letter}:"));
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        if ensure_symlink(target, &link).is_ok() {
+            meta.drive_maps.push(DriveMap {
+                letter: (*letter).to_string(),
+                target: target.display().to_string(),
+            });
+        }
+    }
+    meta.drive_maps.sort_by(|a, b| a.letter.cmp(&b.letter));
 }
 
 fn write_meta(path: &Path, meta: &ContainerMeta) -> Result<()> {
@@ -241,25 +280,14 @@ pub fn set_services_mode(paths: &DeckPaths, name: &str, mode: &str) -> Result<()
     write_meta(&info.path, &meta)
 }
 
-/// Map a new drive letter to an absolute host path.
+/// Map a drive letter to an absolute host path, replacing any existing map.
 pub fn add_drive_map(
     paths: &DeckPaths,
     name: &str,
     letter: &str,
     target: &Path,
 ) -> Result<()> {
-    let letter = validate_drive_letter(letter)?;
-    validate_drive_target(target)?;
-    let info = load_container(paths, name)?;
-    let link = drive_link(&info, &letter);
-    if link.symlink_metadata().is_ok() {
-        return Err(Error::Container(format!(
-            "drive '{}:' is already mapped in container '{name}'",
-            letter.to_ascii_uppercase()
-        )));
-    }
-    ensure_symlink(target, &link)?;
-    store_drive_map(&info, &letter, target)
+    set_drive_map(paths, name, letter, target)
 }
 
 /// Remove a drive mapping and its symlink; the host target is untouched.
@@ -323,7 +351,7 @@ fn validate_drive_letter(letter: &str) -> Result<String> {
         )));
     }
     let lower = ch.to_ascii_lowercase();
-    if matches!(lower, 'c' | 'd') {
+    if lower == 'c' {
         return Err(Error::InvalidConfig(format!(
             "drive letter '{letter}' is reserved by the prefix"
         )));
@@ -657,6 +685,60 @@ mod tests {
         let loaded = load_container(&paths, "prefix").unwrap();
         assert_eq!(loaded.drive_maps.len(), 1);
         assert_eq!(loaded.drive_maps[0].target, second.display().to_string());
+    }
+
+    #[test]
+    fn drive_d_can_be_mapped_and_repointed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "prefix", WineArch::Win64).unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        add_drive_map(&paths, "prefix", "d", &first).unwrap();
+        assert_eq!(
+            fs::read_link(info.path.join("dosdevices/d:")).unwrap(),
+            first
+        );
+
+        // `add_drive_map` replaces an existing link instead of failing.
+        add_drive_map(&paths, "prefix", "D", &second).unwrap();
+        assert_eq!(
+            fs::read_link(info.path.join("dosdevices/d:")).unwrap(),
+            second
+        );
+        let loaded = load_container(&paths, "prefix").unwrap();
+        assert_eq!(loaded.drive_maps.len(), 1);
+        assert_eq!(loaded.drive_maps[0].letter, "d");
+        assert_eq!(loaded.drive_maps[0].target, second.display().to_string());
+    }
+
+    #[test]
+    fn auto_drive_links_only_existing_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "auto", WineArch::Win64).unwrap();
+        let download = tmp.path().join("Download");
+        let missing = tmp.path().join("Games");
+        fs::create_dir_all(&download).unwrap();
+
+        let mut meta = read_or_new_meta(&info);
+        link_auto_drives(
+            &info.path,
+            &[("d", download.clone()), ("e", missing)],
+            &mut meta,
+        );
+
+        assert_eq!(
+            fs::read_link(info.path.join("dosdevices/d:")).unwrap(),
+            download
+        );
+        assert!(info.path.join("dosdevices/e:").symlink_metadata().is_err());
+        assert_eq!(meta.drive_maps.len(), 1);
+        assert_eq!(meta.drive_maps[0].letter, "d");
+        assert_eq!(meta.drive_maps[0].target, download.display().to_string());
     }
 
     #[test]
