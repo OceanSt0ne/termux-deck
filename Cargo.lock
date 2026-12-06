@@ -894,6 +894,7 @@ dependencies = [
  "tdeck-core",
  "tdeck-gui",
  "tdeck-tui",
+ "tempfile",
 ]
 
 [[package]]

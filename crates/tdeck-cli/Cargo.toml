@@ -12,9 +12,16 @@ description = "The tdeck binary: environment-aware launcher frontend"
 name = "tdeck"
 path = "src/main.rs"
 
+[features]
+default = []
+sdl2 = ["tdeck-gui/sdl2"]
+
 [dependencies]
 tdeck-core.workspace = true
 tdeck-gui.workspace = true
 tdeck-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
