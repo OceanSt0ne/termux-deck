@@ -13,7 +13,7 @@ name = "tdeck"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["sdl2"]
 sdl2 = ["tdeck-gui/sdl2"]
 
 [dependencies]

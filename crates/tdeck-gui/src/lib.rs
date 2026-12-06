@@ -17,7 +17,7 @@ mod ui;
 #[cfg(feature = "sdl2")]
 mod backend_sdl2;
 
-pub use state::GuiState;
+pub use state::{FormKind, FormState, GuiState, GuiTab};
 pub use ui::draw;
 
 use tdeck_core::{DeckPaths, Error as CoreError};
@@ -83,8 +83,26 @@ mod tests {
     fn ui_frame_renders_without_a_window() {
         let (_tmp, mut state) = state_with_games(&["demo"]);
         let mut context = imgui::Context::create();
-        context.io_mut().display_size = [1200.0, 800.0];
         context.fonts().build_rgba32_texture();
+
+        for tab in [
+            GuiTab::Library,
+            GuiTab::Containers,
+            GuiTab::Drivers,
+            GuiTab::Hub,
+        ] {
+            state.set_tab(tab);
+            context.io_mut().display_size = [1200.0, 800.0];
+            {
+                let ui = context.frame();
+                draw(&ui, &mut state);
+            }
+            let _draw_data = context.render();
+        }
+
+        state.set_tab(GuiTab::Library);
+        state.open_modal(FormKind::AddGame);
+        context.io_mut().display_size = [1200.0, 800.0];
         {
             let ui = context.frame();
             draw(&ui, &mut state);
