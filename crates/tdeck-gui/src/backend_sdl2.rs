@@ -93,6 +93,8 @@ pub fn run(paths: DeckPaths) -> Result<()> {
             break;
         }
 
+        state.poll_launch();
+
         platform.prepare_frame(&mut imgui, &window, &event_pump);
         {
             let ui = imgui.frame();
