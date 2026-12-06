@@ -4,11 +4,11 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap,
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap,
 };
 use ratatui::Frame;
 
-use crate::app::{App, Tab};
+use crate::app::{App, Form, Tab};
 
 const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
@@ -37,6 +37,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Tab::Logs => draw_logs(frame, rows[2], app),
     }
     draw_footer(frame, rows[3], app);
+
+    if let Some(form) = &app.modal {
+        draw_modal(frame, area, form);
+    }
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -297,11 +301,18 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let status = if app.status.is_empty() {
-        Line::from(Span::styled(
-            "ready",
-            Style::default().fg(DIM),
-        ))
+    let status = if app.task_busy {
+        Line::from(vec![
+            Span::styled("task: ", Style::default().fg(ACCENT)),
+            Span::styled(
+                app.task_label.clone().unwrap_or_else(|| "running".to_string()),
+                Style::default().fg(Color::White),
+            ),
+            Span::raw("  "),
+            Span::styled(app.status.clone(), Style::default().fg(WARN)),
+        ])
+    } else if app.status.is_empty() {
+        Line::from(Span::styled("ready", Style::default().fg(DIM)))
     } else {
         Line::from(Span::styled(
             app.status.clone(),
@@ -311,6 +322,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let keys = Line::from(vec![
         Span::styled("↑↓", Style::default().fg(ACCENT)),
         Span::raw(" select  "),
+        Span::styled("a", Style::default().fg(ACCENT)),
+        Span::raw(" add  "),
+        Span::styled("n", Style::default().fg(ACCENT)),
+        Span::raw(" container  "),
+        Span::styled("i", Style::default().fg(ACCENT)),
+        Span::raw(" import  "),
+        Span::styled("m", Style::default().fg(ACCENT)),
+        Span::raw(" hub  "),
+        Span::styled("e", Style::default().fg(ACCENT)),
+        Span::raw(" edit  "),
         Span::styled("d/c", Style::default().fg(ACCENT)),
         Span::raw(" driver/container  "),
         Span::styled("Tab", Style::default().fg(ACCENT)),
@@ -321,4 +342,79 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Span::raw(" quit"),
     ]);
     frame.render_widget(Paragraph::new(vec![status, keys]), area);
+}
+
+fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
+    let width = ((area.width as u32 * 64) / 100)
+        .max(24)
+        .min(area.width as u32) as u16;
+    let height = ((area.height as u32 * 55) / 100)
+        .max(7)
+        .min(area.height as u32) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal_area = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            format!(" {} ", form.title),
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, field) in form.fields.iter().enumerate() {
+        let active = index == form.active;
+        let value_style = if active {
+            Style::default()
+                .bg(Color::Rgb(20, 55, 70))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let label_style = if active {
+            value_style
+        } else {
+            Style::default().fg(DIM)
+        };
+        let mut value = field.value.clone();
+        if active {
+            value.push('▌');
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<14}", format!("{}:", field.label)), label_style),
+            Span::styled(value, value_style),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        form.hint.clone(),
+        Style::default().fg(WARN),
+    )));
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }

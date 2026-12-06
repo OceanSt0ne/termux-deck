@@ -1,14 +1,21 @@
 //! Mutable state of the terminal launcher.
 
+use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use tdeck_core::config::{load_games_report, save_game};
-use tdeck_core::containers::scan_containers;
+use crossterm::event::{KeyCode, KeyEvent};
+use tdeck_core::config::{load_games_report, save_game, save_game_profile};
+use tdeck_core::containers::{create_container, scan_containers};
+use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
+use tdeck_core::dxvk::scan_dxvk;
+use tdeck_core::hub::{builtin_sources, HubClient, HubKind, HubSource};
 use tdeck_core::launch::launch_game;
 use tdeck_core::session::{detect, SessionInfo};
-use tdeck_core::{DeckPaths, DriverProfile, GameConfig, Result};
+use tdeck_core::{
+    DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, WineArch,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -39,6 +46,57 @@ pub enum LaunchEvent {
     Finished(std::result::Result<ExitStatus, String>),
 }
 
+/// Which wizard an open [`Form`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    AddGame,
+    NewContainer,
+    Import,
+    Hub,
+    EditGame,
+}
+
+/// One editable line in a modal form.
+#[derive(Debug, Clone)]
+pub struct FormField {
+    pub label: String,
+    pub value: String,
+    pub hint: String,
+}
+
+/// An open modal wizard.
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub kind: FormKind,
+    pub title: String,
+    pub fields: Vec<FormField>,
+    pub active: usize,
+    pub hint: String,
+    pub error: Option<String>,
+}
+
+impl Form {
+    fn value(&self, index: usize) -> String {
+        self.fields
+            .get(index)
+            .map(|field| field.value.trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// Messages from a background maintenance task.
+#[derive(Debug)]
+enum TaskEvent {
+    Log(String),
+    Done(std::result::Result<String, String>),
+}
+
+/// Where a Remote Hub submission should be resolved from.
+enum HubChoice {
+    Source(HubSource),
+    Url(String),
+}
+
 pub struct App {
     pub paths: DeckPaths,
     pub session: SessionInfo,
@@ -46,6 +104,7 @@ pub struct App {
     pub selected: usize,
     pub drivers: Vec<DriverProfile>,
     pub containers: Vec<tdeck_core::ContainerInfo>,
+    pub dxvk: Vec<DxvkProfile>,
     pub tab: Tab,
     pub should_quit: bool,
     pub log: Vec<String>,
@@ -53,27 +112,35 @@ pub struct App {
     pub status: String,
     pub launching: bool,
     launch_rx: Option<Receiver<LaunchEvent>>,
+    pub modal: Option<Form>,
+    pub task_busy: bool,
+    pub task_label: Option<String>,
+    task_rx: Option<Receiver<TaskEvent>>,
 }
 
 impl App {
     pub fn new(paths: DeckPaths) -> Result<Self> {
-        paths.ensure_layout()?;
+        let bootstrap = tdeck_core::auto_bootstrap(&paths)?;
         let session = detect();
         let (games, errors) = load_games_report(&paths.games_dir());
         let drivers = scan_drivers(&paths.drivers_dir());
         let containers = scan_containers(&paths, &games);
+        let dxvk = scan_dxvk(&paths.dxvk_dir());
 
         let mut log = vec![format!(
             "TermuxDeck {} — session: {}",
             tdeck_core::VERSION,
             session.mode
         )];
+        if bootstrap.created_container {
+            log.push("created the default container".to_string());
+        }
         for (path, err) in &errors {
             log.push(format!("profile error in {}: {err}", path.display()));
         }
         if games.is_empty() {
             log.push(format!(
-                "no games in {}; drop a .toml profile there",
+                "no games in {}; press 'a' to add one",
                 paths.games_dir().display()
             ));
         }
@@ -85,6 +152,7 @@ impl App {
             selected: 0,
             drivers,
             containers,
+            dxvk,
             tab: Tab::Library,
             should_quit: false,
             log,
@@ -95,6 +163,10 @@ impl App {
             status: String::new(),
             launching: false,
             launch_rx: None,
+            modal: None,
+            task_busy: false,
+            task_label: None,
+            task_rx: None,
         };
         app.clamp_selection();
         Ok(app)
@@ -161,6 +233,8 @@ impl App {
 
     /// Drain worker messages. Call once per UI tick.
     pub fn poll_launch(&mut self) {
+        self.poll_tasks();
+
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = self.launch_rx.as_ref() {
@@ -215,7 +289,7 @@ impl App {
             return;
         };
         if self.drivers.is_empty() {
-            self.status = "no drivers imported yet (tdeck import-driver)".to_string();
+            self.status = "no drivers imported yet (press 'i' to import)".to_string();
             return;
         }
         let current = game.driver.clone();
@@ -229,7 +303,7 @@ impl App {
             return;
         };
         if self.containers.is_empty() {
-            self.status = "no containers yet (tdeck init creates 'default')".to_string();
+            self.status = "no containers yet (press 'n' to create one)".to_string();
             return;
         }
         let current = game.container.clone();
@@ -281,6 +355,421 @@ impl App {
         }
     }
 
+    // ── modals ──────────────────────────────────────────────────────────────
+
+    pub fn modal_open(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    pub fn close_modal(&mut self) {
+        self.modal = None;
+    }
+
+    /// Build the defaults for one of the wizards.
+    pub fn open_modal(&mut self, kind: FormKind) {
+        let form = match kind {
+            FormKind::AddGame => Form {
+                kind,
+                title: "Add Game".to_string(),
+                fields: vec![
+                    field("Title", "", "display name"),
+                    field("Executable", "", "C:/Games/game.exe"),
+                    field("Container", "default", "Wine prefix"),
+                    field("Driver", "system", "system or imported driver"),
+                    field("Resolution", "1280x720", "WIDTHxHEIGHT"),
+                ],
+                active: 0,
+                hint: "Tab next · Enter save · Esc cancel".to_string(),
+                error: None,
+            },
+            FormKind::NewContainer => Form {
+                kind,
+                title: "New Container".to_string(),
+                fields: vec![
+                    field("Name", "", "letters, digits, '-' or '_'"),
+                    field("Arch", "win64", "win32 or win64"),
+                ],
+                active: 0,
+                hint: "Tab next · Enter create · Esc cancel".to_string(),
+                error: None,
+            },
+            FormKind::Import => Form {
+                kind,
+                title: "Import Components".to_string(),
+                fields: vec![field(
+                    "Path",
+                    "",
+                    "empty = scan /sdcard, ~, $PREFIX",
+                )],
+                active: 0,
+                hint: "Tab next · Enter import · Esc cancel".to_string(),
+                error: None,
+            },
+            FormKind::Hub => Form {
+                kind,
+                title: "Remote Hub".to_string(),
+                fields: vec![
+                    field("Source", "", "name, owner/repo or URL"),
+                    field("Kind", "driver", "driver|runner|dxvk"),
+                ],
+                active: 0,
+                hint: "Tab next · Enter download · Esc cancel".to_string(),
+                error: None,
+            },
+            FormKind::EditGame => {
+                let Some(game) = self.selected_game() else {
+                    self.status = "nothing to edit".to_string();
+                    return;
+                };
+                let title = format!("Edit Game — {}", game.title);
+                let resolution = game.resolution.clone();
+                let args = game.args.join(" ");
+                let env = game
+                    .env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                Form {
+                    kind,
+                    title,
+                    fields: vec![
+                        field("Resolution", &resolution, "WIDTHxHEIGHT"),
+                        field("Args", &args, "space separated"),
+                        field("Env", &env, "KEY=VALUE;KEY=VALUE"),
+                    ],
+                    active: 0,
+                    hint: "Tab next · Enter save · Esc cancel".to_string(),
+                    error: None,
+                }
+            }
+        };
+        self.modal = Some(form);
+    }
+
+    /// Route one key press while a modal is open.
+    pub fn handle_modal_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.close_modal();
+                return;
+            }
+            KeyCode::Enter => {
+                self.submit_modal();
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(form) = self.modal.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => {
+                if !form.fields.is_empty() {
+                    form.active = (form.active + 1) % form.fields.len();
+                    form.error = None;
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if !form.fields.is_empty() {
+                    form.active = (form.active + form.fields.len() - 1) % form.fields.len();
+                    form.error = None;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(active) = form.fields.get_mut(form.active) {
+                    active.value.pop();
+                    form.error = None;
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(active) = form.fields.get_mut(form.active) {
+                    active.value.push(c);
+                    form.error = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validate and apply the open modal.
+    pub fn submit_modal(&mut self) {
+        let Some(form) = self.modal.take() else {
+            return;
+        };
+        match form.kind {
+            FormKind::AddGame => self.submit_add_game(form),
+            FormKind::NewContainer => self.submit_new_container(form),
+            FormKind::Import => self.submit_import(form),
+            FormKind::Hub => self.submit_hub(form),
+            FormKind::EditGame => self.submit_edit_game(form),
+        }
+    }
+
+    fn submit_add_game(&mut self, form: Form) {
+        let title = form.value(0);
+        let executable = form.value(1);
+        let container = value_or(&form.value(2), "default");
+        let driver = value_or(&form.value(3), "system");
+        let resolution = value_or(&form.value(4), "1280x720");
+
+        if title.is_empty() {
+            return self.fail_form(form, "title is required");
+        }
+        if executable.is_empty() {
+            return self.fail_form(form, "executable is required");
+        }
+
+        let id = unique_game_id(&self.paths.games_dir(), &title);
+        let mut game = GameConfig::sample(&id);
+        game.title = title.clone();
+        game.executable = executable;
+        game.container = container;
+        game.driver = driver;
+        game.resolution = resolution;
+
+        let path = match save_game_profile(&self.paths.games_dir(), &game) {
+            Ok(path) => path,
+            Err(err) => return self.fail_form(form, err.to_string()),
+        };
+        self.reload_games();
+        self.status = format!("added {title}");
+        self.push_log(format!("saved profile {}", path.display()));
+    }
+
+    fn submit_new_container(&mut self, form: Form) {
+        let name = form.value(0);
+        let arch_text = form.value(1);
+        if name.is_empty() {
+            return self.fail_form(form, "container name is required");
+        }
+        let arch = match arch_text.to_ascii_lowercase().as_str() {
+            "" | "win64" => WineArch::Win64,
+            "win32" => WineArch::Win32,
+            other => {
+                return self.fail_form(
+                    form,
+                    format!("arch must be win32 or win64, got '{other}'"),
+                )
+            }
+        };
+        match create_container(&self.paths, &name, arch) {
+            Ok(_) => {
+                self.containers = scan_containers(&self.paths, &self.games);
+                self.status = format!("container {name} ready");
+                self.push_log(format!("container {name} ready ({})", arch.as_str()));
+            }
+            Err(err) => return self.fail_form(form, err.to_string()),
+        }
+    }
+
+    fn submit_import(&mut self, form: Form) {
+        let path_text = form.value(0);
+        let paths = self.paths.clone();
+        self.spawn_task("import".to_string(), move |log| {
+            if path_text.is_empty() {
+                let report = auto_discover(&paths).map_err(|e| e.to_string())?;
+                for item in &report.items {
+                    log(&item.message);
+                }
+                for error in &report.errors {
+                    log(&format!("import error: {error}"));
+                }
+                let imported = report.items.iter().filter(|item| item.imported).count();
+                let skipped = report.items.len() - imported;
+                Ok(format!(
+                    "import: {imported} imported, {skipped} already present, {} errors",
+                    report.errors.len()
+                ))
+            } else {
+                let item = import_path(&paths, Path::new(&path_text), None)
+                    .map_err(|e| e.to_string())?;
+                log(&item.message);
+                Ok(format!("import: {}", item.message))
+            }
+        });
+    }
+
+    fn submit_hub(&mut self, form: Form) {
+        let source = form.value(0);
+        let kind_text = form.value(1);
+        if source.is_empty() {
+            return self.fail_form(form, "source is required");
+        }
+        let kind = match parse_hub_kind(&kind_text) {
+            Some(kind) => kind,
+            None => {
+                return self.fail_form(
+                    form,
+                    format!("kind must be driver, runner or dxvk, got '{kind_text}'"),
+                )
+            }
+        };
+        let choice = match hub_choice(&source, kind) {
+            Ok(choice) => choice,
+            Err(err) => return self.fail_form(form, err),
+        };
+        let paths = self.paths.clone();
+        let label = format!("hub {}", hub_kind_name(kind));
+        self.spawn_task(label, move |log| {
+            let client = HubClient::new(&paths);
+            let installed = match choice {
+                HubChoice::Source(source) => client.download_source(&source, log),
+                HubChoice::Url(url) => client.download_url(&url, None, Some(kind), log),
+            }
+            .map_err(|e| e.to_string())?;
+            let message = format!(
+                "hub: installed {} '{}'",
+                hub_kind_name(installed.kind),
+                installed.name
+            );
+            log(&message);
+            Ok(message)
+        });
+    }
+
+    fn submit_edit_game(&mut self, form: Form) {
+        let Some(current) = self.selected_game().cloned() else {
+            return self.fail_form(form, "no game selected");
+        };
+        let resolution = form.value(0);
+        let args = form.value(1);
+        let env = form.value(2);
+
+        let mut game = current;
+        if !resolution.is_empty() {
+            game.resolution = resolution;
+        }
+        game.args = args.split_whitespace().map(str::to_string).collect();
+        game.env.clear();
+        for part in env.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = part.split_once('=') else {
+                return self.fail_form(
+                    form,
+                    format!("environment must be KEY=VALUE, got '{part}'"),
+                );
+            };
+            game.env.insert(key.trim().to_string(), value.trim().to_string());
+        }
+
+        let title = game.title.clone();
+        let path = match save_game_profile(&self.paths.games_dir(), &game) {
+            Ok(path) => path,
+            Err(err) => return self.fail_form(form, err.to_string()),
+        };
+        self.reload_games();
+        self.status = format!("updated {title}");
+        self.push_log(format!("saved profile {}", path.display()));
+    }
+
+    fn fail_form(&mut self, mut form: Form, message: impl Into<String>) {
+        form.error = Some(message.into());
+        self.modal = Some(form);
+    }
+
+    // ── background maintenance ──────────────────────────────────────────────
+
+    fn spawn_task<F>(&mut self, label: String, work: F)
+    where
+        F: FnOnce(&mut dyn FnMut(&str)) -> std::result::Result<String, String>
+            + Send
+            + 'static,
+    {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let log_tx = tx.clone();
+        self.close_modal();
+        self.task_busy = true;
+        self.task_label = Some(label.clone());
+        self.task_rx = Some(rx);
+        self.status = format!("{label} started");
+        self.push_log(format!("task started: {label}"));
+
+        std::thread::spawn(move || {
+            let mut log = move |line: &str| {
+                let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            let result = work(&mut log);
+            let _ = tx.send(TaskEvent::Done(result));
+        });
+    }
+
+    /// Drain background maintenance messages.
+    pub fn poll_tasks(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.task_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut finished = false;
+        for event in events {
+            match event {
+                TaskEvent::Log(line) => self.push_log(line),
+                TaskEvent::Done(result) => {
+                    finished = true;
+                    self.task_busy = false;
+                    self.task_label = None;
+                    match result {
+                        Ok(message) => {
+                            self.push_log(message.clone());
+                            self.status = message;
+                        }
+                        Err(err) => {
+                            self.status = "task failed — see Logs".to_string();
+                            self.push_log(format!("task failed: {err}"));
+                        }
+                    }
+                    self.refresh_components();
+                }
+            }
+        }
+
+        if finished || disconnected {
+            self.task_rx = None;
+            if disconnected && !finished {
+                self.task_busy = false;
+                self.task_label = None;
+                self.push_log("task worker stopped unexpectedly".to_string());
+            }
+        }
+    }
+
+    fn refresh_components(&mut self) {
+        self.drivers = scan_drivers(&self.paths.drivers_dir());
+        self.containers = scan_containers(&self.paths, &self.games);
+        self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
+    }
+
+    fn reload_games(&mut self) {
+        let (games, errors) = load_games_report(&self.paths.games_dir());
+        self.games = games;
+        self.errors = errors
+            .iter()
+            .map(|(path, err)| format!("{}: {err}", path.display()))
+            .collect();
+        self.containers = scan_containers(&self.paths, &self.games);
+        self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
+        self.clamp_selection();
+    }
+
     pub fn log(&mut self, line: impl Into<String>) {
         self.push_log(line.into());
     }
@@ -301,6 +790,98 @@ impl App {
     }
 }
 
+fn field(label: &str, value: &str, hint: &str) -> FormField {
+    FormField {
+        label: label.to_string(),
+        value: value.to_string(),
+        hint: hint.to_string(),
+    }
+}
+
+fn value_or(value: &str, fallback: &str) -> String {
+    if value.is_empty() {
+        fallback.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn safe_game_id(title: &str) -> String {
+    let mut id = String::new();
+    for ch in title.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            id.push(ch);
+        } else {
+            id.push('-');
+        }
+    }
+    let id = id.trim_matches('-').to_string();
+    let id: String = id.chars().take(48).collect();
+    if id.is_empty() {
+        "game".to_string()
+    } else {
+        id
+    }
+}
+
+fn unique_game_id(games_dir: &Path, title: &str) -> String {
+    let base = safe_game_id(title);
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while games_dir.join(format!("{candidate}.toml")).exists() {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+fn parse_hub_kind(value: &str) -> Option<HubKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "driver" => Some(HubKind::Driver),
+        "runner" => Some(HubKind::Runner),
+        "dxvk" => Some(HubKind::Dxvk),
+        _ => None,
+    }
+}
+
+fn hub_kind_name(kind: HubKind) -> &'static str {
+    match kind {
+        HubKind::Driver => "driver",
+        HubKind::Runner => "runner",
+        HubKind::Dxvk => "dxvk",
+    }
+}
+
+fn hub_choice(source: &str, kind: HubKind) -> std::result::Result<HubChoice, String> {
+    if let Some(builtin) = builtin_sources()
+        .into_iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(source))
+    {
+        return Ok(HubChoice::Source(builtin));
+    }
+    let lower = source.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(HubChoice::Url(source.to_string()));
+    }
+    if source.contains('/') {
+        let name = source
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("component")
+            .to_string();
+        return Ok(HubChoice::Source(HubSource {
+            name,
+            kind,
+            repo: Some(source.to_string()),
+            url: None,
+            asset: None,
+            description: None,
+        }));
+    }
+    Err("source must be a built-in name, owner/repo, or URL".to_string())
+}
+
 /// Next/previous entry in a name list, starting at the first when unknown.
 fn step(names: &[String], current: &str, forward: bool) -> String {
     let count = names.len();
@@ -316,6 +897,7 @@ fn step(names: &[String], current: &str, forward: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::{Duration, Instant};
     use tdeck_core::config::load_games_report;
     use tdeck_core::containers::create_container;
@@ -338,6 +920,16 @@ mod tests {
         let dir = app.paths.drivers_dir().join(name);
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(dir.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
+    }
+
+    fn set_field(app: &mut App, label: &str, value: &str) {
+        let form = app.modal.as_mut().expect("modal is open");
+        let field = form
+            .fields
+            .iter_mut()
+            .find(|field| field.label == label)
+            .unwrap_or_else(|| panic!("no field named {label}"));
+        field.value = value.to_string();
     }
 
     #[test]
@@ -399,9 +991,10 @@ mod tests {
         add_driver(&app, "turnip");
         add_driver(&app, "swrast");
         app.drivers = scan_drivers(&app.paths.drivers_dir());
-        assert_eq!(app.drivers.len(), 2);
+        let names: Vec<&str> = app.drivers.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["system", "swrast", "turnip"]);
 
-        app.games[0].driver = "turnip".into();
+        app.games[0].driver = "system".into();
         save_game(&app.paths.games_dir(), &app.games[0]).unwrap();
         app.cycle_driver(true);
         assert_eq!(app.games[0].driver, "swrast");
@@ -432,10 +1025,18 @@ mod tests {
     #[test]
     fn cycling_without_components_is_a_status_message() {
         let (_tmp, mut app) = app_with_games(&["demo"]);
+        assert_eq!(app.drivers.len(), 1);
+        assert_eq!(app.drivers[0].name, "system");
+        assert_eq!(app.containers.len(), 1);
+        assert_eq!(app.containers[0].name, "default");
+
+        app.games[0].driver = "system".into();
         app.cycle_driver(true);
-        assert!(app.status.contains("no drivers"));
+        assert_eq!(app.games[0].driver, "system");
+
+        app.games[0].container = "default".into();
         app.cycle_container(true);
-        assert!(app.status.contains("no containers"));
+        assert_eq!(app.games[0].container, "default");
     }
 
     #[test]
@@ -445,5 +1046,108 @@ mod tests {
             app.log(format!("line {i}"));
         }
         assert!(app.log.len() <= 2000);
+    }
+
+    #[test]
+    fn add_game_modal_creates_a_toml() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.open_modal(FormKind::AddGame);
+        assert!(app.modal_open());
+        set_field(&mut app, "Title", "My Game");
+        set_field(&mut app, "Executable", "C:/Games/my.exe");
+        app.submit_modal();
+
+        assert!(!app.modal_open());
+        let path = app.paths.games_dir().join("my-game.toml");
+        assert!(path.is_file());
+        let (games, errors) = load_games_report(&app.paths.games_dir());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "my-game");
+        assert_eq!(games[0].title, "My Game");
+        assert_eq!(games[0].driver, "system");
+        assert_eq!(games[0].container, "default");
+        assert_eq!(app.games.len(), 1);
+    }
+
+    #[test]
+    fn new_container_modal_creates_drive_c() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.open_modal(FormKind::NewContainer);
+        set_field(&mut app, "Name", "drive_c");
+        app.submit_modal();
+
+        let container = app.paths.containers_dir().join("drive_c");
+        assert!(container.join("drive_c/windows/system32").is_dir());
+        assert!(app.containers.iter().any(|c| c.name == "drive_c"));
+    }
+
+    #[test]
+    fn edit_game_modal_updates_resolution_args_and_env() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        app.open_modal(FormKind::EditGame);
+        set_field(&mut app, "Resolution", "1920x1080");
+        set_field(&mut app, "Args", "-fullscreen -skipIntro");
+        set_field(
+            &mut app,
+            "Env",
+            "BOX64_DYNAREC_BIGBLOCK=1; MESA_VK_WSI_PRESENT_MODE=mailbox; ",
+        );
+        app.submit_modal();
+
+        let game = &app.games[0];
+        assert_eq!(game.resolution, "1920x1080");
+        assert_eq!(game.args, vec!["-fullscreen", "-skipIntro"]);
+        assert_eq!(
+            game.env.get("BOX64_DYNAREC_BIGBLOCK").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            game.env
+                .get("MESA_VK_WSI_PRESENT_MODE")
+                .map(String::as_str),
+            Some("mailbox")
+        );
+
+        let (games, _) = load_games_report(&app.paths.games_dir());
+        assert_eq!(games[0], *game);
+    }
+
+    #[test]
+    fn import_modal_imports_a_driver_directory() {
+        let (tmp, mut app) = app_with_games(&[]);
+        let incoming = tmp.path().join("incoming");
+        std::fs::create_dir_all(incoming.join("lib")).unwrap();
+        std::fs::write(incoming.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
+
+        app.open_modal(FormKind::Import);
+        set_field(&mut app, "Path", incoming.to_str().unwrap());
+        app.submit_modal();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.task_busy && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            app.poll_launch();
+        }
+        assert!(!app.task_busy, "import task did not finish");
+        assert!(app
+            .paths
+            .drivers_dir()
+            .join("incoming/lib/libvulkan_freedreno.so")
+            .is_file());
+        assert!(app.drivers.iter().any(|d| d.name == "incoming"));
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.contains("imported driver 'incoming'")));
+    }
+
+    #[test]
+    fn escape_closes_a_modal() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.open_modal(FormKind::AddGame);
+        assert!(app.modal_open());
+        app.handle_modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.modal_open());
     }
 }

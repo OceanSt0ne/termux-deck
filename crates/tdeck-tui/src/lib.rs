@@ -5,7 +5,7 @@
 mod app;
 mod ui;
 
-pub use app::{App, Tab};
+pub use app::{App, Form, FormField, FormKind, Tab};
 
 use std::io::{self, stdout};
 use std::time::Duration;
@@ -89,6 +89,10 @@ fn event_loop(
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
+    if app.modal_open() {
+        app.handle_modal_key(key);
+        return;
+    }
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
         KeyCode::Up | KeyCode::Char('k') => app.select_previous(),
@@ -100,6 +104,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('D') => app.cycle_driver(false),
         KeyCode::Char('c') => app.cycle_container(true),
         KeyCode::Char('C') => app.cycle_container(false),
+        KeyCode::Char('a') => app.open_modal(FormKind::AddGame),
+        KeyCode::Char('n') => app.open_modal(FormKind::NewContainer),
+        KeyCode::Char('i') => app.open_modal(FormKind::Import),
+        KeyCode::Char('m') => app.open_modal(FormKind::Hub),
+        KeyCode::Char('e') => app.open_modal(FormKind::EditGame),
         _ => {}
     }
 }
