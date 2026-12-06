@@ -116,6 +116,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
     args.extend(wine_args);
 
     let display = display_for(spec.session, spec.display);
+    let tweak_env = spec.game.tweaks.environment();
     let child_env = env::build(&EnvironmentSpec {
         prefix: spec.prefix,
         container: &spec.container.path,
@@ -125,6 +126,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         wayland_display: spec.wayland_display,
         driver_env: &spec.driver.environment(spec.prefix),
         dxvk: spec.dxvk.is_some(),
+        tweak_env: &tweak_env,
         game_env: &spec.game.env,
     });
 
@@ -497,6 +499,37 @@ mod tests {
         .unwrap();
         assert_eq!(plan.env["BOX64_DYNAREC_BIGBLOCK"], "1");
         assert_eq!(plan.env["MESA_VK_WSI_PRESENT_MODE"], "mailbox");
+    }
+
+    #[test]
+    fn tweaks_are_applied_but_game_env_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut game, container, driver, runtime) = fixture(tmp.path());
+        game.tweaks.graphics.mesa_no_error = true;
+        game.tweaks.box64.bigblock = 0;
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["MESA_NO_ERROR"], "1");
+        assert_eq!(plan.env["BOX64_DYNAREC_BIGBLOCK"], "0");
+
+        game.env.insert("MESA_NO_ERROR".into(), "0".into());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["MESA_NO_ERROR"], "0");
     }
 
     #[test]

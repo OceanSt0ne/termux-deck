@@ -74,6 +74,9 @@ pub struct GameConfig {
     /// Extra environment variables applied to the game process only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Performance, graphics and prefix tweaks applied when launching.
+    #[serde(default, skip_serializing_if = "crate::tweaks::Tweaks::is_empty")]
+    pub tweaks: crate::tweaks::Tweaks,
 }
 
 fn default_container() -> String {
@@ -105,6 +108,7 @@ impl GameConfig {
             working_dir: None,
             description: None,
             env: BTreeMap::new(),
+            tweaks: crate::tweaks::Tweaks::default(),
         }
     }
 
@@ -309,6 +313,15 @@ impl DriverKind {
     }
 }
 
+/// One extra DOS drive in a container's `dosdevices/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveMap {
+    /// Single ASCII letter, lowercase on disk.
+    pub letter: String,
+    /// Absolute host path the drive points at.
+    pub target: String,
+}
+
 /// A Wine prefix under `containers/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerInfo {
@@ -318,6 +331,12 @@ pub struct ContainerInfo {
     pub wine_version: Option<String>,
     /// Number of game profiles that reference this container.
     pub game_count: usize,
+    /// Reported Windows version (`Windows 10`, `Windows 11`, ...).
+    pub windows_version: Option<String>,
+    /// `essential` or `full`.
+    pub services_mode: Option<String>,
+    /// Extra drives mapped into `dosdevices/`.
+    pub drive_maps: Vec<DriveMap>,
 }
 
 impl ContainerInfo {
@@ -328,6 +347,9 @@ impl ContainerInfo {
             arch,
             wine_version: None,
             game_count: 0,
+            windows_version: None,
+            services_mode: None,
+            drive_maps: Vec::new(),
         }
     }
 
@@ -386,6 +408,17 @@ mod tests {
     #[test]
     fn sample_profile_is_valid() {
         GameConfig::sample("demo").validate().unwrap();
+    }
+
+    #[test]
+    fn old_profile_without_tweaks_loads() {
+        let text = r#"
+title = "Old"
+executable = "C:/Games/old.exe"
+driver = "system"
+"#;
+        let game: GameConfig = toml::from_str(text).unwrap();
+        assert_eq!(game.tweaks, crate::tweaks::Tweaks::default());
     }
 
     #[test]

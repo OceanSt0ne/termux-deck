@@ -19,6 +19,8 @@ pub mod models;
 pub mod paths;
 pub mod runners;
 pub mod session;
+pub mod telemetry;
+pub mod tweaks;
 pub mod util;
 pub mod x11;
 
@@ -37,6 +39,10 @@ pub use models::{
 };
 pub use paths::DeckPaths;
 pub use session::{SessionInfo, SessionMode};
+pub use telemetry::{collect as collect_telemetry, TelemetrySnapshot};
+pub use tweaks::{
+    Box64Tweaks, DllOverride, GraphicsTweaks, PerfPreset, ServicesMode, Tweaks, WineTweaks,
+};
 
 /// Library version taken from Cargo metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

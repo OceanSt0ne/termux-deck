@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::models::{validate_id, ContainerInfo, GameConfig, WineArch};
+use crate::models::{validate_id, ContainerInfo, DriveMap, GameConfig, WineArch};
 use crate::paths::DeckPaths;
-use crate::util::{ensure_symlink, list_dirs, now_unix};
+use crate::util::{
+    atomic_write, copy_dir_all, ensure_symlink, list_dirs, now_unix, remove_file_if_exists,
+};
 
 /// Metadata file written at the root of every container.
 pub const META_FILE: &str = ".tdeck-container.toml";
@@ -25,6 +27,12 @@ struct ContainerMeta {
     wine_version: Option<String>,
     #[serde(default)]
     created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drive_maps: Vec<DriveMap>,
 }
 
 /// Create a prefix skeleton, or return the existing one unchanged.
@@ -60,6 +68,9 @@ pub fn create_container(
         arch,
         wine_version: None,
         created_at: now_unix(),
+        windows_version: None,
+        services_mode: None,
+        drive_maps: Vec::new(),
     };
     write_meta(&path, &meta)?;
     load_container(paths, name)
@@ -102,12 +113,23 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         .as_ref()
         .map(|m| m.arch)
         .unwrap_or_else(|| infer_arch(&path));
+    let meta = meta.unwrap_or(ContainerMeta {
+        arch,
+        wine_version: None,
+        created_at: 0,
+        windows_version: None,
+        services_mode: None,
+        drive_maps: Vec::new(),
+    });
     Ok(ContainerInfo {
         name: name.to_string(),
         path,
         arch,
-        wine_version: meta.and_then(|m| m.wine_version),
+        wine_version: meta.wine_version,
         game_count: 0,
+        windows_version: meta.windows_version,
+        services_mode: meta.services_mode,
+        drive_maps: meta.drive_maps,
     })
 }
 
@@ -147,6 +169,9 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
         arch: info.arch,
         wine_version: None,
         created_at: now_unix(),
+        windows_version: None,
+        services_mode: None,
+        drive_maps: Vec::new(),
     });
     meta.wine_version = Some(version.to_string());
     write_meta(&info.path, &meta)
@@ -155,6 +180,252 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
 /// Path of a container, without checking that it exists.
 pub fn container_path(paths: &DeckPaths, name: &str) -> PathBuf {
     paths.containers_dir().join(name)
+}
+
+/// Copy an existing container's whole prefix to a new container id.
+///
+/// Symlinks are recreated rather than followed and the metadata file is copied
+/// verbatim. Refuses to overwrite an existing target container.
+pub fn clone_container(paths: &DeckPaths, source: &str, target: &str) -> Result<ContainerInfo> {
+    validate_id(source, "container")?;
+    validate_id(target, "container")?;
+    let info = load_container(paths, source)?;
+    let destination = paths.containers_dir().join(target);
+    if destination.symlink_metadata().is_ok() {
+        return Err(Error::Container(format!(
+            "container '{target}' already exists"
+        )));
+    }
+    copy_dir_all(&info.path, &destination)?;
+    load_container(paths, target)
+}
+
+/// Record and, when possible, apply the Windows version a prefix reports.
+pub fn set_windows_version(paths: &DeckPaths, name: &str, version: &str) -> Result<()> {
+    let version = version.trim();
+    let (current_version, current_build, product_name) = windows_registry_values(version)
+        .ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "unsupported Windows version '{version}' (expected Windows 10, Windows 11, Windows 7 or Windows XP)"
+            ))
+        })?;
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.windows_version = Some(version.to_string());
+    write_meta(&info.path, &meta)?;
+
+    let registry = info.path.join("system.reg");
+    if let Ok(text) = fs::read_to_string(&registry) {
+        let updated = rewrite_system_reg(&text, current_version, current_build, product_name);
+        if updated != text {
+            let _ = atomic_write(&registry, updated);
+        }
+    }
+    Ok(())
+}
+
+/// Set the services preset recorded for a prefix (`essential` or `full`).
+pub fn set_services_mode(paths: &DeckPaths, name: &str, mode: &str) -> Result<()> {
+    let normalized = if mode.eq_ignore_ascii_case("essential") {
+        "essential"
+    } else if mode.eq_ignore_ascii_case("full") {
+        "full"
+    } else {
+        return Err(Error::InvalidConfig(format!(
+            "invalid services mode '{mode}' (expected 'essential' or 'full')"
+        )));
+    };
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.services_mode = Some(normalized.to_string());
+    write_meta(&info.path, &meta)
+}
+
+/// Map a new drive letter to an absolute host path.
+pub fn add_drive_map(
+    paths: &DeckPaths,
+    name: &str,
+    letter: &str,
+    target: &Path,
+) -> Result<()> {
+    let letter = validate_drive_letter(letter)?;
+    validate_drive_target(target)?;
+    let info = load_container(paths, name)?;
+    let link = drive_link(&info, &letter);
+    if link.symlink_metadata().is_ok() {
+        return Err(Error::Container(format!(
+            "drive '{}:' is already mapped in container '{name}'",
+            letter.to_ascii_uppercase()
+        )));
+    }
+    ensure_symlink(target, &link)?;
+    store_drive_map(&info, &letter, target)
+}
+
+/// Remove a drive mapping and its symlink; the host target is untouched.
+pub fn remove_drive_map(paths: &DeckPaths, name: &str, letter: &str) -> Result<()> {
+    let letter = validate_drive_letter(letter)?;
+    let info = load_container(paths, name)?;
+    remove_file_if_exists(&drive_link(&info, &letter))?;
+    let mut meta = read_or_new_meta(&info);
+    meta.drive_maps
+        .retain(|map| !map.letter.eq_ignore_ascii_case(&letter));
+    write_meta(&info.path, &meta)
+}
+
+/// Point an existing (or new) drive letter at another absolute host path.
+pub fn set_drive_map(
+    paths: &DeckPaths,
+    name: &str,
+    letter: &str,
+    target: &Path,
+) -> Result<()> {
+    let letter = validate_drive_letter(letter)?;
+    validate_drive_target(target)?;
+    let info = load_container(paths, name)?;
+    let link = drive_link(&info, &letter);
+    remove_file_if_exists(&link)?;
+    ensure_symlink(target, &link)?;
+    store_drive_map(&info, &letter, target)
+}
+
+fn store_drive_map(info: &ContainerInfo, letter: &str, target: &Path) -> Result<()> {
+    let mut meta = read_or_new_meta(info);
+    meta.drive_maps
+        .retain(|map| !map.letter.eq_ignore_ascii_case(letter));
+    meta.drive_maps.push(DriveMap {
+        letter: letter.to_string(),
+        target: target.display().to_string(),
+    });
+    meta.drive_maps.sort_by(|a, b| a.letter.cmp(&b.letter));
+    write_meta(&info.path, &meta)
+}
+
+fn read_or_new_meta(info: &ContainerInfo) -> ContainerMeta {
+    read_meta(&info.path).unwrap_or(ContainerMeta {
+        arch: info.arch,
+        wine_version: info.wine_version.clone(),
+        created_at: now_unix(),
+        windows_version: info.windows_version.clone(),
+        services_mode: info.services_mode.clone(),
+        drive_maps: info.drive_maps.clone(),
+    })
+}
+
+fn validate_drive_letter(letter: &str) -> Result<String> {
+    let mut chars = letter.chars();
+    let ch = chars
+        .next()
+        .ok_or_else(|| Error::InvalidConfig("drive letter is empty".into()))?;
+    if chars.next().is_some() || !ch.is_ascii_alphabetic() {
+        return Err(Error::InvalidConfig(format!(
+            "invalid drive letter '{letter}': expected a single ASCII letter"
+        )));
+    }
+    let lower = ch.to_ascii_lowercase();
+    if matches!(lower, 'c' | 'd') {
+        return Err(Error::InvalidConfig(format!(
+            "drive letter '{letter}' is reserved by the prefix"
+        )));
+    }
+    Ok(lower.to_string())
+}
+
+fn validate_drive_target(target: &Path) -> Result<()> {
+    if !target.is_absolute() {
+        return Err(Error::InvalidConfig(format!(
+            "drive target must be an absolute path: {}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+fn drive_link(info: &ContainerInfo, letter: &str) -> PathBuf {
+    info.path.join("dosdevices").join(format!("{letter}:"))
+}
+
+fn windows_registry_values(version: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match version {
+        "Windows 10" => Some(("10.0", "19045", "Microsoft Windows 10")),
+        "Windows 11" => Some(("10.0", "22631", "Microsoft Windows 11")),
+        "Windows 7" => Some(("6.1", "7601", "Microsoft Windows 7")),
+        "Windows XP" => Some(("5.1", "2600", "Microsoft Windows XP")),
+        _ => None,
+    }
+}
+
+fn is_current_version_section(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(end) = trimmed.find(']') else {
+        return false;
+    };
+    let header = &trimmed[1..end];
+    let normalized = header.replace("\\\\", "\\");
+    normalized.eq_ignore_ascii_case("Software\\Microsoft\\Windows NT\\CurrentVersion")
+}
+
+fn rewrite_system_reg(
+    text: &str,
+    current_version: &str,
+    current_build: &str,
+    product_name: &str,
+) -> String {
+    let replacements = [
+        ("CurrentVersion", current_version),
+        ("CurrentBuild", current_build),
+        ("ProductName", product_name),
+    ];
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        out.push(line.to_string());
+        if !is_current_version_section(line) {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let mut seen = [false; 3];
+        while index < lines.len() && !lines[index].trim_start().starts_with('[') {
+            let body = lines[index];
+            let trimmed = body.trim();
+            let replacement = replacements
+                .iter()
+                .enumerate()
+                .find(|(_, (key, _))| trimmed.starts_with(&format!("\"{key}\"=")))
+                .map(|(slot, (key, value))| (slot, format!("\"{key}\"=\"{value}\"")));
+            match replacement {
+                Some((slot, mut rewritten)) => {
+                    if body.ends_with('\r') {
+                        rewritten.push('\r');
+                    }
+                    out.push(rewritten);
+                    seen[slot] = true;
+                }
+                None => out.push(body.to_string()),
+            }
+            index += 1;
+        }
+        let mut trailing = Vec::new();
+        while matches!(out.last(), Some(line) if line.trim().is_empty()) {
+            if let Some(line) = out.pop() {
+                trailing.push(line);
+            }
+        }
+        trailing.reverse();
+        for (slot, (key, value)) in replacements.iter().enumerate() {
+            if !seen[slot] {
+                out.push(format!("\"{key}\"=\"{value}\""));
+            }
+        }
+        out.extend(trailing);
+    }
+    out.join("\n")
 }
 
 /// Does this directory look like a Wine prefix?
@@ -294,5 +565,177 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn old_meta_without_new_fields_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let dir = paths.containers_dir().join("legacy");
+        fs::create_dir_all(dir.join("drive_c/windows/system32")).unwrap();
+        fs::write(dir.join(META_FILE), "arch = \"win64\"\ncreated_at = 1\n").unwrap();
+
+        let info = load_container(&paths, "legacy").unwrap();
+        assert_eq!(info.arch, WineArch::Win64);
+        assert_eq!(info.windows_version, None);
+        assert_eq!(info.services_mode, None);
+        assert!(info.drive_maps.is_empty());
+    }
+
+    #[test]
+    fn clone_copies_prefix_files_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let source = create_container(&paths, "src", WineArch::Win64).unwrap();
+        fs::write(source.path.join("drive_c/game.exe"), b"bin").unwrap();
+        set_windows_version(&paths, "src", "Windows 11").unwrap();
+        set_services_mode(&paths, "src", "FULL").unwrap();
+
+        let clone = clone_container(&paths, "src", "dst").unwrap();
+        assert_eq!(
+            fs::read(clone.path.join("drive_c/game.exe")).unwrap(),
+            b"bin".to_vec()
+        );
+        assert_eq!(
+            fs::read_link(clone.path.join("dosdevices/c:")).unwrap(),
+            PathBuf::from("../drive_c")
+        );
+        assert_eq!(
+            fs::read(clone.path.join(META_FILE)).unwrap(),
+            fs::read(source.path.join(META_FILE)).unwrap()
+        );
+        assert_eq!(clone.windows_version.as_deref(), Some("Windows 11"));
+        assert_eq!(clone.services_mode.as_deref(), Some("full"));
+        assert!(clone_container(&paths, "src", "dst").is_err());
+    }
+
+    #[test]
+    fn drive_map_adds_and_removes_link_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "prefix", WineArch::Win64).unwrap();
+        let target = tmp.path().join("games");
+        fs::create_dir_all(&target).unwrap();
+
+        add_drive_map(&paths, "prefix", "e", &target).unwrap();
+        assert_eq!(
+            fs::read_link(info.path.join("dosdevices/e:")).unwrap(),
+            target
+        );
+        let loaded = load_container(&paths, "prefix").unwrap();
+        assert_eq!(
+            loaded.drive_maps,
+            vec![DriveMap {
+                letter: "e".into(),
+                target: target.display().to_string(),
+            }]
+        );
+
+        remove_drive_map(&paths, "prefix", "e").unwrap();
+        assert!(info.path.join("dosdevices/e:").symlink_metadata().is_err());
+        assert!(target.is_dir());
+        assert!(load_container(&paths, "prefix").unwrap().drive_maps.is_empty());
+        assert!(add_drive_map(&paths, "prefix", "c", &target).is_err());
+    }
+
+    #[test]
+    fn set_drive_map_repoints_existing_letter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "prefix", WineArch::Win64).unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        add_drive_map(&paths, "prefix", "e", &first).unwrap();
+        set_drive_map(&paths, "prefix", "E", &second).unwrap();
+        assert_eq!(
+            fs::read_link(info.path.join("dosdevices/e:")).unwrap(),
+            second
+        );
+        let loaded = load_container(&paths, "prefix").unwrap();
+        assert_eq!(loaded.drive_maps.len(), 1);
+        assert_eq!(loaded.drive_maps[0].target, second.display().to_string());
+    }
+
+    #[test]
+    fn windows_version_stores_meta_and_rewrites_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "win", WineArch::Win64).unwrap();
+        let registry = info.path.join("system.reg");
+        fs::write(
+            &registry,
+            concat!(
+                "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]\r\n",
+                "\"CurrentVersion\"=\"6.1\"\r\n",
+                "\"CurrentBuild\"=\"7600\"\r\n",
+                "\"ProductName\"=\"Microsoft Windows 7\"\r\n",
+                "\"Other\"=\"keep\"\r\n",
+                "\r\n",
+                "[Other\\\\Section]\r\n",
+                "\"CurrentVersion\"=\"keep\"\r\n",
+            ),
+        )
+        .unwrap();
+
+        set_windows_version(&paths, "win", "Windows 10").unwrap();
+        let text = fs::read_to_string(&registry).unwrap();
+        assert!(text.contains("\"CurrentVersion\"=\"10.0\"\r"));
+        assert!(text.contains("\"CurrentBuild\"=\"19045\"\r"));
+        assert!(text.contains("\"ProductName\"=\"Microsoft Windows 10\"\r"));
+        assert!(text.contains("\"Other\"=\"keep\"\r"));
+        assert!(text.contains("[Other\\\\Section]"));
+        assert!(text.contains("\"CurrentVersion\"=\"keep\"\r"));
+        assert_eq!(
+            load_container(&paths, "win").unwrap().windows_version.as_deref(),
+            Some("Windows 10")
+        );
+    }
+
+    #[test]
+    fn windows_version_inserts_missing_values_and_survives_missing_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "win", WineArch::Win64).unwrap();
+        fs::write(
+            info.path.join("system.reg"),
+            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]\n\n[Other\\\\Section]\n",
+        )
+        .unwrap();
+        set_windows_version(&paths, "win", "Windows XP").unwrap();
+        let text = fs::read_to_string(info.path.join("system.reg")).unwrap();
+        assert!(text.contains("\"CurrentVersion\"=\"5.1\""));
+        assert!(text.contains("\"CurrentBuild\"=\"2600\""));
+        assert!(text.contains("\"ProductName\"=\"Microsoft Windows XP\""));
+        assert!(text.contains("[Other\\\\Section]"));
+
+        let bare = create_container(&paths, "bare", WineArch::Win32).unwrap();
+        assert!(!bare.path.join("system.reg").exists());
+        set_windows_version(&paths, "bare", "Windows 7").unwrap();
+        assert_eq!(
+            load_container(&paths, "bare").unwrap().windows_version.as_deref(),
+            Some("Windows 7")
+        );
+        assert!(set_windows_version(&paths, "bare", "Windows 98").is_err());
+    }
+
+    #[test]
+    fn services_mode_is_normalized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "svc", WineArch::Win64).unwrap();
+        set_services_mode(&paths, "svc", "EsSeNtIaL").unwrap();
+        assert_eq!(
+            load_container(&paths, "svc").unwrap().services_mode.as_deref(),
+            Some("essential")
+        );
+        set_services_mode(&paths, "svc", "FULL").unwrap();
+        assert_eq!(
+            load_container(&paths, "svc").unwrap().services_mode.as_deref(),
+            Some("full")
+        );
+        assert!(set_services_mode(&paths, "svc", "bogus").is_err());
     }
 }
