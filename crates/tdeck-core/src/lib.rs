@@ -6,10 +6,14 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod containers;
+pub mod drivers;
+pub mod dxvk;
 pub mod error;
 pub mod models;
 pub mod paths;
 pub mod session;
+pub mod util;
 
 pub use error::{Error, Result};
 pub use models::{
