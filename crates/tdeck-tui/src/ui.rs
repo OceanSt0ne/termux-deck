@@ -260,10 +260,15 @@ fn field(label: &str, value: &str) -> Line<'static> {
 }
 
 fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
+    let title = if app.launching {
+        " Launch log — running ".to_string()
+    } else {
+        " Launch log ".to_string()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(" Launch log ");
+        .border_style(Style::default().fg(if app.launching { ACCENT } else { DIM }))
+        .title(title);
     let inner_height = area.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = app
         .log
@@ -271,6 +276,10 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
         .map(|line| {
             let style = if line.starts_with("[stderr]") {
                 Style::default().fg(WARN)
+            } else if line.starts_with("launch failed") {
+                Style::default().fg(Color::Red)
+            } else if line.starts_with("── ") {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -302,6 +311,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let keys = Line::from(vec![
         Span::styled("↑↓", Style::default().fg(ACCENT)),
         Span::raw(" select  "),
+        Span::styled("d/c", Style::default().fg(ACCENT)),
+        Span::raw(" driver/container  "),
         Span::styled("Tab", Style::default().fg(ACCENT)),
         Span::raw(" logs  "),
         Span::styled("Enter", Style::default().fg(ACCENT)),

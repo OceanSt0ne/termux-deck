@@ -8,6 +8,7 @@ mod ui;
 pub use app::{App, Tab};
 
 use std::io::{self, stdout};
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::execute;
@@ -72,13 +73,16 @@ fn event_loop(
     app: &mut App,
 ) -> Result<()> {
     loop {
+        app.poll_launch();
         terminal.draw(|frame| ui::draw(frame, app))?;
         if app.should_quit {
             return Ok(());
         }
-        if let Event::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Press {
-                handle_key(app, key);
+        if event::poll(Duration::from_millis(150))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    handle_key(app, key);
+                }
             }
         }
     }
@@ -92,6 +96,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab => app.next_tab(),
         KeyCode::BackTab => app.previous_tab(),
         KeyCode::Enter => app.request_launch(),
+        KeyCode::Char('d') => app.cycle_driver(true),
+        KeyCode::Char('D') => app.cycle_driver(false),
+        KeyCode::Char('c') => app.cycle_container(true),
+        KeyCode::Char('C') => app.cycle_container(false),
         _ => {}
     }
 }
