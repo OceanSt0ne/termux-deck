@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+*.log
+*.tmp
+.DS_Store
+.idea/
+.vscode/
+build/
+dist/

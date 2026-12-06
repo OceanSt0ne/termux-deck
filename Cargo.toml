@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+authors = ["OceanSt0ne <112511345+OceanSt0ne@users.noreply.github.com>"]
+license = "MIT"
+repository = "https://github.com/OceanSt0ne/termux-deck"
