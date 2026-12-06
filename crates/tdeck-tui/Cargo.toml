@@ -12,3 +12,7 @@ description = "ratatui terminal frontend for TermuxDeck"
 tdeck-core.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
