@@ -9,6 +9,7 @@ pub mod config;
 pub mod error;
 pub mod models;
 pub mod paths;
+pub mod session;
 
 pub use error::{Error, Result};
 pub use models::{
@@ -16,6 +17,7 @@ pub use models::{
     WineArch,
 };
 pub use paths::DeckPaths;
+pub use session::{SessionInfo, SessionMode};
 
 /// Library version taken from Cargo metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
