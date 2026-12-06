@@ -1,0 +1,20 @@
+[package]
+name = "tdeck-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The tdeck binary: environment-aware launcher frontend"
+
+[[bin]]
+name = "tdeck"
+path = "src/main.rs"
+
+[dependencies]
+tdeck-core.workspace = true
+tdeck-gui.workspace = true
+tdeck-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true

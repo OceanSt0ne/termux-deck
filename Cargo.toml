@@ -1,5 +1,11 @@
 [workspace]
 resolver = "2"
+members = [
+    "crates/tdeck-core",
+    "crates/tdeck-tui",
+    "crates/tdeck-gui",
+    "crates/tdeck-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,3 +14,23 @@ rust-version = "1.75"
 authors = ["OceanSt0ne <112511345+OceanSt0ne@users.noreply.github.com>"]
 license = "MIT"
 repository = "https://github.com/OceanSt0ne/termux-deck"
+
+[workspace.dependencies]
+tdeck-core = { path = "crates/tdeck-core" }
+tdeck-tui = { path = "crates/tdeck-tui" }
+tdeck-gui = { path = "crates/tdeck-gui" }
+
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+imgui = "0.12"
+ratatui = "0.29"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

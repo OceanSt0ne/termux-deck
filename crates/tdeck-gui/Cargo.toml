@@ -1,0 +1,25 @@
+[package]
+name = "tdeck-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "imgui-rs frontend for TermuxDeck (Wayland / X11 sessions)"
+
+[features]
+default = []
+sdl2 = ["dep:sdl2", "dep:imgui-sdl2-support"]
+
+[dependencies]
+tdeck-core.workspace = true
+imgui.workspace = true
+
+[dependencies.sdl2]
+version = "0.37"
+optional = true
+
+[dependencies.imgui-sdl2-support]
+version = "0.13"
+optional = true
