@@ -1,0 +1,536 @@
+//! The launch pipeline: clean environment + Wine command, plus the headless
+//! termux-x11 orchestration.
+//!
+//! * Headless: `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`
+//! * Wayland / X11: `wine <exe> <args>` (the compositor owns the window)
+//! * After the game exits: `wineserver -k` for that prefix.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+
+use crate::config::find_game;
+use crate::containers::ensure_container;
+use crate::drivers::{prepare_driver, PreparedDriver};
+use crate::dxvk::{load_dxvk, sync_dxvk};
+use crate::env::{self, EnvironmentSpec};
+use crate::error::{Error, Result};
+use crate::models::{ContainerInfo, DxvkProfile, GameConfig};
+use crate::paths::{prefix_dir, DeckPaths};
+use crate::runners::{self, WineRuntime};
+use crate::session::{SessionInfo, SessionMode};
+use crate::x11::X11Session;
+
+/// All inputs needed to build one Wine command line.
+pub struct LaunchSpec<'a> {
+    pub game: &'a GameConfig,
+    pub container: &'a ContainerInfo,
+    pub driver: &'a PreparedDriver,
+    pub dxvk: Option<&'a DxvkProfile>,
+    pub runtime: &'a WineRuntime,
+    pub session: SessionMode,
+    pub prefix: &'a Path,
+    pub display: Option<&'a str>,
+    pub wayland_display: Option<&'a str>,
+}
+
+/// A fully resolved, testable launch description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub mode: SessionMode,
+    pub display: Option<String>,
+    pub virtual_desktop: bool,
+    pub wineserver: Option<PathBuf>,
+}
+
+impl LaunchPlan {
+    /// Build a `std::process::Command` with an empty inherited environment.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(&self.env)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Human-readable command line for the log panel.
+    pub fn describe(&self) -> String {
+        let mut parts = vec![shell_quote(&self.program.to_string_lossy())];
+        parts.extend(self.args.iter().map(|arg| shell_quote(arg)));
+        parts.join(" ")
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        "''".to_string()
+    } else if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-:=,+.@".contains(c))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn display_for(session: SessionMode, requested: Option<&str>) -> Option<String> {
+    match session {
+        SessionMode::HeadlessTermux => Some(requested.unwrap_or(":0").to_string()),
+        SessionMode::X11 => Some(requested.unwrap_or(":0").to_string()),
+        SessionMode::Wayland => requested.map(str::to_string),
+    }
+}
+
+/// Build the Wine command for a resolved game.
+pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
+    spec.game.validate()?;
+    let virtual_desktop = spec.session == SessionMode::HeadlessTermux;
+    let executable = spec.game.executable_path(&spec.container.path);
+
+    let mut wine_args: Vec<String> = Vec::new();
+    if virtual_desktop {
+        wine_args.push("explorer".to_string());
+        wine_args.push(format!(
+            "/desktop=TermuxDeck,{}",
+            spec.game.resolution
+        ));
+    }
+    wine_args.push(executable.to_string_lossy().to_string());
+    wine_args.extend(spec.game.args.iter().cloned());
+
+    let mut prefix_args = spec.runtime.command_prefix();
+    if prefix_args.is_empty() {
+        return Err(Error::Launch("empty Wine command".into()));
+    }
+    let program = PathBuf::from(prefix_args.remove(0));
+    let mut args = prefix_args;
+    args.extend(wine_args);
+
+    let display = display_for(spec.session, spec.display);
+    let child_env = env::build(&EnvironmentSpec {
+        prefix: spec.prefix,
+        container: &spec.container.path,
+        arch: spec.game.arch,
+        mode: spec.session,
+        display: display.as_deref(),
+        wayland_display: spec.wayland_display,
+        driver_env: &spec.driver.environment(spec.prefix),
+        dxvk: spec.dxvk.is_some(),
+        game_env: &spec.game.env,
+    });
+
+    Ok(LaunchPlan {
+        program,
+        args,
+        env: child_env,
+        cwd: spec.game.resolved_working_dir(&spec.container.path),
+        mode: spec.session,
+        display,
+        virtual_desktop,
+        wineserver: spec.runtime.wineserver.clone(),
+    })
+}
+
+/// Run a plan, forwarding stdout/stderr lines to `log` as they arrive.
+pub fn execute(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) -> Result<ExitStatus> {
+    let mut command = plan.command();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| {
+        Error::Launch(format!(
+            "failed to start {}: {e}",
+            plan.program.display()
+        ))
+    })?;
+
+    let (tx, rx) = mpsc::channel::<(bool, String)>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+                let _ = tx.send((false, line));
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                let _ = tx.send((true, line));
+            }
+        });
+    }
+
+    for (is_stderr, line) in rx {
+        if is_stderr {
+            log(&format!("[stderr] {line}"));
+        } else {
+            log(&line);
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| Error::io("wait for Wine process", e))?;
+    Ok(status)
+}
+
+/// Kill the wineserver of this prefix after the game exits. Best effort.
+pub fn shutdown_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
+    let program = plan
+        .wineserver
+        .clone()
+        .or_else(|| runners::which("wineserver"))
+        .unwrap_or_else(|| PathBuf::from("wineserver"));
+    log(&format!("wineserver -k ({})", program.display()));
+    let status = Command::new(&program)
+        .arg("-k")
+        .env_clear()
+        .envs(&plan.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => log(&format!("wineserver -k exited with {status}")),
+        Err(err) => log(&format!("wineserver -k failed: {err}")),
+    }
+}
+
+/// Load a game, prepare every component, run it and clean up.
+///
+/// This is the shared entry point of the TUI, GUI and `tdeck run`.
+pub fn launch_game(
+    paths: &DeckPaths,
+    game_id: &str,
+    session: &SessionInfo,
+    log: &mut dyn FnMut(&str),
+) -> Result<ExitStatus> {
+    paths.ensure_layout()?;
+    let game = find_game(&paths.games_dir(), game_id)?;
+    log(&format!("game: {} ({})", game.title, game.id));
+
+    let container = ensure_container(paths, &game.container, game.arch)?;
+    let driver = prepare_driver(paths, &game.driver)?;
+    log(&format!(
+        "driver: {} [{}] -> {}",
+        driver.profile.name,
+        driver.profile.kind.as_str(),
+        driver.icd_path.display()
+    ));
+
+    let dxvk_profile = match &game.dxvk {
+        Some(name) => Some(load_dxvk(&paths.dxvk_dir(), name)?),
+        None => None,
+    };
+    if let Some(dxvk) = &dxvk_profile {
+        let report = sync_dxvk(&container, dxvk, false)?;
+        if report.changed {
+            log(&format!(
+                "dxvk {} installed: {}",
+                report.profile,
+                report.installed.join(", ")
+            ));
+        } else {
+            log(&format!("dxvk {} already current", report.profile));
+        }
+    }
+
+    let runtime = runners::resolve(paths, &game.runner)?;
+    log(&format!("runner: {}", runtime.label));
+
+    let executable = game.executable_path(&container.path);
+    if !executable.is_file() {
+        return Err(Error::Launch(format!(
+            "game executable not found: {}",
+            executable.display()
+        )));
+    }
+
+    // Headless: own termux-x11 for the duration of the game.
+    let mut x11 = None;
+    let display = match session.mode {
+        SessionMode::HeadlessTermux => {
+            let guard = X11Session::ensure(&session.runtime_dir, ":0", log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
+        SessionMode::X11 => Some(
+            session
+                .display
+                .clone()
+                .unwrap_or_else(|| ":0".to_string()),
+        ),
+        SessionMode::Wayland => session.display.clone(),
+    };
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().or_else(|| {
+        session
+            .wayland_socket
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+    });
+
+    let plan = build_plan(&LaunchSpec {
+        game: &game,
+        container: &container,
+        driver: &driver,
+        dxvk: dxvk_profile.as_ref(),
+        runtime: &runtime,
+        session: session.mode,
+        prefix: &prefix_dir(),
+        display: display.as_deref(),
+        wayland_display: wayland_display.as_deref(),
+    })?;
+
+    log(&format!(
+        "mode: {} ({})",
+        session.mode,
+        if plan.virtual_desktop {
+            "virtual Wine desktop"
+        } else {
+            "compositor-managed window"
+        }
+    ));
+    log(&format!("exec: {}", plan.describe()));
+
+    let result = execute(&plan, log);
+    shutdown_wineserver(&plan, log);
+    if let Some(x11) = x11 {
+        x11.stop(log);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::containers::create_container;
+    use crate::models::{DriverProfile, GameConfig, WineArch};
+
+    fn fixture(tmp: &Path) -> (GameConfig, ContainerInfo, PreparedDriver, WineRuntime) {
+        let paths = DeckPaths::new(tmp);
+        paths.ensure_layout().unwrap();
+        let container = create_container(&paths, "witcher", WineArch::Win64).unwrap();
+        let mut game = GameConfig::sample("witcher3");
+        game.title = "The Witcher 3".into();
+        game.executable = "C:/Games/Witcher3/bin/x64/witcher3.exe".into();
+        game.resolution = "1280x720".into();
+        game.args = vec!["-skipIntro".into(), "two words".into()];
+        let mut profile = DriverProfile::new("turnip-25", tmp.join("drivers/turnip-25"));
+        profile.vulkan_lib = Some("libvulkan_freedreno.so".into());
+        let driver = PreparedDriver {
+            profile,
+            icd_path: tmp.join("drivers/turnip-25/icd.json"),
+            lib_dir: tmp.join("drivers/turnip-25/lib"),
+        };
+        let runtime = WineRuntime {
+            wine: PathBuf::from("/usr/bin/wine"),
+            wineserver: Some(PathBuf::from("/usr/bin/wineserver")),
+            wrapper: None,
+            label: "test wine".into(),
+        };
+        (game, container, driver, runtime)
+    }
+
+    fn spec<'a>(
+        game: &'a GameConfig,
+        container: &'a ContainerInfo,
+        driver: &'a PreparedDriver,
+        runtime: &'a WineRuntime,
+        session: SessionMode,
+        display: Option<&'a str>,
+    ) -> LaunchSpec<'a> {
+        LaunchSpec {
+            game,
+            container,
+            driver,
+            dxvk: None,
+            runtime,
+            session,
+            prefix: Path::new("/data/data/com.termux/files/usr"),
+            display,
+            wayland_display: None,
+        }
+    }
+
+    #[test]
+    fn headless_uses_virtual_desktop_and_display_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::HeadlessTermux,
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(plan.program, PathBuf::from("/usr/bin/wine"));
+        assert_eq!(plan.args[0], "explorer");
+        assert_eq!(plan.args[1], "/desktop=TermuxDeck,1280x720");
+        assert!(plan.args[2].ends_with("witcher3.exe"));
+        assert_eq!(plan.args[3], "-skipIntro");
+        assert_eq!(plan.args[4], "two words");
+        assert!(plan.virtual_desktop);
+        assert_eq!(plan.env["DISPLAY"], ":0");
+        assert_eq!(plan.env["WINEPREFIX"], container.path.to_string_lossy());
+        assert_eq!(
+            plan.env["VK_ICD_FILENAMES"],
+            driver.icd_path.to_string_lossy()
+        );
+        assert!(plan.env["LD_LIBRARY_PATH"].contains("turnip-25/lib"));
+        assert_eq!(
+            plan.cwd,
+            container.path.join("drive_c/Games/Witcher3/bin/x64")
+        );
+    }
+
+    #[test]
+    fn graphical_session_runs_without_explorer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            None,
+        ))
+        .unwrap();
+        assert!(!plan.virtual_desktop);
+        assert!(!plan.args.is_empty());
+        assert!(!plan.args.iter().any(|arg| arg.starts_with("/desktop=")));
+        assert!(plan.args[0].ends_with("witcher3.exe"));
+        assert!(!plan.env.contains_key("DISPLAY"));
+    }
+
+    #[test]
+    fn x11_inherits_the_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::X11,
+            Some(":5"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["DISPLAY"], ":5");
+        assert!(!plan.virtual_desktop);
+    }
+
+    #[test]
+    fn dxvk_sets_wine_dll_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let dxvk = DxvkProfile {
+            name: "2.5.3".into(),
+            path: tmp.path().join("dxvk/2.5.3"),
+            x64_dir: Some(tmp.path().join("dxvk/2.5.3/x64")),
+            x32_dir: Some(tmp.path().join("dxvk/2.5.3/x32")),
+        };
+        let mut s = spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        );
+        s.dxvk = Some(&dxvk);
+        let plan = build_plan(&s).unwrap();
+        assert_eq!(plan.env["WINEDLLOVERRIDES"], crate::env::DXVK_DLL_OVERRIDES);
+    }
+
+    #[test]
+    fn wrapper_prepends_box64() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, mut runtime) = fixture(tmp.path());
+        runtime.wrapper = Some(PathBuf::from("/usr/bin/box64"));
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.program, PathBuf::from("/usr/bin/box64"));
+        assert_eq!(plan.args[0], "/usr/bin/wine");
+        assert!(plan.args[1].ends_with("witcher3.exe"));
+    }
+
+    #[test]
+    fn game_env_is_applied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut game, container, driver, runtime) = fixture(tmp.path());
+        game.env
+            .insert("BOX64_DYNAREC_BIGBLOCK".into(), "1".into());
+        game.env
+            .insert("MESA_VK_WSI_PRESENT_MODE".into(), "mailbox".into());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["BOX64_DYNAREC_BIGBLOCK"], "1");
+        assert_eq!(plan.env["MESA_VK_WSI_PRESENT_MODE"], "mailbox");
+    }
+
+    #[test]
+    fn wayland_display_is_forwarded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut s = spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        );
+        s.wayland_display = Some("wayland-1");
+        let plan = build_plan(&s).unwrap();
+        assert_eq!(plan.env["WAYLAND_DISPLAY"], "wayland-1");
+        assert!(plan.describe().contains("witcher3.exe"));
+        assert!(plan.describe().contains("'two words'"));
+    }
+
+    #[test]
+    fn invalid_game_never_reaches_wine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut game, container, driver, runtime) = fixture(tmp.path());
+        game.resolution = "nope".into();
+        let spec = spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        );
+        assert!(build_plan(&spec).is_err());
+    }
+}

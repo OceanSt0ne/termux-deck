@@ -1,0 +1,248 @@
+//! Wine / Proton-GE / Box64 / FEX-Emu runner discovery under `runners/`.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::error::{Error, Result};
+use crate::models::RunnerKind;
+use crate::paths::DeckPaths;
+
+/// Everything needed to start Wine for a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WineRuntime {
+    /// Wine launcher (`wine`, `wine64`, or inside `runners/`).
+    pub wine: PathBuf,
+    /// `wineserver` belonging to the same build, if found.
+    pub wineserver: Option<PathBuf>,
+    /// Optional CPU translator that wraps Wine (Box64, FEXInterpreter).
+    pub wrapper: Option<PathBuf>,
+    pub label: String,
+}
+
+impl WineRuntime {
+    /// Command line prefix: `[wrapper] wine`.
+    pub fn command_prefix(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if let Some(wrapper) = &self.wrapper {
+            parts.push(wrapper.to_string_lossy().to_string());
+        }
+        parts.push(self.wine.to_string_lossy().to_string());
+        parts
+    }
+}
+
+/// Locate an executable on `PATH` without spawning `which`.
+pub fn which(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return path.is_file().then_some(path);
+    }
+    let path = env::var_os("PATH")?;
+    for dir in env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn first_file(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+fn detect_kind(name: &str) -> RunnerKind {
+    let name = name.to_ascii_lowercase();
+    if name.contains("box64") {
+        RunnerKind::Box64
+    } else if name.contains("fex") {
+        RunnerKind::Fex
+    } else if name.contains("proton") {
+        RunnerKind::Proton
+    } else if name.contains("wine") {
+        RunnerKind::Wine
+    } else {
+        RunnerKind::Custom
+    }
+}
+
+/// Resolve a game's `runner` field to a concrete Wine invocation.
+///
+/// `wine` / `system` use the Wine binary from `$PATH`; any other name must
+/// exist under `runners/<name>`.
+pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
+    if name == "wine" || name == "system" {
+        let wine = which("wine").unwrap_or_else(|| PathBuf::from("wine"));
+        let wineserver = which("wineserver");
+        return Ok(WineRuntime {
+            wine,
+            wineserver,
+            wrapper: None,
+            label: "system wine".to_string(),
+        });
+    }
+
+    let dir = paths.runners_dir().join(name);
+    if !dir.is_dir() {
+        return Err(Error::NotFound {
+            kind: "runner",
+            name: name.to_string(),
+        });
+    }
+
+    let wine = first_file(&[
+        dir.join("bin/wine"),
+        dir.join("bin/wine64"),
+        dir.join("files/bin/wine"),
+        dir.join("files/bin/wine64"),
+        dir.join("wine"),
+        dir.join("wine64"),
+    ])
+    .ok_or_else(|| {
+        Error::Launch(format!(
+            "runner '{name}' has no Wine binary (looked in {}/bin)",
+            dir.display()
+        ))
+    })?;
+
+    let wineserver = first_file(&[
+        dir.join("bin/wineserver"),
+        dir.join("files/bin/wineserver"),
+        dir.join("wineserver"),
+    ]);
+
+    let mut kind = detect_kind(name);
+    let mut wrapper = None;
+    let box64 = first_file(&[
+        dir.join("bin/box64"),
+        dir.join("box64"),
+        dir.join("files/bin/box64"),
+    ])
+    .or_else(|| which("box64"));
+    if let Some(box64) = box64 {
+        kind = RunnerKind::Box64;
+        wrapper = Some(box64);
+    } else if kind == RunnerKind::Fex {
+        wrapper = first_file(&[
+            dir.join("bin/FEXInterpreter"),
+            dir.join("FEXInterpreter"),
+            dir.join("bin/fex"),
+        ])
+        .or_else(|| which("FEXInterpreter"));
+    }
+
+    Ok(WineRuntime {
+        wine,
+        wineserver,
+        wrapper,
+        label: format!("{name} ({})", kind_label(kind)),
+    })
+}
+
+fn kind_label(kind: RunnerKind) -> &'static str {
+    match kind {
+        RunnerKind::Wine => "wine",
+        RunnerKind::Proton => "proton",
+        RunnerKind::Box64 => "box64",
+        RunnerKind::Fex => "fex",
+        RunnerKind::Custom => "custom",
+    }
+}
+
+/// Scan `runners/` for directories with a Wine binary (used by the UIs).
+pub fn scan_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<PathBuf>)> {
+    let mut runners = Vec::new();
+    let Ok(entries) = fs::read_dir(paths.runners_dir()) else {
+        return runners;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Ok(runtime) = resolve(paths, &name) {
+            runners.push((name.clone(), detect_kind(&name), runtime.wineserver));
+        }
+    }
+    runners.sort_by(|a, b| a.0.cmp(&b.0));
+    runners
+}
+
+/// Build the `wineserver` environment from a prepared game environment.
+pub fn wineserver_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn fake_runner(root: &Path, name: &str, with_box64: bool) -> DeckPaths {
+        let paths = DeckPaths::new(root.join("deck"));
+        paths.ensure_layout().unwrap();
+        let dir = paths.runners_dir().join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("bin/wineserver"), b"#!/bin/sh\n").unwrap();
+        if with_box64 {
+            fs::write(dir.join("bin/box64"), b"#!/bin/sh\n").unwrap();
+        }
+        paths
+    }
+
+    #[test]
+    fn resolves_wine_and_wineserver_from_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner(tmp.path(), "proton-ge-9-20", false);
+        let runtime = resolve(&paths, "proton-ge-9-20").unwrap();
+        assert!(runtime.wine.ends_with("bin/wine"));
+        assert!(runtime.wineserver.unwrap().ends_with("bin/wineserver"));
+        assert!(runtime.wrapper.is_none());
+        assert!(runtime.label.contains("proton"));
+    }
+
+    #[test]
+    fn box64_binary_becomes_the_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner(tmp.path(), "wine-box64", true);
+        let runtime = resolve(&paths, "wine-box64").unwrap();
+        let prefix = runtime.command_prefix();
+        assert_eq!(prefix.len(), 2);
+        assert!(prefix[0].ends_with("box64"));
+        assert!(prefix[1].ends_with("wine"));
+    }
+
+    #[test]
+    fn missing_runner_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        match resolve(&paths, "ghost").unwrap_err() {
+            Error::NotFound { kind, .. } => assert_eq!(kind, "runner"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn runner_without_wine_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        paths.ensure_layout().unwrap();
+        fs::create_dir_all(paths.runners_dir().join("empty")).unwrap();
+        assert!(matches!(
+            resolve(&paths, "empty").unwrap_err(),
+            Error::Launch(_)
+        ));
+    }
+
+    #[test]
+    fn system_runner_falls_back_to_the_command_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let runtime = resolve(&paths, "wine").unwrap();
+        assert!(!runtime.wine.as_os_str().is_empty());
+    }
+}

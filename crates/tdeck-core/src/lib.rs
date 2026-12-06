@@ -9,13 +9,18 @@ pub mod config;
 pub mod containers;
 pub mod drivers;
 pub mod dxvk;
+pub mod env;
 pub mod error;
+pub mod launch;
 pub mod models;
 pub mod paths;
+pub mod runners;
 pub mod session;
 pub mod util;
+pub mod x11;
 
 pub use error::{Error, Result};
+pub use launch::{launch_game, LaunchPlan};
 pub use models::{
     ContainerInfo, DriverKind, DriverProfile, DxvkProfile, GameConfig, RunnerInfo, RunnerKind,
     WineArch,
