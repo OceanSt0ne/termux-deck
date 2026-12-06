@@ -10,3 +10,10 @@ build/
 dist/
 
 imgui.ini
+
+# Local driver drops / extracted archives (never commit)
+/mesa-*
+/kgsl-*
+*.tar.zst
+*.tar.xz
+*.deb
