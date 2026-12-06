@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::models::RunnerKind;
+use crate::models::{validate_id, RunnerKind};
 use crate::paths::DeckPaths;
+use crate::util::copy_dir_all;
 
 /// Everything needed to start Wine for a game.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +177,45 @@ pub fn wineserver_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String
     env.clone()
 }
 
+/// Copy a runner directory into `runners/<name>` and verify it resolves.
+///
+/// Existing runners are only replaced with `force`. A source that does not
+/// contain a Wine binary is copied, rejected by [`resolve`], then removed again
+/// so the runners directory is left untouched.
+pub fn import_runner(
+    paths: &DeckPaths,
+    name: &str,
+    source: &Path,
+    force: bool,
+) -> Result<PathBuf> {
+    validate_id(name, "runner")?;
+    if !source.is_dir() {
+        return Err(Error::Launch(format!(
+            "runner source is not a directory: {}",
+            source.display()
+        )));
+    }
+    paths.ensure_layout()?;
+    let target = paths.runners_dir().join(name);
+    if target.exists() {
+        if !force {
+            return Err(Error::Launch(format!(
+                "runner '{name}' already exists (use --force to replace)"
+            )));
+        }
+        fs::remove_dir_all(&target)
+            .map_err(|e| Error::io(format!("remove {}", target.display()), e))?;
+    }
+    copy_dir_all(source, &target)?;
+    match resolve(paths, name) {
+        Ok(_) => Ok(target),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&target);
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +284,34 @@ mod tests {
         let paths = DeckPaths::new(tmp.path());
         let runtime = resolve(&paths, "wine").unwrap();
         assert!(!runtime.wine.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn import_runner_copies_a_valid_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let source = tmp.path().join("incoming");
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::write(source.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+
+        let target = import_runner(&paths, "proton-ge", &source, false).unwrap();
+        assert_eq!(target, paths.runners_dir().join("proton-ge"));
+        assert!(target.join("bin/wine").is_file());
+        resolve(&paths, "proton-ge").unwrap();
+
+        assert!(import_runner(&paths, "proton-ge", &source, false).is_err());
+        import_runner(&paths, "proton-ge", &source, true).unwrap();
+    }
+
+    #[test]
+    fn import_runner_removes_invalid_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let source = tmp.path().join("incoming");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("README"), b"no wine here").unwrap();
+
+        assert!(import_runner(&paths, "broken", &source, false).is_err());
+        assert!(!paths.runners_dir().join("broken").exists());
     }
 }

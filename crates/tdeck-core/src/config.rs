@@ -110,6 +110,25 @@ pub fn save_game(games_dir: &Path, game: &GameConfig) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Alias of [`save_game`] used by discovery and the UI layers.
+pub fn save_game_profile(games_dir: &Path, game: &GameConfig) -> Result<PathBuf> {
+    save_game(games_dir, game)
+}
+
+/// Delete `games/<id>.toml`, returning the removed path.
+pub fn delete_game(games_dir: &Path, id: &str) -> Result<PathBuf> {
+    validate_id(id, "game id")?;
+    let path = game_path(games_dir, id);
+    if !path.is_file() {
+        return Err(Error::NotFound {
+            kind: "game",
+            name: id.to_string(),
+        });
+    }
+    fs::remove_file(&path).map_err(|e| Error::io(format!("remove {}", path.display()), e))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +244,38 @@ driver = "swrast"
             }
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn save_game_profile_alias_writes_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = GameConfig::sample("demo");
+        let path = save_game_profile(tmp.path(), &game).unwrap();
+        assert_eq!(path, tmp.path().join("demo.toml"));
+        assert!(path.is_file());
+        assert_eq!(find_game(tmp.path(), "demo").unwrap(), game);
+    }
+
+    #[test]
+    fn delete_game_removes_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = GameConfig::sample("demo");
+        save_game(tmp.path(), &game).unwrap();
+        let removed = delete_game(tmp.path(), "demo").unwrap();
+        assert_eq!(removed, tmp.path().join("demo.toml"));
+        assert!(!removed.exists());
+        match delete_game(tmp.path(), "demo").unwrap_err() {
+            Error::NotFound { kind, .. } => assert_eq!(kind, "game"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn delete_game_rejects_unsafe_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            delete_game(tmp.path(), "../escape").unwrap_err(),
+            Error::InvalidConfig(_)
+        ));
     }
 }

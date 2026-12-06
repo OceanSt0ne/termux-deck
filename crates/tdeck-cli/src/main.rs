@@ -85,6 +85,7 @@ fn run() -> Result<u8> {
         Some(root) => DeckPaths::new(root),
         None => DeckPaths::discover()?,
     };
+    tdeck_core::auto_bootstrap(&paths)?;
 
     match cli.command {
         Some(Command::Run { game_id }) => run_game(&paths, &game_id),

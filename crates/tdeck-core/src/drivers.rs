@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::error::{Error, Result};
-use crate::models::{validate_id, DriverProfile};
+use crate::models::{validate_id, DriverKind, DriverProfile};
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::util::{atomic_write, copy_dir_all, list_dirs};
 
@@ -30,8 +30,14 @@ pub struct PreparedDriver {
 
 impl PreparedDriver {
     /// Environment required by the Vulkan loader for this driver only.
+    ///
+    /// The virtual `system` driver returns an empty map so the process keeps
+    /// the host's Vulkan setup instead of pointing at a private ICD.
     pub fn environment(&self, prefix: &Path) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
+        if self.profile.kind == DriverKind::System {
+            return env;
+        }
         let icd = self.icd_path.to_string_lossy().to_string();
         env.insert("VK_ICD_FILENAMES".into(), icd.clone());
         env.insert("VK_DRIVER_FILES".into(), icd);
@@ -84,6 +90,9 @@ pub fn detect_vulkan_library(lib_dir: &Path) -> Option<String> {
 
 /// Load a driver directory without touching the filesystem layout.
 pub fn load_driver(drivers_dir: &Path, name: &str) -> Result<DriverProfile> {
+    if name.eq_ignore_ascii_case("system") {
+        return Ok(DriverProfile::system());
+    }
     validate_id(name, "driver")?;
     let path = drivers_dir.join(name);
     if !path.is_dir() {
@@ -98,15 +107,21 @@ pub fn load_driver(drivers_dir: &Path, name: &str) -> Result<DriverProfile> {
     Ok(profile)
 }
 
-/// All driver directories, sorted by name.
+/// All drivers: the virtual `system` driver first, then directories by name.
 pub fn scan_drivers(drivers_dir: &Path) -> Vec<DriverProfile> {
-    list_dirs(drivers_dir)
-        .into_iter()
-        .filter_map(|path| {
-            let name = path.file_name()?.to_string_lossy().to_string();
-            load_driver(drivers_dir, &name).ok()
-        })
-        .collect()
+    let mut drivers = vec![DriverProfile::system()];
+    drivers.extend(
+        list_dirs(drivers_dir)
+            .into_iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_string_lossy().to_string();
+                if name.eq_ignore_ascii_case("system") {
+                    return None;
+                }
+                load_driver(drivers_dir, &name).ok()
+            }),
+    );
+    drivers
 }
 
 /// The exact JSON written to `drivers/<name>/icd.json`.
@@ -157,6 +172,13 @@ pub fn generate_icd(profile: &DriverProfile) -> Result<PathBuf> {
 /// Load a driver and make sure its manifest is current.
 pub fn prepare_driver(paths: &DeckPaths, name: &str) -> Result<PreparedDriver> {
     let profile = load_driver(&paths.drivers_dir(), name)?;
+    if profile.kind == DriverKind::System {
+        return Ok(PreparedDriver {
+            profile,
+            icd_path: PathBuf::new(),
+            lib_dir: PathBuf::new(),
+        });
+    }
     let icd_path = generate_icd(&profile)?;
     Ok(PreparedDriver {
         lib_dir: profile.lib_dir.clone(),
@@ -322,8 +344,31 @@ mod tests {
         fake_driver(tmp.path(), "turnip", "libvulkan_freedreno.so");
         fake_driver(tmp.path(), "swrast", "libvulkan_lvp.so");
         let drivers = scan_drivers(&tmp.path().join("drivers"));
-        assert_eq!(drivers.len(), 2);
-        assert_eq!(drivers[0].name, "swrast");
-        assert_eq!(drivers[1].name, "turnip");
+        assert_eq!(drivers.len(), 3);
+        assert_eq!(drivers[0].name, "system");
+        assert_eq!(drivers[1].name, "swrast");
+        assert_eq!(drivers[2].name, "turnip");
+    }
+
+    #[test]
+    fn system_driver_needs_no_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        let profile = load_driver(&missing, "system").unwrap();
+        assert_eq!(profile.kind, DriverKind::System);
+        assert_eq!(profile.name, "system");
+        assert!(profile.path.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn preparing_system_driver_has_no_icd_or_library_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let prepared = prepare_driver(&paths, "system").unwrap();
+        assert!(prepared.icd_path.as_os_str().is_empty());
+        assert!(prepared.lib_dir.as_os_str().is_empty());
+        assert!(prepared
+            .environment(Path::new("/data/data/com.termux/files/usr"))
+            .is_empty());
     }
 }

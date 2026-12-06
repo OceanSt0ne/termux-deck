@@ -47,6 +47,12 @@ pub enum Error {
 
     #[error("launch error: {0}")]
     Launch(String),
+
+    #[error("hub error: {0}")]
+    Hub(String),
+
+    #[error("discovery error: {0}")]
+    Discover(String),
 }
 
 impl Error {

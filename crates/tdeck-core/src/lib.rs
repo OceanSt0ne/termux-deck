@@ -5,12 +5,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bootstrap;
 pub mod config;
 pub mod containers;
+pub mod discover;
 pub mod drivers;
 pub mod dxvk;
 pub mod env;
 pub mod error;
+pub mod hub;
 pub mod launch;
 pub mod models;
 pub mod paths;
@@ -19,7 +22,14 @@ pub mod session;
 pub mod util;
 pub mod x11;
 
+pub use bootstrap::{auto_bootstrap, BootstrapReport};
+pub use discover::{
+    auto_discover, auto_discover_in, import_path, ComponentKind, DiscoverReport, Discovered,
+};
 pub use error::{Error, Result};
+pub use hub::{
+    builtin_sources, load_hub, save_hub, HubConfig, HubKind, HubSource, InstalledComponent,
+};
 pub use launch::{launch_game, LaunchPlan};
 pub use models::{
     ContainerInfo, DriverKind, DriverProfile, DxvkProfile, GameConfig, RunnerInfo, RunnerKind,

@@ -162,6 +162,35 @@ pub fn looks_like_prefix(path: &Path) -> bool {
     path.join("drive_c").is_dir() || path.join("system.reg").is_file()
 }
 
+/// Delete a container directory.
+///
+/// Refuses to remove a prefix that any game profile still references unless
+/// `force` is set. Returns [`Error::NotFound`] when the container is absent.
+pub fn delete_container(
+    paths: &DeckPaths,
+    name: &str,
+    force: bool,
+    games: &[GameConfig],
+) -> Result<()> {
+    let info = load_container(paths, name)?;
+    if !force {
+        let users: Vec<&str> = games
+            .iter()
+            .filter(|game| game.container == name)
+            .map(|game| game.id.as_str())
+            .collect();
+        if !users.is_empty() {
+            return Err(Error::Container(format!(
+                "container '{name}' is used by game(s) {} (use --force to delete)",
+                users.join(", ")
+            )));
+        }
+    }
+    fs::remove_dir_all(&info.path)
+        .map_err(|e| Error::io(format!("remove {}", info.path.display()), e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +256,43 @@ mod tests {
         let paths = DeckPaths::new(tmp.path());
         let info = ensure_container(&paths, "fresh", WineArch::Win64).unwrap();
         assert!(looks_like_prefix(&info.path));
+    }
+
+    #[test]
+    fn delete_refuses_containers_used_by_games() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "shared", WineArch::Win64).unwrap();
+        let mut game = GameConfig::sample("one");
+        game.container = "shared".into();
+
+        let err = delete_container(&paths, "shared", false, &[game.clone()]).unwrap_err();
+        assert!(matches!(err, Error::Container(_)));
+        assert!(info.path.is_dir());
+
+        delete_container(&paths, "shared", true, &[game]).unwrap();
+        assert!(!info.path.exists());
+    }
+
+    #[test]
+    fn delete_unused_container_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "unused", WineArch::Win64).unwrap();
+        delete_container(&paths, "unused", false, &[]).unwrap();
+        assert!(!info.path.exists());
+    }
+
+    #[test]
+    fn delete_missing_container_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        match delete_container(&paths, "ghost", false, &[]).unwrap_err() {
+            Error::NotFound { kind, name } => {
+                assert_eq!(kind, "container");
+                assert_eq!(name, "ghost");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 }

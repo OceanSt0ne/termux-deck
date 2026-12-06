@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::models::{validate_id, ContainerInfo, DxvkProfile};
-use crate::util::{atomic_write, list_dirs, now_unix, remove_file_if_exists};
+use crate::paths::DeckPaths;
+use crate::util::{atomic_write, copy_dir_all, list_dirs, now_unix, remove_file_if_exists};
 
 /// Marker written at the root of the Wine prefix.
 pub const MARKER_FILE: &str = ".tdeck-dxvk.toml";
@@ -98,6 +99,51 @@ pub fn scan_dxvk(dxvk_dir: &Path) -> Vec<DxvkProfile> {
             load_dxvk(dxvk_dir, &name).ok()
         })
         .collect()
+}
+
+/// Copy a DXVK / VKD3D-Proton tree into `dxvk/<name>` and verify it has
+/// 64-bit DLLs.
+///
+/// Existing releases are only replaced with `force`. A source without a
+/// 64-bit DLL directory is copied, rejected, then removed again.
+pub fn import_dxvk(
+    paths: &DeckPaths,
+    name: &str,
+    source: &Path,
+    force: bool,
+) -> Result<DxvkProfile> {
+    validate_id(name, "dxvk")?;
+    if !source.is_dir() {
+        return Err(Error::Driver(format!(
+            "dxvk source is not a directory: {}",
+            source.display()
+        )));
+    }
+    paths.ensure_layout()?;
+    let target = paths.dxvk_dir().join(name);
+    if target.exists() {
+        if !force {
+            return Err(Error::Driver(format!(
+                "dxvk '{name}' already exists (use --force to replace)"
+            )));
+        }
+        fs::remove_dir_all(&target)
+            .map_err(|e| Error::io(format!("remove {}", target.display()), e))?;
+    }
+    copy_dir_all(source, &target)?;
+    match load_dxvk(&paths.dxvk_dir(), name) {
+        Ok(profile) if profile.x64_dir.is_some() => Ok(profile),
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&target);
+            Err(Error::Driver(format!(
+                "dxvk '{name}' has no 64-bit DLL directory"
+            )))
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&target);
+            Err(err)
+        }
+    }
 }
 
 fn marker_path(container: &ContainerInfo) -> PathBuf {
@@ -345,5 +391,32 @@ mod tests {
         let (_, info) = container(tmp.path());
         let profile = load_dxvk(tmp.path(), "empty").unwrap();
         assert!(sync_dxvk(&info, &profile, false).is_err());
+    }
+
+    #[test]
+    fn import_dxvk_copies_a_release_with_64_bit_dlls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let source = tmp.path().join("incoming");
+        make_release(tmp.path(), "incoming", "v1");
+
+        let profile = import_dxvk(&paths, "2.5.3", &source, false).unwrap();
+        assert!(profile.x64_dir.is_some());
+        assert!(paths.dxvk_dir().join("2.5.3/x64/d3d11.dll").is_file());
+
+        assert!(import_dxvk(&paths, "2.5.3", &source, false).is_err());
+        import_dxvk(&paths, "2.5.3", &source, true).unwrap();
+    }
+
+    #[test]
+    fn import_dxvk_rejects_and_removes_release_without_dlls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let source = tmp.path().join("incoming-empty");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("README"), b"nothing").unwrap();
+
+        assert!(import_dxvk(&paths, "empty", &source, false).is_err());
+        assert!(!paths.dxvk_dir().join("empty").exists());
     }
 }

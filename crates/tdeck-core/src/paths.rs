@@ -8,6 +8,7 @@
 //! dxvk/<name>/{x64,x32}
 //! containers/<name>/          (a WINEPREFIX)
 //! games/<id>.toml
+//! cache/                       (downloads and extracted archives)
 //! logs/
 //! ```
 
@@ -76,6 +77,11 @@ impl DeckPaths {
         self.root.join("games")
     }
 
+    /// Scratch space for downloads and extracted archives.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -89,6 +95,7 @@ impl DeckPaths {
             self.dxvk_dir(),
             self.containers_dir(),
             self.games_dir(),
+            self.cache_dir(),
             self.logs_dir(),
         ] {
             std::fs::create_dir_all(&dir)
@@ -151,6 +158,7 @@ mod tests {
             paths.dxvk_dir(),
             paths.containers_dir(),
             paths.games_dir(),
+            paths.cache_dir(),
             paths.logs_dir(),
         ] {
             assert!(dir.is_dir(), "{} should exist", dir.display());

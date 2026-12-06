@@ -97,7 +97,7 @@ impl GameConfig {
             executable: "C:/Games/example.exe".to_string(),
             args: Vec::new(),
             container: "default".to_string(),
-            driver: "turnip".to_string(),
+            driver: "system".to_string(),
             dxvk: None,
             resolution: default_resolution(),
             runner: default_runner(),
@@ -249,10 +249,28 @@ impl DriverProfile {
             api_version: "1.3.0".to_string(),
         }
     }
+
+    /// The virtual driver that leaves Vulkan to the host / system loader.
+    ///
+    /// This profile has no directory, no ICD manifest and no private libraries;
+    /// using it makes launches inherit the system Vulkan setup instead.
+    pub fn system() -> Self {
+        Self {
+            name: "system".to_string(),
+            path: PathBuf::new(),
+            lib_dir: PathBuf::new(),
+            icd_path: PathBuf::new(),
+            vulkan_lib: None,
+            kind: DriverKind::System,
+            api_version: "1.3.0".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
+    /// Use whatever Vulkan driver the system already provides.
+    System,
     Turnip,
     MesaKgsl,
     MesaSwrast,
@@ -262,6 +280,9 @@ pub enum DriverKind {
 
 impl DriverKind {
     fn from_name_and_path(name: &str, path: &Path) -> Self {
+        if name.eq_ignore_ascii_case("system") {
+            return Self::System;
+        }
         let haystack = format!("{} {}", name.to_ascii_lowercase(), path.display()).to_ascii_lowercase();
         if haystack.contains("turnip") || haystack.contains("freedreno") {
             Self::Turnip
@@ -278,6 +299,7 @@ impl DriverKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::Turnip => "turnip",
             Self::MesaKgsl => "mesa-kgsl",
             Self::MesaSwrast => "swrast",
@@ -421,5 +443,10 @@ mod tests {
             DriverProfile::new("my-driver", "/d/my-driver").kind,
             DriverKind::Custom
         );
+        assert_eq!(
+            DriverProfile::new("System", "/d/System").kind,
+            DriverKind::System
+        );
+        assert_eq!(DriverProfile::system().kind, DriverKind::System);
     }
 }
