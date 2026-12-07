@@ -84,7 +84,40 @@ impl PerfPreset {
             PerfPreset::Custom => "Custom",
         }
     }
+
+    /// Engine Room label. Renames Battery to "Stability" and Overdrive to
+    /// "Performance" while keeping the preset itself unchanged.
+    pub const fn engine_label(self) -> &'static str {
+        match self {
+            PerfPreset::Battery => "Stability",
+            PerfPreset::Balanced => "Balanced",
+            PerfPreset::Overdrive => "Performance",
+            PerfPreset::MoboxExtreme => "Mobox Extreme",
+            PerfPreset::UnityFix => "Unity Fix",
+            PerfPreset::Custom => "Custom",
+        }
+    }
 }
+
+/// Presets shown in the Engine Room, in display order.
+pub const ENGINE_PRESETS: [PerfPreset; 6] = [
+    PerfPreset::Battery,
+    PerfPreset::Balanced,
+    PerfPreset::Overdrive,
+    PerfPreset::MoboxExtreme,
+    PerfPreset::UnityFix,
+    PerfPreset::Custom,
+];
+
+/// Engine Room labels matching [`ENGINE_PRESETS`], ready for `&[&str]`.
+pub const ENGINE_PRESET_LABELS: [&str; 6] = [
+    PerfPreset::Battery.engine_label(),
+    PerfPreset::Balanced.engine_label(),
+    PerfPreset::Overdrive.engine_label(),
+    PerfPreset::MoboxExtreme.engine_label(),
+    PerfPreset::UnityFix.engine_label(),
+    PerfPreset::Custom.engine_label(),
+];
 
 /// Windows services kept running inside the container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -627,6 +660,58 @@ mod tests {
             assert_eq!(preset.label(), expected.label());
         }
         assert_eq!(PerfPreset::MoboxExtreme.label(), "Mobox Extreme");
+    }
+
+    #[test]
+    fn engine_presets_order_and_labels() {
+        assert_eq!(
+            ENGINE_PRESETS,
+            [
+                PerfPreset::Battery,
+                PerfPreset::Balanced,
+                PerfPreset::Overdrive,
+                PerfPreset::MoboxExtreme,
+                PerfPreset::UnityFix,
+                PerfPreset::Custom,
+            ]
+        );
+        assert_eq!(
+            ENGINE_PRESET_LABELS,
+            [
+                "Stability",
+                "Balanced",
+                "Performance",
+                "Mobox Extreme",
+                "Unity Fix",
+                "Custom",
+            ]
+        );
+        for (preset, label) in ENGINE_PRESETS.iter().zip(ENGINE_PRESET_LABELS) {
+            assert_eq!(preset.engine_label(), label);
+        }
+        let labels: &[&str] = &ENGINE_PRESET_LABELS;
+        assert_eq!(labels.len(), ENGINE_PRESETS.len());
+        assert_eq!(PerfPreset::Battery.engine_label(), "Stability");
+        assert_eq!(PerfPreset::Overdrive.engine_label(), "Performance");
+        assert_eq!(
+            PerfPreset::Balanced.engine_label(),
+            PerfPreset::Balanced.label()
+        );
+    }
+
+    #[test]
+    fn engine_presets_keep_profile_flags() {
+        let stability = Tweaks::preset(PerfPreset::Battery);
+        assert_eq!(stability.perf_preset, PerfPreset::Battery);
+        assert_eq!(stability.box64.bigblock, 1);
+        assert_eq!(stability.graphics.dxvk_frame_rate, 30);
+        assert_eq!(stability.graphics.wsi_present_mode, "fifo");
+
+        let performance = Tweaks::preset(PerfPreset::Overdrive);
+        assert_eq!(performance.perf_preset, PerfPreset::Overdrive);
+        assert_eq!(performance.box64.bigblock, 3);
+        assert_eq!(performance.graphics.dxvk_frame_rate, 0);
+        assert_eq!(performance.graphics.wsi_present_mode, "immediate");
     }
 
     #[test]

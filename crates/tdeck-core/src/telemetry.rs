@@ -178,6 +178,66 @@ pub fn process_counts() -> (usize, usize) {
     (wine, boxed)
 }
 
+/// Number of live processes whose environment has `WINEPREFIX` equal to `prefix`.
+///
+/// Best effort: unreadable `/proc/<pid>/environ` entries are skipped.
+pub fn prefix_process_count(prefix: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(environ) = std::fs::read(entry.path().join("environ")) {
+            if environ_has_prefix(&environ, prefix) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Does a NUL-separated environ block contain `WINEPREFIX=<prefix>`?
+///
+/// Trailing slashes are ignored and, when both paths can be canonicalized, the
+/// canonical paths are compared as well.
+pub fn environ_has_prefix(environ: &[u8], prefix: &Path) -> bool {
+    let Some(prefix) = prefix.to_str() else {
+        return false;
+    };
+    let wanted = normalize_path(prefix);
+    let canonical = std::fs::canonicalize(prefix).ok();
+    for entry in environ.split(|byte| *byte == 0) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some(value) = entry.strip_prefix("WINEPREFIX=") else {
+            continue;
+        };
+        if normalize_path(value) == wanted {
+            return true;
+        }
+        if let (Some(canonical), Ok(candidate)) =
+            (canonical.as_deref(), std::fs::canonicalize(value))
+        {
+            if candidate.as_path() == canonical {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_path(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -339,6 +399,23 @@ mod tests {
         let text = "0: 200Mhz\n1: 500Mhz *\n2: 800Mhz\n";
         assert_eq!(parse_active_sclk(text), Some(500));
         assert_eq!(parse_active_sclk("0: 200Mhz\n"), None);
+    }
+
+    #[test]
+    fn environ_matches_wineprefix() {
+        let environ = b"WINEPREFIX=/tmp/x\0PATH=/bin\0";
+        assert!(environ_has_prefix(environ, Path::new("/tmp/x")));
+        assert!(environ_has_prefix(environ, Path::new("/tmp/x/")));
+        assert!(!environ_has_prefix(environ, Path::new("/tmp/xy")));
+        assert!(!environ_has_prefix(b"", Path::new("/tmp/x")));
+    }
+
+    #[test]
+    fn environ_prefix_with_spaces() {
+        let environ = b"WINEPREFIX=/tmp/my prefix\0HOME=/root\0";
+        assert!(environ_has_prefix(environ, Path::new("/tmp/my prefix")));
+        assert!(environ_has_prefix(environ, Path::new("/tmp/my prefix/")));
+        assert!(!environ_has_prefix(environ, Path::new("/tmp/my")));
     }
 
     #[test]

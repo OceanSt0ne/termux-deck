@@ -337,6 +337,14 @@ pub struct ContainerInfo {
     pub services_mode: Option<String>,
     /// Extra drives mapped into `dosdevices/`.
     pub drive_maps: Vec<DriveMap>,
+    /// Driver used when the container is launched without a game profile.
+    pub default_driver: Option<String>,
+    /// DXVK build used when the container is launched without a game profile.
+    pub default_dxvk: Option<String>,
+    /// Resolution used by the container's virtual desktop.
+    pub default_resolution: Option<String>,
+    /// Performance preset used when the container is launched without a game.
+    pub default_perf_preset: Option<crate::tweaks::PerfPreset>,
 }
 
 impl ContainerInfo {
@@ -350,6 +358,10 @@ impl ContainerInfo {
             windows_version: None,
             services_mode: None,
             drive_maps: Vec::new(),
+            default_driver: None,
+            default_dxvk: None,
+            default_resolution: None,
+            default_perf_preset: None,
         }
     }
 

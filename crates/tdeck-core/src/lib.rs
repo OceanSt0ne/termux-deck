@@ -7,6 +7,7 @@
 
 pub mod bootstrap;
 pub mod config;
+pub mod container_runner;
 pub mod containers;
 pub mod discover;
 pub mod drivers;
@@ -25,6 +26,11 @@ pub mod util;
 pub mod x11;
 
 pub use bootstrap::{auto_bootstrap, BootstrapReport};
+pub use container_runner::{
+    container_status, kill_container, launch_container_desktop, launch_container_tool,
+    plan_container_launch, ContainerStatus, ContainerTool,
+};
+pub use containers::{set_container_defaults, ContainerDefaults};
 pub use discover::{
     auto_discover, auto_discover_in, import_path, ComponentKind, DiscoverReport, Discovered,
 };

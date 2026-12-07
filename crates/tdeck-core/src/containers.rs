@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::models::{validate_id, ContainerInfo, DriveMap, GameConfig, WineArch};
+use crate::models::{
+    validate_id, validate_resolution, ContainerInfo, DriveMap, GameConfig, WineArch,
+};
 use crate::paths::DeckPaths;
 use crate::util::{
     atomic_write, copy_dir_all, ensure_symlink, list_dirs, now_unix, remove_file_if_exists,
@@ -39,6 +41,14 @@ struct ContainerMeta {
     pub services_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drive_maps: Vec<DriveMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dxvk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_perf_preset: Option<crate::tweaks::PerfPreset>,
 }
 
 /// Create a prefix skeleton, or return the existing one unchanged.
@@ -76,6 +86,10 @@ pub fn create_container(
         windows_version: None,
         services_mode: None,
         drive_maps: Vec::new(),
+        default_driver: None,
+        default_dxvk: None,
+        default_resolution: None,
+        default_perf_preset: None,
     };
     link_auto_drives(&path, &auto_drive_candidates(), &mut meta);
     write_meta(&path, &meta)?;
@@ -159,6 +173,10 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         windows_version: None,
         services_mode: None,
         drive_maps: Vec::new(),
+        default_driver: None,
+        default_dxvk: None,
+        default_resolution: None,
+        default_perf_preset: None,
     });
     Ok(ContainerInfo {
         name: name.to_string(),
@@ -169,6 +187,10 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         windows_version: meta.windows_version,
         services_mode: meta.services_mode,
         drive_maps: meta.drive_maps,
+        default_driver: meta.default_driver,
+        default_dxvk: meta.default_dxvk,
+        default_resolution: meta.default_resolution,
+        default_perf_preset: meta.default_perf_preset,
     })
 }
 
@@ -211,6 +233,10 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
         windows_version: None,
         services_mode: None,
         drive_maps: Vec::new(),
+        default_driver: None,
+        default_dxvk: None,
+        default_resolution: None,
+        default_perf_preset: None,
     });
     meta.wine_version = Some(version.to_string());
     write_meta(&info.path, &meta)
@@ -219,6 +245,69 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
 /// Path of a container, without checking that it exists.
 pub fn container_path(paths: &DeckPaths, name: &str) -> PathBuf {
     paths.containers_dir().join(name)
+}
+
+/// Defaults used when a container is launched without a game profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerDefaults {
+    /// Driver name; `None` uses the system Vulkan setup.
+    pub driver: Option<String>,
+    /// DXVK build name; `None` leaves the prefix untouched.
+    pub dxvk: Option<String>,
+    /// Virtual-desktop resolution; `None` uses `1280x720`.
+    pub resolution: Option<String>,
+    /// Performance preset; `None` uses `Balanced`.
+    pub perf_preset: Option<crate::tweaks::PerfPreset>,
+}
+
+impl ContainerDefaults {
+    /// Read the launch defaults recorded for a container.
+    pub fn from_info(info: &ContainerInfo) -> Self {
+        Self {
+            driver: info.default_driver.clone(),
+            dxvk: info.default_dxvk.clone(),
+            resolution: info.default_resolution.clone(),
+            perf_preset: info.default_perf_preset,
+        }
+    }
+}
+
+fn normalized_optional(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Store the defaults used when launching this container directly.
+///
+/// Empty driver / DXVK names mean "unset"; a resolution must look like
+/// `WIDTHxHEIGHT`. All other metadata is preserved.
+pub fn set_container_defaults(
+    paths: &DeckPaths,
+    name: &str,
+    defaults: &ContainerDefaults,
+) -> Result<()> {
+    let resolution = match defaults
+        .resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            validate_resolution(value)?;
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.default_driver = normalized_optional(&defaults.driver);
+    meta.default_dxvk = normalized_optional(&defaults.dxvk);
+    meta.default_resolution = resolution;
+    meta.default_perf_preset = defaults.perf_preset;
+    write_meta(&info.path, &meta)
 }
 
 /// Copy an existing container's whole prefix to a new container id.
@@ -337,6 +426,10 @@ fn read_or_new_meta(info: &ContainerInfo) -> ContainerMeta {
         windows_version: info.windows_version.clone(),
         services_mode: info.services_mode.clone(),
         drive_maps: info.drive_maps.clone(),
+        default_driver: info.default_driver.clone(),
+        default_dxvk: info.default_dxvk.clone(),
+        default_resolution: info.default_resolution.clone(),
+        default_perf_preset: info.default_perf_preset,
     })
 }
 
@@ -608,6 +701,10 @@ mod tests {
         assert_eq!(info.windows_version, None);
         assert_eq!(info.services_mode, None);
         assert!(info.drive_maps.is_empty());
+        assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_dxvk, None);
+        assert_eq!(info.default_resolution, None);
+        assert_eq!(info.default_perf_preset, None);
     }
 
     #[test]
@@ -618,6 +715,17 @@ mod tests {
         fs::write(source.path.join("drive_c/game.exe"), b"bin").unwrap();
         set_windows_version(&paths, "src", "Windows 11").unwrap();
         set_services_mode(&paths, "src", "FULL").unwrap();
+        set_container_defaults(
+            &paths,
+            "src",
+            &ContainerDefaults {
+                driver: Some("turnip".into()),
+                dxvk: Some("2.5.3".into()),
+                resolution: Some("1600x720".into()),
+                perf_preset: Some(crate::tweaks::PerfPreset::Battery),
+            },
+        )
+        .unwrap();
 
         let clone = clone_container(&paths, "src", "dst").unwrap();
         assert_eq!(
@@ -634,6 +742,13 @@ mod tests {
         );
         assert_eq!(clone.windows_version.as_deref(), Some("Windows 11"));
         assert_eq!(clone.services_mode.as_deref(), Some("full"));
+        assert_eq!(clone.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(clone.default_dxvk.as_deref(), Some("2.5.3"));
+        assert_eq!(clone.default_resolution.as_deref(), Some("1600x720"));
+        assert_eq!(
+            clone.default_perf_preset,
+            Some(crate::tweaks::PerfPreset::Battery)
+        );
         assert!(clone_container(&paths, "src", "dst").is_err());
     }
 
@@ -819,5 +934,60 @@ mod tests {
             Some("full")
         );
         assert!(set_services_mode(&paths, "svc", "bogus").is_err());
+    }
+
+    #[test]
+    fn container_defaults_round_trip_and_preserve_other_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        set_windows_version(&paths, "direct", "Windows 11").unwrap();
+        set_services_mode(&paths, "direct", "essential").unwrap();
+
+        let defaults = ContainerDefaults {
+            driver: Some("turnip".into()),
+            dxvk: Some("2.5.3".into()),
+            resolution: Some("1920x1080".into()),
+            perf_preset: Some(crate::tweaks::PerfPreset::Overdrive),
+        };
+        set_container_defaults(&paths, "direct", &defaults).unwrap();
+
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(ContainerDefaults::from_info(&info), defaults);
+        assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
+        assert_eq!(info.services_mode.as_deref(), Some("essential"));
+
+        let cleared = ContainerDefaults {
+            driver: Some("  ".into()),
+            dxvk: Some(String::new()),
+            resolution: None,
+            perf_preset: None,
+        };
+        set_container_defaults(&paths, "direct", &cleared).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_dxvk, None);
+        assert_eq!(info.default_resolution, None);
+        assert_eq!(info.default_perf_preset, None);
+        assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
+    }
+
+    #[test]
+    fn invalid_container_default_resolution_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        set_container_defaults(&paths, "direct", &ContainerDefaults::default()).unwrap();
+
+        let bad = ContainerDefaults {
+            resolution: Some("wide".into()),
+            ..ContainerDefaults::default()
+        };
+        let err = set_container_defaults(&paths, "direct", &bad).unwrap_err();
+        assert!(matches!(err, Error::InvalidConfig(_)));
+        assert_eq!(
+            load_container(&paths, "direct").unwrap().default_resolution,
+            None
+        );
     }
 }
