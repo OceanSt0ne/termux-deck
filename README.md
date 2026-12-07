@@ -156,10 +156,23 @@ root. Entry points: TUI `i`; cockpit Flight Deck **Import / Scan**.
 
 ## Remote Hub
 
-The Remote Hub reads a catalogue from `hub.toml` in the data root. Built-in
-sources cover `K11MCH1/AdrenoToolsDrivers` (Turnip), `doitsujin/dxvk`,
-`HansKristian-Work/vkd3d-proton`, `ptitSeb/box64`,
-`GloriousEggroll/wine-ge-custom` and `AndreRH/hangover`.
+The Remote Hub reads a catalogue from `hub.toml` in the data root; when the file
+is absent it uses the built-in catalogue. Built-in sources:
+
+| Source | Kind | What it brings |
+|---|---|---|
+| `K11MCH1/AdrenoToolsDrivers` | driver | Turnip / Mesa Vulkan driver for Adreno |
+| `MrPurple666/purple-turnip` | driver | Purple Turnip; `.zip`, `.adpkg` and `.tar.*` archives |
+| `sabamdarif/termux-desktop` | driver | Mesa Freedreno/Turnip `mesa-freedreno`/`turnip` assets for `arm64`/`aarch64` |
+| `doitsujin/dxvk` | DXVK | Direct3D 9/10/11 to Vulkan |
+| `pythonlover02/DXVK-Sarek` | DXVK | DXVK-Sarek for Vulkan 1.1/1.2 |
+| `HansKristian-Work/vkd3d-proton` | DXVK | Direct3D 12 to Vulkan |
+| `ptitSeb/box64` | runner | x86_64 emulator for ARM64 |
+| `GameNative/proton-wine` | runner | ARM64EC Proton/Wine; `.wcp`, `.wcp.xz` and `.tar.xz` into `runners/` |
+| `alexvorxx/hangover-termux` | runner | native Hangover Wine for Termux Bionic, no proot |
+| `Kron4ek/Wine-Builds` | runner | Wine Staging/Proton `amd64`/`amd64-wow64` for Box64 |
+| `GloriousEggroll/wine-ge-custom` | runner | Wine-GE Proton build |
+| `AndreRH/hangover` | runner | Wine for ARM64 with WoW64 |
 
 ```toml
 # ~/.local/share/termux-deck/hub.toml
@@ -182,9 +195,22 @@ url = "https://example.com/wine-build.tar.zst"
 ```
 
 A download accepts a catalogue name, an `owner/repo` pair, or a direct archive
-URL. For GitHub, TermuxDeck queries the latest release through the API and scores
-assets, preferring archives and `kind`/`android`/`aarch64`/`arm64` keywords. It
-downloads with `curl`, extracts the archive and imports the result. Custom
+URL. For GitHub, TermuxDeck queries the latest release through the API and picks
+assets per source. Checksum and source-only files are rejected. Termux Desktop
+requires an `arm64`/`aarch64` asset, Purple Turnip prefers ARM builds,
+`proton-wine` requires `arm64ec`, Hangover accepts the Termux `bionic` build,
+Box64 requires `aarch64`/`arm64`, Kron4ek requires `amd64` and prefers
+`amd64-wow64`, DXVK-Sarek requires `sarek`, and official DXVK uses the
+`.tar.gz` x64/x32 DLLs. Downloads go through `curl`; `.adpkg`, `.wcp`,
+`.wcp.xz`, `.tar.bz2` and plain `.tar` are recognised by extension or magic and
+extracted. Driver archives land in `drivers/<name>/lib/` with a generated
+`icd.json`; runner archives land in `runners/<name>/`.
+
+Box64 is special: when a release ships an `aarch64`/`arm64` binary it is
+installed as `runners/box64-<tag>/bin/box64`; otherwise TermuxDeck downloads the
+release `tarball_url` and builds it with
+`cmake -B build -DTERMUX=1 -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`
+followed by `cmake --build build -j<nproc>`, then installs the same path. Custom
 entries use `[[sources]]` with kind `driver`, `runner` or `dxvk`. The network is
 touched only when you invoke a download. Entry points: TUI `m`; cockpit Flight
 Deck **Remote Hub**.
@@ -533,7 +559,8 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
   `driver = "system"` to use the host Vulkan stack. `tdeck list` reports the
   components of every profile.
 * **Remote Hub download fails** — install `curl`, `tar`, `unzip`, `zstd`, `xz`
-  and `binutils`; check the network and the entries in `hub.toml`.
+  and `binutils`; the Box64 source-build fallback also needs `cmake` and a
+  compiler. Check the network and the entries in `hub.toml`.
 * **Discovery finds nothing** — check the scan roots, place an unpacked driver
   containing `lib/libvulkan_*.so`, or use **Import / Scan** in the cockpit
   Flight Deck. In the TUI press `i`.

@@ -182,14 +182,41 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 Каталог источников — `hub.toml` в корне данных. Встроены
 `K11MCH1/AdrenoToolsDrivers` (Turnip), `doitsujin/dxvk`,
 `HansKristian-Work/vkd3d-proton`, `ptitSeb/box64`,
-`GloriousEggroll/wine-ge-custom` и `AndreRH/hangover`.
+`GloriousEggroll/wine-ge-custom` и `AndreRH/hangover`. К ним добавлены:
+
+* `MrPurple666/purple-turnip` — драйвер; `.zip`, `.adpkg` и `.tar.*`;
+  распаковывает `libvulkan_freedreno.so` в `drivers/<name>/lib/` и генерирует
+  `icd.json`.
+* `sabamdarif/termux-desktop` — драйвер; ассеты `mesa-freedreno` и `turnip`
+  для `arm64` и `aarch64`.
+* `GameNative/proton-wine` — раннер; `arm64ec`; `.wcp`, `.wcp.xz` и `.tar.xz`
+  в `runners/`.
+* `alexvorxx/hangover-termux` — native Termux Bionic Wine без proot.
+* `Kron4ek/Wine-Builds` — Wine Staging/Proton `amd64`/`amd64-wow64` для Box64.
+* `pythonlover02/DXVK-Sarek` — DXVK для Vulkan 1.1/1.2.
 
 Источник задаётся именем из каталога, строкой `owner/repo` или прямой ссылкой
-на архив. Для `owner/repo` берётся последний релиз через GitHub API, а среди
-ассетов предпочитаются архивы и файлы с ключевыми словами `kind`, `android`,
-`aarch64` и `arm64`. Загрузка идёт через `curl`, затем архив распаковывается и
-импортируется. Свои записи добавляются в `hub.toml` как `[[sources]]` с видом
-`driver`, `runner` или `dxvk`:
+на архив. Для `owner/repo` берётся последний релиз через GitHub API. Выбор
+ассета зависит от источника. Файлы только с контрольными суммами или
+исходниками отклоняются. Для Termux Desktop нужен ассет `arm64`/`aarch64`,
+Purple Turnip предпочитает
+ARM-сборки, `proton-wine` требует `arm64ec`, Hangover принимает Termux-сборку
+`bionic`, Box64 требует `aarch64`/`arm64`, Kron4ek требует `amd64` с
+предпочтением `amd64-wow64`, DXVK-Sarek требует `sarek`. Официальный DXVK
+берётся из своего `.tar.gz` с DLL x64/x32.
+
+`.adpkg`, `.wcp`, `.wcp.xz`, `.tar.bz2` и обычный `.tar` определяются по
+расширению или по magic и распаковываются. Загрузка идёт через `curl`, затем
+архивы драйверов ставятся в `drivers/<name>/lib/` со сгенерированным
+`icd.json`, а архивы раннеров — в `runners/<name>/`.
+
+Если в релизе Box64 есть бинарник `aarch64`/`arm64`, он ставится в
+`runners/box64-<tag>/bin/box64`; иначе скачивается `tarball_url` релиза и
+сборка идёт через
+`cmake -B build -DTERMUX=1 -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`,
+затем `cmake --build build -j<nproc>`, и результат ставится по тому же пути.
+Свои записи добавляются в `hub.toml` как `[[sources]]` с видом `driver`,
+`runner` или `dxvk`:
 
 ```toml
 # ~/.local/share/termux-deck/hub.toml
@@ -212,7 +239,7 @@ url = "https://example.com/wine-build.tar.zst"
 ```
 
 Сеть используется только при явном запуске загрузки. Точки входа: `m` в TUI и
-модальная форма Download from GitHub/URL в кокпите.
+**Remote Hub** в Flight Deck кокпита (модальная форма Download from GitHub/URL).
 
 ## Cockpit GUI
 
