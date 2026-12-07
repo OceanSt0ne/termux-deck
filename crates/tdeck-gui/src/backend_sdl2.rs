@@ -33,9 +33,7 @@ pub fn run(paths: DeckPaths) -> Result<()> {
         .opengl()
         .build()
         .map_err(|e| GuiError::Backend(e.to_string()))?;
-    let gl_context = window
-        .gl_create_context()
-        .map_err(GuiError::Backend)?;
+    let gl_context = window.gl_create_context().map_err(GuiError::Backend)?;
     window
         .gl_make_current(&gl_context)
         .map_err(GuiError::Backend)?;
@@ -44,9 +42,7 @@ pub fn run(paths: DeckPaths) -> Result<()> {
     // Safety: the GL context is current on this thread for the whole loop and
     // the loader closure stays valid as long as `video` (and thus SDL) lives.
     let gl = unsafe {
-        glow::Context::from_loader_function(|name| {
-            video.gl_get_proc_address(name) as *const _
-        })
+        glow::Context::from_loader_function(|name| video.gl_get_proc_address(name) as *const _)
     };
 
     let mut imgui = Context::create();
@@ -58,9 +54,8 @@ pub fn run(paths: DeckPaths) -> Result<()> {
     crate::theme::apply(&mut imgui);
 
     let mut platform = SdlPlatform::new(&mut imgui);
-    let mut renderer =
-        imgui_glow_renderer::AutoRenderer::new(gl, &mut imgui)
-            .map_err(|e| GuiError::Imgui(e.to_string()))?;
+    let mut renderer = imgui_glow_renderer::AutoRenderer::new(gl, &mut imgui)
+        .map_err(|e| GuiError::Imgui(e.to_string()))?;
     let mut event_pump = sdl.event_pump().map_err(GuiError::Backend)?;
 
     loop {

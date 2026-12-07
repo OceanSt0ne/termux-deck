@@ -195,11 +195,10 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
             .driver
             .clone()
             .filter(|name| !name.eq_ignore_ascii_case("system"));
-        let dxvk = state
-            .launch_options
-            .dxvk
-            .clone()
-            .filter(|name| !name.eq_ignore_ascii_case("none") && !name.eq_ignore_ascii_case("off"));
+        let dxvk =
+            state.launch_options.dxvk.clone().filter(|name| {
+                !name.eq_ignore_ascii_case("none") && !name.eq_ignore_ascii_case("off")
+            });
         let resolution = state.launch_options.resolution.clone();
         let preset = ENGINE_PRESETS.get(preset_index).copied();
         let runner = state.launch_options.runner.clone();

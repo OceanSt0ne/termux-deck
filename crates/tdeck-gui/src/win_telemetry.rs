@@ -8,6 +8,7 @@ use crate::state::{GuiState, LogFilter};
 use crate::theme;
 
 pub fn draw(ui: &Ui, state: &mut GuiState) {
+    let download_progress = state.download_progress.clone();
     ui.window("Avionics Telemetry - Live Logs & System Monitor")
         .position([804.0, 512.0], Condition::FirstUseEver)
         .size([620.0, 430.0], Condition::FirstUseEver)
@@ -35,6 +36,10 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
                 .take(200)
                 .map(|line| ((*line).to_string(), classify(line)))
                 .collect();
+
+            if let Some(progress) = download_progress.as_ref() {
+                crate::theme::download_progress_bar(ui, progress);
+            }
 
             ui.child_window("##telemetry-log")
                 .size([0.0, 190.0])

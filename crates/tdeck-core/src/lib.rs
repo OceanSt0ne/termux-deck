@@ -37,9 +37,10 @@ pub use discover::{
 };
 pub use error::{Error, Result};
 pub use hub::{
-    available_sources, builtin_sources, fetch_repo_releases, fetch_source_releases,
-    install_from_hub, load_hub, save_hub, HubConfig, HubKind, HubSource, InstalledComponent,
-    ReleaseAsset, ReleaseVersion,
+    available_sources, builtin_sources, download_url_with_progress, fetch_repo_releases,
+    fetch_source_releases, install_from_hub, install_from_hub_with_progress, load_hub, save_hub,
+    DownloadProgress, HubConfig, HubKind, HubSource, InstalledComponent, ReleaseAsset,
+    ReleaseVersion,
 };
 pub use launch::{launch_game, launch_game_with_x11_backend, LaunchPlan};
 pub use models::{

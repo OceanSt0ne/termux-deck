@@ -8,8 +8,9 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +65,17 @@ pub struct InstalledComponent {
     pub kind: HubKind,
     pub name: String,
     pub path: PathBuf,
+}
+
+/// Real-time progress for one remote-hub download / install.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadProgress {
+    pub item_name: String,
+    pub stage: String,
+    pub percent: Option<f32>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
 }
 
 /// One downloadable asset from a GitHub release.
@@ -308,6 +320,17 @@ impl HubClient {
         install_from_hub(&self.paths, source, version, asset_name, log)
     }
 
+    pub fn install_from_hub_with_progress(
+        &self,
+        source: &HubSource,
+        version: Option<&str>,
+        asset_name: Option<&str>,
+        log: &mut dyn FnMut(&str),
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<InstalledComponent> {
+        install_from_hub_with_progress(&self.paths, source, version, asset_name, log, on_progress)
+    }
+
     pub fn fetch_source_releases(
         &self,
         source: &HubSource,
@@ -329,6 +352,17 @@ impl HubClient {
     ) -> Result<InstalledComponent> {
         download_url(&self.paths, url, name_hint, kind_hint, log)
     }
+
+    pub fn download_url_with_progress(
+        &self,
+        url: &str,
+        name_hint: Option<&str>,
+        kind_hint: Option<HubKind>,
+        log: &mut dyn FnMut(&str),
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<InstalledComponent> {
+        download_url_with_progress(&self.paths, url, name_hint, kind_hint, log, on_progress)
+    }
 }
 
 /// Resolve and install one catalogue entry (latest release).
@@ -349,13 +383,32 @@ pub fn install_from_hub(
     asset_name: Option<&str>,
     log: &mut dyn FnMut(&str),
 ) -> Result<InstalledComponent> {
+    install_from_hub_with_progress(paths, source, version, asset_name, log, &mut |_| {})
+}
+
+/// Progress-aware variant of [`install_from_hub`].
+pub fn install_from_hub_with_progress(
+    paths: &DeckPaths,
+    source: &HubSource,
+    version: Option<&str>,
+    asset_name: Option<&str>,
+    log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<InstalledComponent> {
     if let Some(url) = &source.url {
         if version.is_some() || asset_name.is_some() {
             return Err(Error::Hub(
                 "version selection requires a GitHub repository source".to_string(),
             ));
         }
-        return download_url(paths, url, Some(&source.name), Some(source.kind), log);
+        return download_url_with_progress(
+            paths,
+            url,
+            Some(&source.name),
+            Some(source.kind),
+            log,
+            on_progress,
+        );
     }
 
     let repo = source.repo.as_deref().ok_or_else(|| {
@@ -373,9 +426,9 @@ pub fn install_from_hub(
         if let Some(asset_name) = asset_name {
             let (tag, url, asset) = select_asset_by_name(&release, asset_name)?;
             log(&format!("selected {asset} ({tag})"));
-            return install_box64_archive(paths, &url, &asset, &tag, log);
+            return install_box64_archive(paths, &url, &asset, &tag, log, on_progress);
         }
-        return download_box64(paths, source, &release, &tag, log);
+        return download_box64(paths, source, &release, &tag, log, on_progress);
     }
 
     let selected = match asset_name {
@@ -386,7 +439,14 @@ pub fn install_from_hub(
         .ok_or_else(|| Error::Hub(format!("no release asset for hub source '{}'", source.name)))?;
     log(&format!("selected {asset} ({tag})"));
     let name = versioned_component_name(&source.name, &tag);
-    download_url(paths, &url, Some(&name), Some(source.kind), log)
+    download_url_with_progress(
+        paths,
+        &url,
+        Some(&name),
+        Some(source.kind),
+        log,
+        on_progress,
+    )
 }
 
 /// Lowercased source name plus sanitized release tag, e.g.
@@ -433,14 +493,15 @@ fn download_box64(
     release_json: &str,
     tag: &str,
     log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<InstalledComponent> {
     if let Some((tag, url, asset)) = select_source_asset(source, release_json)? {
         log(&format!("selected {asset} ({tag})"));
-        return install_box64_archive(paths, &url, &asset, &tag, log);
+        return install_box64_archive(paths, &url, &asset, &tag, log, on_progress);
     }
 
     log("no ARM64 box64 asset published; building from source");
-    build_box64(paths, release_json, tag, log)
+    build_box64(paths, release_json, tag, log, on_progress)
 }
 
 fn install_box64_archive(
@@ -449,9 +510,11 @@ fn install_box64_archive(
     asset: &str,
     tag: &str,
     log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<InstalledComponent> {
-    let (download_path, extract_dir) =
-        fetch_and_extract(paths, url, &format!("box64-{}", sanitize_name(tag)), log)?;
+    let item_name = format!("box64-{}", sanitize_name(tag));
+    let (download_path, extract_dir, summary) =
+        fetch_and_extract_with_progress(paths, url, &item_name, &item_name, log, on_progress)?;
     let result = (|| {
         let binary = find_box64_binary(&extract_dir)
             .ok_or_else(|| Error::Hub(format!("no box64 binary found in {asset}")))?;
@@ -459,7 +522,16 @@ fn install_box64_archive(
     })();
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_file(&download_path);
-    result
+    let installed = result?;
+    emit_stage(
+        &item_name,
+        "Done",
+        summary.total_bytes.map(|_| 100.0),
+        summary.downloaded_bytes,
+        summary.total_bytes,
+        on_progress,
+    );
+    Ok(installed)
 }
 
 /// Build Box64 from the GitHub source tarball with the Termux CMake flags.
@@ -468,6 +540,7 @@ fn build_box64(
     release_json: &str,
     tag: &str,
     log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<InstalledComponent> {
     if which("cmake").is_none() {
         return Err(Error::Hub("cmake not found on PATH".to_string()));
@@ -475,18 +548,27 @@ fn build_box64(
     let tarball = release_tarball_url(release_json)?;
     paths.ensure_layout()?;
 
+    let item_name = format!("box64-{}", sanitize_name(tag));
     let stamp = format!("{}-{}", std::process::id(), sanitize_name(tag));
     let download_path = paths
         .cache_dir()
         .join(format!("box64-source-{stamp}.tar.gz"));
     let _ = fs::remove_file(&download_path);
     log(&format!("downloading {tarball}"));
-    curl_download(&tarball, &download_path)?;
+    let summary = curl_download_with_progress(&tarball, &download_path, &item_name, on_progress)?;
 
     let extract_dir = paths.cache_dir().join(format!("box64-source-{stamp}"));
     let _ = fs::remove_dir_all(&extract_dir);
 
     let result = (|| {
+        emit_stage(
+            &item_name,
+            "Extracting",
+            Some(100.0),
+            summary.downloaded_bytes,
+            summary.total_bytes,
+            on_progress,
+        );
         extract_hub_archive(&download_path, &extract_dir)?;
         let source_dir = find_cmake_root(&extract_dir).ok_or_else(|| {
             Error::Hub("no CMakeLists.txt found in box64 source tarball".to_string())
@@ -495,6 +577,14 @@ fn build_box64(
             .map(|n| n.get())
             .unwrap_or(1)
             .to_string();
+        emit_stage(
+            &item_name,
+            "Compiling Box64 (CMake)",
+            Some(100.0),
+            summary.downloaded_bytes,
+            summary.total_bytes,
+            on_progress,
+        );
         run_logged(
             "cmake",
             &[
@@ -524,7 +614,16 @@ fn build_box64(
 
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_file(&download_path);
-    result
+    let installed = result?;
+    emit_stage(
+        &item_name,
+        "Done",
+        summary.total_bytes.map(|_| 100.0),
+        summary.downloaded_bytes,
+        summary.total_bytes,
+        on_progress,
+    );
+    Ok(installed)
 }
 
 fn install_box64_binary(paths: &DeckPaths, binary: &Path, tag: &str) -> Result<InstalledComponent> {
@@ -596,6 +695,18 @@ pub fn download_url(
     kind_hint: Option<HubKind>,
     log: &mut dyn FnMut(&str),
 ) -> Result<InstalledComponent> {
+    download_url_with_progress(paths, url, name_hint, kind_hint, log, &mut |_| {})
+}
+
+/// Progress-aware variant of [`download_url`].
+pub fn download_url_with_progress(
+    paths: &DeckPaths,
+    url: &str,
+    name_hint: Option<&str>,
+    kind_hint: Option<HubKind>,
+    log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<InstalledComponent> {
     let file_name = url_file_name(url);
     if archive_suffix(&file_name).is_none() {
         return Err(Error::Hub(format!(
@@ -607,23 +718,36 @@ pub fn download_url(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("download");
-    let download_name = sanitize_name(name_hint.unwrap_or(stem));
-    let (download_path, extract_dir) = fetch_and_extract(paths, url, &download_name, log)?;
+    let item_name = name_hint.unwrap_or(stem);
+    let download_name = sanitize_name(item_name);
+    let (download_path, extract_dir, summary) =
+        fetch_and_extract_with_progress(paths, url, &download_name, item_name, log, on_progress)?;
 
     let result = install_from_tree(paths, &extract_dir, name_hint, kind_hint, &file_name, log);
 
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_file(&download_path);
-    result
+    let installed = result?;
+    emit_stage(
+        item_name,
+        "Done",
+        summary.total_bytes.map(|_| 100.0),
+        summary.downloaded_bytes,
+        summary.total_bytes,
+        on_progress,
+    );
+    Ok(installed)
 }
 
 /// Download and extract an archive into a cache directory.
-fn fetch_and_extract(
+fn fetch_and_extract_with_progress(
     paths: &DeckPaths,
     url: &str,
-    name_hint: &str,
+    download_name: &str,
+    item_name: &str,
     log: &mut dyn FnMut(&str),
-) -> Result<(PathBuf, PathBuf)> {
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<(PathBuf, PathBuf, DownloadSummary)> {
     paths.ensure_layout()?;
     let file_name = url_file_name(url);
     let suffix = archive_suffix(&file_name).ok_or_else(|| {
@@ -632,7 +756,7 @@ fn fetch_and_extract(
         ))
     })?;
 
-    let download_name = sanitize_name(name_hint);
+    let download_name = sanitize_name(download_name);
     let download_path = paths.cache_dir().join(format!(
         "download-{}-{}{}",
         download_name,
@@ -642,16 +766,29 @@ fn fetch_and_extract(
     let _ = fs::remove_file(&download_path);
 
     log(&format!("downloading {url}"));
-    curl_download(url, &download_path)?;
+    let summary = curl_download_with_progress(url, &download_path, item_name, on_progress)?;
     log(&format!("downloaded {}", download_path.display()));
+
+    emit_stage(
+        item_name,
+        "Extracting",
+        Some(100.0),
+        summary.downloaded_bytes,
+        summary.total_bytes,
+        on_progress,
+    );
 
     let extract_dir =
         paths
             .cache_dir()
             .join(format!("extract-{}-{}", download_name, std::process::id()));
     let _ = fs::remove_dir_all(&extract_dir);
-    extract_hub_archive(&download_path, &extract_dir)?;
-    Ok((download_path, extract_dir))
+    if let Err(error) = extract_hub_archive(&download_path, &extract_dir) {
+        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_file(&download_path);
+        return Err(error);
+    }
+    Ok((download_path, extract_dir, summary))
 }
 
 fn install_from_tree(
@@ -1205,24 +1342,272 @@ fn fetch_release_json_for(
         .map_err(|e| Error::Hub(format!("GitHub release response is not UTF-8: {e}")))
 }
 
-fn curl_download(url: &str, target: &Path) -> Result<()> {
+/// Minimum gap between progress callbacks (~10 per second).
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Final byte counts for one completed download.
+#[derive(Debug, Clone, Copy, Default)]
+struct DownloadSummary {
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+/// Emit a non-download stage (extract / compile / done).
+fn emit_stage(
+    item_name: &str,
+    stage: &str,
+    percent: Option<f32>,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) {
+    (on_progress)(DownloadProgress {
+        item_name: item_name.to_string(),
+        stage: stage.to_string(),
+        percent,
+        downloaded_bytes,
+        total_bytes,
+        speed_bps: 0,
+    });
+}
+
+/// Throttled `Downloading` reporter with byte-delta speed estimation.
+struct DownloadReporter<'a> {
+    item_name: String,
+    last_emit: Instant,
+    last_bytes: u64,
+    last_time: Instant,
+    on_progress: &'a mut dyn FnMut(DownloadProgress),
+}
+
+impl<'a> DownloadReporter<'a> {
+    fn new(item_name: &str, on_progress: &'a mut dyn FnMut(DownloadProgress)) -> Self {
+        let now = Instant::now();
+        let start = now.checked_sub(PROGRESS_INTERVAL).unwrap_or(now);
+        Self {
+            item_name: item_name.to_string(),
+            last_emit: start,
+            last_bytes: 0,
+            last_time: start,
+            on_progress,
+        }
+    }
+
+    fn update(&mut self, downloaded_bytes: u64, total_bytes: Option<u64>, force: bool) {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_emit) < PROGRESS_INTERVAL {
+            return;
+        }
+        let elapsed = now.duration_since(self.last_time).as_secs_f64();
+        let delta = downloaded_bytes.saturating_sub(self.last_bytes);
+        let speed_bps = if elapsed > 0.0 {
+            (delta as f64 / elapsed).round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        };
+        let percent = match total_bytes {
+            Some(total) if total > 0 => {
+                Some((downloaded_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
+            }
+            Some(_) => Some(100.0),
+            None => None,
+        };
+        (self.on_progress)(DownloadProgress {
+            item_name: self.item_name.clone(),
+            stage: "Downloading".to_string(),
+            percent,
+            downloaded_bytes,
+            total_bytes,
+            speed_bps,
+        });
+        self.last_emit = now;
+        self.last_bytes = downloaded_bytes;
+        self.last_time = now;
+    }
+
+    fn finish(&mut self, downloaded_bytes: u64, total_bytes: Option<u64>) {
+        self.update(downloaded_bytes, total_bytes, true);
+    }
+}
+
+/// Download `url` into `target` with live progress, and clean up the temporary
+/// header file on both success and failure.
+fn curl_download_with_progress(
+    url: &str,
+    target: &Path,
+    item_name: &str,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<DownloadSummary> {
     if which("curl").is_none() {
         return Err(Error::Hub("curl not found on PATH".to_string()));
     }
-    let output = Command::new("curl")
-        .args(["-fsSL", "-o"])
+
+    let header_path = target.with_file_name(format!(
+        "{}.headers",
+        target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("download")
+    ));
+    let _ = fs::remove_file(&header_path);
+
+    let result = curl_download_streaming(url, target, &header_path, item_name, on_progress);
+    let _ = fs::remove_file(&header_path);
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
+}
+
+fn curl_download_streaming(
+    url: &str,
+    target: &Path,
+    header_path: &Path,
+    item_name: &str,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<DownloadSummary> {
+    let mut child = Command::new("curl")
+        .arg("-fL")
+        .arg("--progress-bar")
+        .arg("-D")
+        .arg(header_path)
+        .arg("-o")
         .arg(target)
         .arg(url)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| Error::Hub(format!("failed to run curl: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Hub("failed to capture curl output".to_string()))?;
+
+    let mut reporter = DownloadReporter::new(item_name, on_progress);
+    reporter.update(file_size(target), None, true);
+
+    let mut buffer = [0u8; 8192];
+    let mut pending = String::new();
+    let mut errors = String::new();
+
+    loop {
+        let read = match stderr.read(&mut buffer) {
+            Ok(read) => read,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Hub(format!("failed to read curl output: {e}")));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        pending.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        while let Some(index) = pending.find(|c| c == '\r' || c == '\n') {
+            let segment: String = pending.drain(..=index).collect();
+            handle_curl_segment(
+                segment.trim_end_matches(|c| c == '\r' || c == '\n'),
+                target,
+                header_path,
+                &mut errors,
+                &mut reporter,
+            );
+        }
+        if !pending.is_empty() && parse_curl_percent(&pending).is_some() {
+            // A progress bar update has not been terminated yet; refresh it.
+            reporter.update(file_size(target), parse_content_length(header_path), false);
+        }
+    }
+
+    if !pending.is_empty() {
+        handle_curl_segment(&pending, target, header_path, &mut errors, &mut reporter);
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| Error::Hub(format!("failed to wait for curl: {e}")))?;
+
+    let downloaded_bytes = file_size(target);
+    let total_bytes = parse_content_length(header_path);
+    reporter.finish(downloaded_bytes, total_bytes);
+
+    if !status.success() {
         return Err(Error::Hub(format!(
             "download failed for {url}: {}",
-            stderr.trim()
+            errors.trim()
         )));
     }
-    Ok(())
+
+    Ok(DownloadSummary {
+        downloaded_bytes,
+        total_bytes,
+    })
+}
+
+fn handle_curl_segment(
+    segment: &str,
+    target: &Path,
+    header_path: &Path,
+    errors: &mut String,
+    reporter: &mut DownloadReporter<'_>,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    if parse_curl_percent(segment).is_some() {
+        reporter.update(file_size(target), parse_content_length(header_path), false);
+    } else {
+        if !errors.is_empty() {
+            errors.push('\n');
+        }
+        errors.push_str(segment);
+    }
+}
+
+/// Current size of a partial download, or zero while it does not exist yet.
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Parse the last case-insensitive `Content-Length` header from a curl `-D`
+/// dump, which can contain several redirect response blocks.
+fn parse_content_length(path: &Path) -> Option<u64> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut total = None;
+    for line in text.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            if let Ok(parsed) = value.trim().parse::<u64>() {
+                total = Some(parsed);
+            }
+        }
+    }
+    total
+}
+
+/// Extract a percentage from a curl progress-bar chunk such as
+/// `########## 45.2%`.
+fn parse_curl_percent(line: &str) -> Option<f32> {
+    let percent_index = line.rfind('%')?;
+    let number: String = line[..percent_index]
+        .chars()
+        .rev()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if number.is_empty() {
+        return None;
+    }
+    let value: f32 = number.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(0.0, 100.0))
 }
 
 fn url_file_name(url: &str) -> String {
@@ -2198,5 +2583,42 @@ mod tests {
             .join("MyTurnip/lib/libvulkan_freedreno.so")
             .is_file());
         assert!(paths.drivers_dir().join("MyTurnip/icd.json").is_file());
+    }
+
+    #[test]
+    fn parses_curl_progress_bar_percentage() {
+        assert_eq!(parse_curl_percent("########## 45.2%"), Some(45.2));
+        assert_eq!(
+            parse_curl_percent("#################### 100.0%"),
+            Some(100.0)
+        );
+        assert_eq!(parse_curl_percent("100%"), Some(100.0));
+        assert_eq!(parse_curl_percent("no percentage here"), None);
+    }
+
+    #[test]
+    fn parses_curl_progress_chunks_with_carriage_returns() {
+        let chunk = "### 12.5%\r########## 87.5%\r";
+        let segments: Vec<&str> = chunk
+            .split(|c| c == '\r' || c == '\n')
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(parse_curl_percent(segments[0]), Some(12.5));
+        assert_eq!(parse_curl_percent(segments[1]), Some(87.5));
+    }
+
+    #[test]
+    fn parses_last_content_length_across_redirects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("headers.txt");
+        fs::write(
+            &path,
+            "HTTP/1.1 302 Found\r\ncontent-length: 0\r\nLocation: https://e/final\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: 12345\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(parse_content_length(&path), Some(12345));
+        assert_eq!(parse_content_length(&tmp.path().join("missing.txt")), None);
     }
 }

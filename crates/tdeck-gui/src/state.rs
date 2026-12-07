@@ -7,9 +7,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use tdeck_core::bootstrap::auto_bootstrap;
-use tdeck_core::config::{
-    delete_game, game_path, load_games_report, save_game, save_game_profile,
-};
+use tdeck_core::config::{delete_game, game_path, load_games_report, save_game, save_game_profile};
 use tdeck_core::containers::{
     add_drive_map as core_add_drive_map, clone_container, create_container, delete_container,
     remove_drive_map as core_remove_drive_map, scan_containers, set_services_mode,
@@ -19,7 +17,8 @@ use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
 use tdeck_core::hub::{
-    available_sources, builtin_sources, HubClient, HubKind, HubSource, ReleaseVersion,
+    available_sources, builtin_sources, DownloadProgress, HubClient, HubKind, HubSource,
+    ReleaseVersion,
 };
 use tdeck_core::launch::launch_game;
 use tdeck_core::runners::scan_runner_info;
@@ -28,8 +27,8 @@ use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
     container_status, kill_container, launch_container_desktop_with, launch_container_tool_with,
     set_container_defaults, set_container_runner, ContainerDefaults, ContainerLaunchOptions,
-    ContainerStatus, ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile,
-    GameConfig, PerfPreset, Result, RunnerInfo, RunnerKind, Tweaks, WineArch, X11Backend,
+    ContainerStatus, ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig,
+    PerfPreset, Result, RunnerInfo, RunnerKind, Tweaks, WineArch, X11Backend,
 };
 
 /// Tabs of the native launcher.
@@ -291,8 +290,12 @@ enum LaunchEvent {
 enum TaskEvent {
     Log(String),
     Releases(Vec<ReleaseVersion>),
+    Progress(DownloadProgress),
     Done(std::result::Result<String, String>),
 }
+
+/// How long a finished download stays visible before the bar disappears.
+const DOWNLOAD_PROGRESS_LINGER: Duration = Duration::from_secs(4);
 
 pub struct GuiState {
     pub paths: DeckPaths,
@@ -326,6 +329,8 @@ pub struct GuiState {
     /// Per-launch overrides edited in LAUNCH DEFAULTS.
     pub launch_options: ContainerLaunchOptions,
     pub modal: Option<FormState>,
+    /// Live progress for the Remote Hub download / extraction / Box64 build.
+    pub download_progress: Option<DownloadProgress>,
     pub task_busy: bool,
     pub task_failed: bool,
     pub log: Vec<String>,
@@ -352,6 +357,7 @@ pub struct GuiState {
     pub kill_status: String,
     launch_rx: Option<Receiver<LaunchEvent>>,
     task_rx: Option<Receiver<TaskEvent>>,
+    download_progress_done_at: Option<Instant>,
     last_telemetry: Instant,
 }
 
@@ -401,6 +407,7 @@ impl GuiState {
             hub_kind: 0,
             launch_options: ContainerLaunchOptions::default(),
             modal: None,
+            download_progress: None,
             task_busy: false,
             task_failed: false,
             log,
@@ -430,6 +437,7 @@ impl GuiState {
             kill_status: String::new(),
             launch_rx: None,
             task_rx: None,
+            download_progress_done_at: None,
             last_telemetry: Instant::now(),
         };
         state.load_tweaks_for_selected();
@@ -562,9 +570,7 @@ impl GuiState {
 
     /// Ask wineserver (and any stray Wine processes) to stop.
     pub fn kill_all_wine(&mut self) {
-        let result = std::process::Command::new("wineserver")
-            .arg("-k")
-            .status();
+        let result = std::process::Command::new("wineserver").arg("-k").status();
         let _ = std::process::Command::new("pkill")
             .arg("-f")
             .arg("wine")
@@ -931,7 +937,8 @@ impl GuiState {
     }
 
     pub fn selected_container_defaults(&self) -> Option<ContainerDefaults> {
-        self.selected_container_info().map(ContainerDefaults::from_info)
+        self.selected_container_info()
+            .map(ContainerDefaults::from_info)
     }
 
     /// Store the launch defaults for the selected container.
@@ -1020,6 +1027,7 @@ impl GuiState {
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
         self.task_failed = false;
+        self.clear_download_progress();
         self.task_label = format!("container: {name}");
         self.task_rx = Some(rx);
         let target = tool.map(ContainerTool::label).unwrap_or("desktop");
@@ -1036,17 +1044,10 @@ impl GuiState {
                 "starting {target} for container '{name}' (runner {runner})"
             ));
             let result = match tool {
-                Some(tool) => launch_container_tool_with(
-                    &paths,
-                    &name,
-                    tool,
-                    &session,
-                    &options,
-                    &mut log,
-                ),
-                None => {
-                    launch_container_desktop_with(&paths, &name, &session, &options, &mut log)
+                Some(tool) => {
+                    launch_container_tool_with(&paths, &name, tool, &session, &options, &mut log)
                 }
+                None => launch_container_desktop_with(&paths, &name, &session, &options, &mut log),
             };
             let result = match result {
                 Ok(status) => {
@@ -1130,8 +1131,7 @@ impl GuiState {
                     ("Resolution".to_string(), "1280x720".to_string()),
                 ],
                 vec![
-                    "Executable accepts C:/Games/foo.exe or a path inside drive_c."
-                        .to_string(),
+                    "Executable accepts C:/Games/foo.exe or a path inside drive_c.".to_string(),
                     "The profile id is derived from the title.".to_string(),
                 ],
             ),
@@ -1149,8 +1149,7 @@ impl GuiState {
                 "Import component",
                 vec![("Path".to_string(), String::new())],
                 vec![
-                    "Path to a driver, runner, DXVK release or supported archive."
-                        .to_string(),
+                    "Path to a driver, runner, DXVK release or supported archive.".to_string(),
                     "Leave empty to auto-scan the conventional locations.".to_string(),
                 ],
             ),
@@ -1162,8 +1161,7 @@ impl GuiState {
                     ("Kind".to_string(), "driver".to_string()),
                 ],
                 vec![
-                    "Use a builtin name (Turnip, DXVK, Wine-GE), owner/repo or a URL."
-                        .to_string(),
+                    "Use a builtin name (Turnip, DXVK, Wine-GE), owner/repo or a URL.".to_string(),
                     "Kind is driver, runner or dxvk.".to_string(),
                 ],
             ),
@@ -1190,8 +1188,7 @@ impl GuiState {
                     ],
                     vec![
                         "Args are split on whitespace.".to_string(),
-                        "Env uses KEY=VALUE entries separated by ';' or newlines."
-                            .to_string(),
+                        "Env uses KEY=VALUE entries separated by ';' or newlines.".to_string(),
                     ],
                 )
             }
@@ -1225,8 +1222,7 @@ impl GuiState {
             match parse_hub_kind(&kind_text) {
                 Ok(kind) => {
                     if self.task_busy {
-                        modal.error =
-                            Some("a background task is already running".to_string());
+                        modal.error = Some("a background task is already running".to_string());
                         self.modal = Some(modal);
                         return;
                     }
@@ -1286,17 +1282,13 @@ impl GuiState {
         Ok(format!("created game profile '{id}'"))
     }
 
-    fn finish_new_container(
-        &mut self,
-        values: &[String],
-    ) -> std::result::Result<String, String> {
+    fn finish_new_container(&mut self, values: &[String]) -> std::result::Result<String, String> {
         let name = text(values, 0);
         if name.is_empty() {
             return Err("a container name is required".to_string());
         }
         let arch = parse_arch(&default_text(values, 1, "win64"))?;
-        let info = create_container(&self.paths, &name, arch)
-            .map_err(|err| err.to_string())?;
+        let info = create_container(&self.paths, &name, arch).map_err(|err| err.to_string())?;
         Ok(format!(
             "created container '{}' ({})",
             info.name,
@@ -1440,6 +1432,7 @@ impl GuiState {
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
         self.task_failed = false;
+        self.clear_download_progress();
         self.task_rx = Some(rx);
         self.log("-- discovery --");
         self.status = "scanning for components...".to_string();
@@ -1473,8 +1466,7 @@ impl GuiState {
                         for err in &report.errors {
                             log(&format!("error: {err}"));
                         }
-                        let imported =
-                            report.items.iter().filter(|item| item.imported).count();
+                        let imported = report.items.iter().filter(|item| item.imported).count();
                         Ok(format!(
                             "discovery: {} root(s), {imported} imported, {} error(s)",
                             report.scanned.len(),
@@ -1505,6 +1497,7 @@ impl GuiState {
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
         self.task_failed = false;
+        self.clear_download_progress();
         self.task_label = format!("hub: {query}");
         self.task_rx = Some(rx);
         self.hub_error = None;
@@ -1516,6 +1509,10 @@ impl GuiState {
             let log_tx = tx.clone();
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            let progress_tx = tx.clone();
+            let mut on_progress = move |progress: DownloadProgress| {
+                let _ = progress_tx.send(TaskEvent::Progress(progress));
             };
             let client = HubClient::new(&paths);
 
@@ -1531,11 +1528,23 @@ impl GuiState {
                     });
                 let installed = if let Some(source) = source {
                     client
-                        .install_from_hub(&source, None, None, &mut log)
+                        .install_from_hub_with_progress(
+                            &source,
+                            None,
+                            None,
+                            &mut log,
+                            &mut on_progress,
+                        )
                         .map_err(|err| err.to_string())?
                 } else if query.starts_with("http://") || query.starts_with("https://") {
                     client
-                        .download_url(&query, None, Some(kind), &mut log)
+                        .download_url_with_progress(
+                            &query,
+                            None,
+                            Some(kind),
+                            &mut log,
+                            &mut on_progress,
+                        )
                         .map_err(|err| err.to_string())?
                 } else if query.contains('/') {
                     let name = query
@@ -1553,7 +1562,13 @@ impl GuiState {
                         description: None,
                     };
                     client
-                        .install_from_hub(&source, None, None, &mut log)
+                        .install_from_hub_with_progress(
+                            &source,
+                            None,
+                            None,
+                            &mut log,
+                            &mut on_progress,
+                        )
                         .map_err(|err| err.to_string())?
                 } else {
                     return Err(format!(
@@ -1615,17 +1630,17 @@ impl GuiState {
     /// Source and tag used by the next pinned install.
     ///
     /// Pure so the GUI tests can verify the selected tag without a network.
-    pub fn selected_hub_install_request(
-        &self,
-    ) -> std::result::Result<(HubSource, String), String> {
+    pub fn selected_hub_install_request(&self) -> std::result::Result<(HubSource, String), String> {
         let source = self
             .selected_hub_source()
             .cloned()
             .ok_or_else(|| "select a hub source first".to_string())?;
-        let tag = self
-            .selected_hub_tag()
-            .map(str::to_string)
-            .ok_or_else(|| format!("fetch versions for '{}' and choose a release first", source.name))?;
+        let tag = self.selected_hub_tag().map(str::to_string).ok_or_else(|| {
+            format!(
+                "fetch versions for '{}' and choose a release first",
+                source.name
+            )
+        })?;
         Ok((source, tag))
     }
 
@@ -1643,6 +1658,7 @@ impl GuiState {
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
         self.task_failed = false;
+        self.clear_download_progress();
         self.task_label = format!("hub versions: {}", source.name);
         self.task_rx = Some(rx);
         self.hub_error = None;
@@ -1658,7 +1674,11 @@ impl GuiState {
             let result = client.fetch_source_releases(&source, 15);
             let message = match result {
                 Ok(releases) => {
-                    log(&format!("{} release(s) for {}", releases.len(), source.name));
+                    log(&format!(
+                        "{} release(s) for {}",
+                        releases.len(),
+                        source.name
+                    ));
                     for release in &releases {
                         log(&release_label(release));
                     }
@@ -1701,6 +1721,7 @@ impl GuiState {
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
         self.task_failed = false;
+        self.clear_download_progress();
         self.task_label = format!("hub: {}", source.name);
         self.task_rx = Some(rx);
         self.hub_error = None;
@@ -1713,9 +1734,19 @@ impl GuiState {
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
             };
+            let progress_tx = tx.clone();
+            let mut on_progress = move |progress: DownloadProgress| {
+                let _ = progress_tx.send(TaskEvent::Progress(progress));
+            };
             let client = HubClient::new(&paths);
             let result = client
-                .install_from_hub(&source, version.as_deref(), None, &mut log)
+                .install_from_hub_with_progress(
+                    &source,
+                    version.as_deref(),
+                    None,
+                    &mut log,
+                    &mut on_progress,
+                )
                 .map(|installed| {
                     format!(
                         "installed {} '{}'",
@@ -1726,6 +1757,12 @@ impl GuiState {
                 .map_err(|err| err.to_string());
             let _ = tx.send(TaskEvent::Done(result));
         });
+    }
+
+    /// Drop any live or lingering download progress from a previous task.
+    fn clear_download_progress(&mut self) {
+        self.download_progress = None;
+        self.download_progress_done_at = None;
     }
 
     /// Launch the selected profile on a worker thread.
@@ -1812,7 +1849,8 @@ impl GuiState {
             self.launch_rx = None;
             if disconnected && !finished {
                 self.launching = false;
-                self.log.push("launch worker stopped unexpectedly".to_string());
+                self.log
+                    .push("launch worker stopped unexpectedly".to_string());
             }
         }
         if self.log.len() > 2000 {
@@ -1846,10 +1884,20 @@ impl GuiState {
                     self.hub_status = format!("{} release(s) loaded", releases.len());
                     self.hub_versions = releases;
                 }
+                TaskEvent::Progress(progress) => {
+                    self.download_progress_done_at = if progress.stage.eq_ignore_ascii_case("done")
+                    {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    self.download_progress = Some(progress);
+                }
                 TaskEvent::Done(result) => {
                     done = true;
                     self.task_busy = false;
                     let hub_task = self.task_label.starts_with("hub");
+                    let failed = result.is_err();
                     match result {
                         Ok(message) => {
                             self.task_failed = false;
@@ -1869,6 +1917,15 @@ impl GuiState {
                             }
                         }
                     }
+                    if failed {
+                        self.clear_download_progress();
+                    } else if let Some(progress) = self.download_progress.as_mut() {
+                        progress.stage = "Done".to_string();
+                        if progress.total_bytes.is_some() {
+                            progress.percent = Some(100.0);
+                        }
+                        self.download_progress_done_at = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -1880,10 +1937,16 @@ impl GuiState {
             if disconnected && !done {
                 self.task_busy = false;
                 self.task_failed = true;
+                self.clear_download_progress();
                 self.log("background worker stopped unexpectedly");
                 if hub_task {
                     self.hub_error = Some("hub worker stopped unexpectedly".to_string());
                 }
+            }
+        }
+        if let Some(done_at) = self.download_progress_done_at {
+            if done_at.elapsed() >= DOWNLOAD_PROGRESS_LINGER {
+                self.clear_download_progress();
             }
         }
         if done {
@@ -1983,7 +2046,9 @@ fn parse_arch(raw: &str) -> std::result::Result<WineArch, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "win64" => Ok(WineArch::Win64),
         "win32" => Ok(WineArch::Win32),
-        other => Err(format!("unknown architecture '{other}'; use win32 or win64")),
+        other => Err(format!(
+            "unknown architecture '{other}'; use win32 or win64"
+        )),
     }
 }
 
@@ -1992,7 +2057,9 @@ fn parse_hub_kind(raw: &str) -> std::result::Result<HubKind, String> {
         "" | "driver" => Ok(HubKind::Driver),
         "runner" | "wine" => Ok(HubKind::Runner),
         "dxvk" | "vkd3d" => Ok(HubKind::Dxvk),
-        other => Err(format!("unknown hub kind '{other}'; use driver, runner or dxvk")),
+        other => Err(format!(
+            "unknown hub kind '{other}'; use driver, runner or dxvk"
+        )),
     }
 }
 
@@ -2308,8 +2375,8 @@ mod tests {
             let modal = state.modal.as_mut().unwrap();
             modal.fields[0].1 = "1920x1080".to_string();
             modal.fields[1].1 = "-skipIntro --fullscreen".to_string();
-            modal.fields[2].1 = "BOX64_DYNAREC_BIGBLOCK=1; MESA_VK_WSI_PRESENT_MODE=mailbox"
-                .to_string();
+            modal.fields[2].1 =
+                "BOX64_DYNAREC_BIGBLOCK=1; MESA_VK_WSI_PRESENT_MODE=mailbox".to_string();
         }
         state.submit_modal();
         let (games, _) = load_games_report(&state.paths.games_dir());
@@ -2317,10 +2384,7 @@ mod tests {
         assert_eq!(game.resolution, "1920x1080");
         assert_eq!(game.args, vec!["-skipIntro", "--fullscreen"]);
         assert_eq!(game.env.get("BOX64_DYNAREC_BIGBLOCK").unwrap(), "1");
-        assert_eq!(
-            game.env.get("MESA_VK_WSI_PRESENT_MODE").unwrap(),
-            "mailbox"
-        );
+        assert_eq!(game.env.get("MESA_VK_WSI_PRESENT_MODE").unwrap(), "mailbox");
     }
 
     #[test]
@@ -2762,7 +2826,11 @@ mod tests {
         assert_eq!(defaults.perf_preset, Some(PerfPreset::Battery));
         assert_eq!(defaults.x11_backend, Some(X11Backend::TermuxX11Extra));
         assert_eq!(
-            state.selected_container_info().unwrap().default_runner.as_deref(),
+            state
+                .selected_container_info()
+                .unwrap()
+                .default_runner
+                .as_deref(),
             Some("proton")
         );
         assert_eq!(state.launch_options.runner.as_deref(), Some("proton"));
@@ -2859,10 +2927,7 @@ mod tests {
         assert_eq!(state.launch_options.runner.as_deref(), Some("proton"));
         assert_eq!(state.launch_options.driver.as_deref(), Some("turnip"));
         assert_eq!(state.launch_options.dxvk.as_deref(), Some("2.5.3"));
-        assert_eq!(
-            state.launch_options.resolution.as_deref(),
-            Some("1600x720")
-        );
+        assert_eq!(state.launch_options.resolution.as_deref(), Some("1600x720"));
         assert_eq!(
             state.launch_options.x11_backend,
             Some(X11Backend::TermuxX11)
@@ -3042,9 +3107,7 @@ mod tests {
         state.refresh();
         let names = state.driver_choices();
         assert!(names.iter().any(|name| name == "system"));
-        assert!(names
-            .iter()
-            .any(|name| name == "purple-turnip-v26.1.0"));
+        assert!(names.iter().any(|name| name == "purple-turnip-v26.1.0"));
     }
 
     #[test]
@@ -3099,10 +3162,7 @@ mod tests {
             Some("purple-turnip-v26.1.0")
         );
         assert_eq!(state.launch_options.dxvk.as_deref(), Some("2.5.3"));
-        assert_eq!(
-            state.launch_options.resolution.as_deref(),
-            Some("1600x720")
-        );
+        assert_eq!(state.launch_options.resolution.as_deref(), Some("1600x720"));
         assert_eq!(
             state.launch_options.x11_backend,
             Some(X11Backend::TermuxX11)

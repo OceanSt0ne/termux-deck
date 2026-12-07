@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use tdeck_core::config::{load_games_report, save_game, save_game_profile};
@@ -15,11 +16,15 @@ use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
 use tdeck_core::hub::{
-    available_sources, builtin_sources, HubClient, HubKind, HubSource, ReleaseVersion,
+    available_sources, builtin_sources, DownloadProgress, HubClient, HubKind, HubSource,
+    ReleaseVersion,
 };
 use tdeck_core::launch::launch_game;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, WineArch};
+
+/// How long a completed (`Done`) progress bar stays visible before it clears.
+const PROGRESS_DONE_LINGER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -117,6 +122,7 @@ impl Form {
 #[derive(Debug)]
 enum TaskEvent {
     Log(String),
+    Progress(DownloadProgress),
     Done(std::result::Result<String, String>),
 }
 
@@ -182,6 +188,12 @@ pub struct App {
     pub task_label: Option<String>,
     task_rx: Option<Receiver<TaskEvent>>,
     version_rx: Option<Receiver<VersionEvent>>,
+    /// Live Remote Hub download/extract/build progress, when a task reports it.
+    pub download_progress: Option<DownloadProgress>,
+    /// When a `Done` progress event was received, so the bar can linger briefly.
+    progress_done_at: Option<Instant>,
+    /// Start of the current progress task, used to animate unknown totals.
+    pub(crate) progress_started_at: Instant,
     #[cfg(test)]
     pub release_hook: Option<ReleaseHook>,
     #[cfg(test)]
@@ -245,6 +257,9 @@ impl App {
             task_label: None,
             task_rx: None,
             version_rx: None,
+            download_progress: None,
+            progress_done_at: None,
+            progress_started_at: Instant::now(),
             #[cfg(test)]
             release_hook: None,
             #[cfg(test)]
@@ -672,7 +687,7 @@ impl App {
         #[cfg(test)]
         let install_hook = self.install_hook.clone();
 
-        self.spawn_task(label, move |log| {
+        self.spawn_task_with_progress(label, move |log, progress| {
             #[cfg(test)]
             {
                 if let Some(hook) = install_hook {
@@ -681,7 +696,7 @@ impl App {
             }
             let client = HubClient::new(&paths);
             let installed = client
-                .install_from_hub(&source, version.as_deref(), None, log)
+                .install_from_hub_with_progress(&source, version.as_deref(), None, log, progress)
                 .map_err(|err| err.to_string())?;
             let message = format!(
                 "hub: installed {} '{}'",
@@ -1010,11 +1025,15 @@ impl App {
         };
         let paths = self.paths.clone();
         let label = format!("hub {}", hub_kind_name(kind));
-        self.spawn_task(label, move |log| {
+        self.spawn_task_with_progress(label, move |log, progress| {
             let client = HubClient::new(&paths);
             let installed = match choice {
-                HubChoice::Source(source) => client.download_source(&source, log),
-                HubChoice::Url(url) => client.download_url(&url, None, Some(kind), log),
+                HubChoice::Source(source) => {
+                    client.install_from_hub_with_progress(&source, None, None, log, progress)
+                }
+                HubChoice::Url(url) => {
+                    client.download_url_with_progress(&url, None, Some(kind), log, progress)
+                }
             }
             .map_err(|e| e.to_string())?;
             let message = format!(
@@ -1087,6 +1106,7 @@ impl App {
         self.task_rx = Some(rx);
         self.status = format!("{label} started");
         self.push_log(format!("task started: {label}"));
+        self.start_progress();
 
         std::thread::spawn(move || {
             let mut log = move |line: &str| {
@@ -1095,6 +1115,73 @@ impl App {
             let result = work(&mut log);
             let _ = tx.send(TaskEvent::Done(result));
         });
+    }
+
+    /// Spawn a task that can stream both log lines and live progress updates.
+    fn spawn_task_with_progress<F>(&mut self, label: String, work: F)
+    where
+        F: FnOnce(
+                &mut dyn FnMut(&str),
+                &mut dyn FnMut(DownloadProgress),
+            ) -> std::result::Result<String, String>
+            + Send
+            + 'static,
+    {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let log_tx = tx.clone();
+        let progress_tx = tx.clone();
+        self.close_modal();
+        self.task_busy = true;
+        self.task_label = Some(label.clone());
+        self.task_rx = Some(rx);
+        self.status = format!("{label} started");
+        self.push_log(format!("task started: {label}"));
+        self.start_progress();
+
+        std::thread::spawn(move || {
+            let mut log = move |line: &str| {
+                let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            let mut progress = move |update: DownloadProgress| {
+                let _ = progress_tx.send(TaskEvent::Progress(update));
+            };
+            let result = work(&mut log, &mut progress);
+            let _ = tx.send(TaskEvent::Done(result));
+        });
+    }
+
+    /// Clear any previous bar and restart the animation clock for a new task.
+    fn start_progress(&mut self) {
+        self.clear_progress();
+        self.progress_started_at = Instant::now();
+    }
+
+    fn clear_progress(&mut self) {
+        self.download_progress = None;
+        self.progress_done_at = None;
+    }
+
+    /// Store one progress update and timestamp a completed stage.
+    fn apply_progress(&mut self, progress: DownloadProgress) {
+        self.progress_done_at = if progress.stage == "Done" {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.download_progress = Some(progress);
+    }
+
+    /// Drop a `Done` bar once it has lingered for [`PROGRESS_DONE_LINGER`].
+    fn expire_progress(&mut self) {
+        if let Some(done_at) = self.progress_done_at {
+            if done_at.elapsed() >= PROGRESS_DONE_LINGER {
+                self.clear_progress();
+            }
+        }
     }
 
     /// Drain background maintenance messages.
@@ -1118,6 +1205,7 @@ impl App {
         for event in events {
             match event {
                 TaskEvent::Log(line) => self.push_log(line),
+                TaskEvent::Progress(progress) => self.apply_progress(progress),
                 TaskEvent::Done(result) => {
                     finished = true;
                     self.task_busy = false;
@@ -1126,8 +1214,18 @@ impl App {
                         Ok(message) => {
                             self.push_log(message.clone());
                             self.status = message;
+                            // Keep a `Done` bar for its linger window; drop any
+                            // other bar so a stale one cannot remain.
+                            if self
+                                .download_progress
+                                .as_ref()
+                                .is_some_and(|progress| progress.stage != "Done")
+                            {
+                                self.clear_progress();
+                            }
                         }
                         Err(err) => {
+                            self.clear_progress();
                             self.status = "task failed — see Logs".to_string();
                             self.push_log(format!("task failed: {err}"));
                         }
@@ -1142,9 +1240,12 @@ impl App {
             if disconnected && !finished {
                 self.task_busy = false;
                 self.task_label = None;
+                self.clear_progress();
                 self.push_log("task worker stopped unexpectedly".to_string());
             }
         }
+
+        self.expire_progress();
     }
 
     /// Drain the background release-list worker.
@@ -1900,6 +2001,37 @@ mod tests {
             .log
             .iter()
             .any(|line| line.contains("imported driver 'incoming'")));
+    }
+
+    #[test]
+    fn done_progress_is_timestamped_then_expires() {
+        let (_tmp, mut app) = app_with_games(&[]);
+
+        app.apply_progress(progress("Downloading", Some(64.0)));
+        assert!(app.download_progress.is_some());
+        assert!(app.progress_done_at.is_none());
+
+        app.apply_progress(progress("Done", Some(100.0)));
+        assert_eq!(app.download_progress.as_ref().unwrap().stage, "Done");
+        assert!(app.progress_done_at.is_some());
+
+        // Backdate the timestamp so the linger window has already elapsed.
+        app.progress_done_at =
+            Some(Instant::now() - PROGRESS_DONE_LINGER - Duration::from_millis(1));
+        app.poll_tasks();
+        assert!(app.download_progress.is_none());
+        assert!(app.progress_done_at.is_none());
+    }
+
+    fn progress(stage: &str, percent: Option<f32>) -> DownloadProgress {
+        DownloadProgress {
+            item_name: "wine-builds-11.23".to_string(),
+            stage: stage.to_string(),
+            percent,
+            downloaded_bytes: 98 * 1024 * 1024,
+            total_bytes: Some(153 * 1024 * 1024),
+            speed_bps: 4 * 1024 * 1024,
+        }
     }
 
     #[test]

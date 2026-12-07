@@ -238,7 +238,11 @@ repository with its description, its `Driver`/`Runner`/`DXVK` category and an
 **Fetch Versions** loads the release list in the background, a
 `Version / Release` selector shows each tag with its suitable assets, and
 **Install Selected Version** installs the pinned tag; status and errors stream
-to Avionics Telemetry → `LIVE LOG`. The existing latest-release install stays.
+to Avionics Telemetry → `LIVE LOG`. Large downloads show a live progress bar in
+both the Remote Hub modal and Avionics Telemetry, with the item name, percentage,
+transferred/total size and speed; after the transfer it reports `Extracting` and,
+for a Box64 source build, `Compiling Box64 (CMake)`. The existing latest-release
+install stays.
 In the TUI, open tab `[3] Remote Hub` and press `v` or `Enter` on the highlighted
 source to open the version picker; `Up`/`Down` (`j`/`k`) selects a tag, `Enter`
 installs it and `Esc` closes the picker. `i` still installs the latest release,
@@ -479,7 +483,9 @@ Terminal keys:
 | `n` | new container |
 | `q` / `Esc` | quit; `Esc` closes the version picker first |
 
-`[4] Logs` remains the progress pane for launches and downloads.
+`[4] Logs` remains the progress pane for launches and downloads. A live Hub
+download also renders a cyan `Gauge` above the footer on every tab until two
+seconds after `Done`.
 
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
 between fields, `Enter` submits, and `Backspace` or typing edits the value.

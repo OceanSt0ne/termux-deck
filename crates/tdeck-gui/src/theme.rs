@@ -1,6 +1,7 @@
 //! Avionics dark theme: hex constants, style application and small widgets.
 
-use imgui::{Context, StyleColor as Color, Ui};
+use imgui::{Context, ProgressBar, StyleColor as Color, StyleVar, Ui};
+use tdeck_core::hub::DownloadProgress;
 
 /// #0B0E14
 pub const BG: [f32; 4] = [0.043_137_255, 0.054_901_961, 0.078_431_373, 1.0];
@@ -153,6 +154,117 @@ pub fn slider_u32(ui: &Ui, label: &str, value: &mut u32, min: u32, max: u32) -> 
     ui.slider(label, min, max, value)
 }
 
+/// Human-readable text for one [`DownloadProgress`] update.
+pub(crate) fn format_download_progress(progress: &DownloadProgress) -> String {
+    let item = progress.item_name.trim();
+    let item = if item.is_empty() { "download" } else { item };
+    match progress.stage.as_str() {
+        "Downloading" | "" => format_downloading(item, progress),
+        "Extracting" => format!("Extracting {item}..."),
+        "Compiling Box64 (CMake)" => format!("Compiling Box64 (CMake) {item}..."),
+        "Done" => format_done(item, progress),
+        stage => format!("{stage} {item}..."),
+    }
+}
+
+/// Cyan progress bar with a visible frame and overlay text.
+pub(crate) fn download_progress_bar(ui: &Ui, progress: &DownloadProgress) {
+    let width = ui.content_region_avail()[0].max(120.0);
+    let _fill = ui.push_style_color(Color::PlotHistogram, ACCENT);
+    let _bg = ui.push_style_color(Color::FrameBg, mix(BG, PANEL, 0.75));
+    let _border = ui.push_style_color(Color::Border, alpha(ACCENT, 0.45));
+    let _text = ui.push_style_color(Color::Text, TEXT);
+    let _frame = ui.push_style_var(StyleVar::FrameBorderSize(1.0));
+    ProgressBar::new(progress_fraction(progress))
+        .size([width, 18.0])
+        .overlay_text(format_download_progress(progress))
+        .build(ui);
+}
+
+fn format_downloading(item: &str, progress: &DownloadProgress) -> String {
+    match progress.total_bytes.filter(|total| *total > 0) {
+        Some(total) => {
+            let percent = progress
+                .percent
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 100.0))
+                .unwrap_or_else(|| {
+                    (progress.downloaded_bytes as f64 / total as f64 * 100.0) as f32
+                });
+            let speed = if progress.speed_bps > 0 {
+                format!(" @ {}/s", format_size(progress.speed_bps))
+            } else {
+                String::new()
+            };
+            format!(
+                "Downloading {item}: {percent:.0}% ({}{speed})",
+                format_size_pair(progress.downloaded_bytes, total)
+            )
+        }
+        None => format!(
+            "Downloading {item}: {} downloaded...",
+            format_size(progress.downloaded_bytes)
+        ),
+    }
+}
+
+fn format_done(item: &str, progress: &DownloadProgress) -> String {
+    match progress.total_bytes.filter(|total| *total > 0) {
+        Some(total) => format!(
+            "Done {item}: 100% ({})",
+            format_size_pair(progress.downloaded_bytes, total)
+        ),
+        None => format!("Done {item}: {}", format_size(progress.downloaded_bytes)),
+    }
+}
+
+fn progress_fraction(progress: &DownloadProgress) -> f32 {
+    if progress.stage.eq_ignore_ascii_case("done") {
+        return 1.0;
+    }
+    let fraction = progress
+        .percent
+        .filter(|value| value.is_finite())
+        .map(|value| value / 100.0)
+        .or_else(|| {
+            progress
+                .total_bytes
+                .filter(|total| *total > 0)
+                .map(|total| progress.downloaded_bytes as f32 / total as f32)
+        });
+    fraction.unwrap_or(0.0).clamp(0.0, 1.0)
+}
+
+fn format_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_size_pair(downloaded: u64, total: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if total as f64 >= MIB {
+        format!(
+            "{:.1} / {:.1} MB",
+            downloaded as f64 / MIB,
+            total as f64 / MIB
+        )
+    } else if total >= 1024 {
+        format!(
+            "{:.1} / {:.1} KB",
+            downloaded as f64 / 1024.0,
+            total as f64 / 1024.0
+        )
+    } else {
+        format!("{downloaded} / {total} B")
+    }
+}
+
 fn alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [color[0], color[1], color[2], alpha]
 }
@@ -165,4 +277,102 @@ fn mix(from: [f32; 4], to: [f32; 4], amount: f32) -> [f32; 4] {
         lerp(from[2], to[2]),
         lerp(from[3], to[3]),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(
+        item: &str,
+        stage: &str,
+        percent: Option<f32>,
+        downloaded: u64,
+        total: Option<u64>,
+        speed: u64,
+    ) -> DownloadProgress {
+        DownloadProgress {
+            item_name: item.to_string(),
+            stage: stage.to_string(),
+            percent,
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            speed_bps: speed,
+        }
+    }
+
+    #[test]
+    fn formats_a_download_with_total_and_speed() {
+        let mib = 1024 * 1024;
+        let progress = progress(
+            "purple-turnip",
+            "Downloading",
+            Some(78.0),
+            (12.4 * mib as f64) as u64,
+            Some((15.8 * mib as f64) as u64),
+            (3.1 * mib as f64) as u64,
+        );
+        assert_eq!(
+            format_download_progress(&progress),
+            "Downloading purple-turnip: 78% (12.4 / 15.8 MB @ 3.1 MB/s)"
+        );
+    }
+
+    #[test]
+    fn formats_an_unknown_total_and_small_sizes() {
+        let mib = 1024 * 1024;
+        let unknown = progress(
+            "purple-turnip",
+            "Downloading",
+            None,
+            (42.1 * mib as f64) as u64,
+            None,
+            0,
+        );
+        assert_eq!(
+            format_download_progress(&unknown),
+            "Downloading purple-turnip: 42.1 MB downloaded..."
+        );
+
+        let empty = progress("tiny", "Downloading", None, 0, None, 0);
+        assert_eq!(
+            format_download_progress(&empty),
+            "Downloading tiny: 0 B downloaded..."
+        );
+
+        let kilobytes = progress("tiny", "Downloading", None, 2048, Some(4096), 0);
+        assert_eq!(
+            format_download_progress(&kilobytes),
+            "Downloading tiny: 50% (2.0 / 4.0 KB)"
+        );
+    }
+
+    #[test]
+    fn formats_extract_compile_and_done_stages() {
+        let extract = progress("wine-builds-11.23", "Extracting", None, 0, None, 0);
+        assert_eq!(
+            format_download_progress(&extract),
+            "Extracting wine-builds-11.23..."
+        );
+
+        let compile = progress("box64-v0.4.4", "Compiling Box64 (CMake)", None, 0, None, 0);
+        assert_eq!(
+            format_download_progress(&compile),
+            "Compiling Box64 (CMake) box64-v0.4.4..."
+        );
+
+        let mib = 1024 * 1024;
+        let done = progress(
+            "purple-turnip",
+            "Done",
+            Some(100.0),
+            (15.8 * mib as f64) as u64,
+            Some((15.8 * mib as f64) as u64),
+            0,
+        );
+        assert_eq!(
+            format_download_progress(&done),
+            "Done purple-turnip: 100% (15.8 / 15.8 MB)"
+        );
+    }
 }

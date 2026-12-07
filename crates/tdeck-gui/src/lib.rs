@@ -86,6 +86,18 @@ mod tests {
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn sample_download_progress() -> tdeck_core::hub::DownloadProgress {
+        let mib = 1024 * 1024;
+        tdeck_core::hub::DownloadProgress {
+            item_name: "purple-turnip".to_string(),
+            stage: "Downloading".to_string(),
+            percent: Some(78.0),
+            downloaded_bytes: 12 * mib,
+            total_bytes: Some(16 * mib),
+            speed_bps: 3 * mib,
+        }
+    }
+
     #[test]
     fn loads_games_and_selects_the_first() {
         let (_tmp, state) = state_with_games(&["b", "a"]);
@@ -98,6 +110,7 @@ mod tests {
     fn ui_frame_renders_without_a_window() {
         let _guard = imgui_guard();
         let (_tmp, mut state) = state_with_games(&["demo"]);
+        state.download_progress = Some(sample_download_progress());
         let mut context = imgui::Context::create();
         context.fonts().build_rgba32_texture();
         context.io_mut().display_size = [1600.0, 900.0];
@@ -160,12 +173,16 @@ mod tests {
         context.io_mut().display_size = [1280.0, 720.0];
         state.apply_layout(LayoutPreset::DefaultCockpit);
         state.open_modal(FormKind::Hub);
+        state.download_progress = Some(sample_download_progress());
         {
             let ui = context.frame();
             draw(&ui, &mut state);
         }
         let _draw_data = context.render();
-        assert!(state.modal.is_some(), "hub modal stays open without a click");
+        assert!(
+            state.modal.is_some(),
+            "hub modal stays open without a click"
+        );
         assert_eq!(state.hub_versions.len(), 2, "version list survives a frame");
     }
 
@@ -203,4 +220,3 @@ mod tests {
         assert_eq!(BACKEND_AVAILABLE, cfg!(feature = "sdl2"));
     }
 }
-

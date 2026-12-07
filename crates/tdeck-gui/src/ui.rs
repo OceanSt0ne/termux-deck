@@ -68,11 +68,7 @@ fn draw_tabs(ui: &Ui, state: &mut GuiState) {
     for (index, tab) in tabs.iter().enumerate() {
         let selected = state.tab == *tab;
         let label = format!(" {} ", tab.title());
-        if ui
-            .selectable_config(label)
-            .selected(selected)
-            .build()
-        {
+        if ui.selectable_config(label).selected(selected).build() {
             state.set_tab(*tab);
         }
         if index + 1 < tabs.len() {
@@ -179,11 +175,7 @@ fn draw_details(ui: &Ui, state: &mut GuiState) {
     // Container selector.
     ui.text_colored(DIM, format!("{:<12}", "Container"));
     ui.same_line();
-    let container_names: Vec<String> = state
-        .containers
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
+    let container_names: Vec<String> = state.containers.iter().map(|c| c.name.clone()).collect();
     if container_names.is_empty() {
         ui.text_disabled(format!("{} (no containers yet)", game.container));
     } else {
@@ -431,11 +423,7 @@ fn draw_modal(ui: &Ui, state: &mut GuiState) {
     ui.window("##modal")
         .position(position, Condition::Always)
         .size(window_size, Condition::Always)
-        .flags(
-            WindowFlags::NO_SAVED_SETTINGS
-                | WindowFlags::NO_COLLAPSE
-                | WindowFlags::NO_RESIZE,
-        )
+        .flags(WindowFlags::NO_SAVED_SETTINGS | WindowFlags::NO_COLLAPSE | WindowFlags::NO_RESIZE)
         .build(|| draw_form(ui, &mut modal, &mut submitted, &mut cancelled));
 
     state.modal = Some(modal);
@@ -479,6 +467,7 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
     let hub_error = state.hub_error.clone();
     let task_busy = state.task_busy;
     let task_label = state.task_label.clone();
+    let download_progress = state.download_progress.clone();
 
     let [width, height] = ui.io().display_size;
     let window_size = [
@@ -500,11 +489,7 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
     ui.window("Remote Hub")
         .position(position, Condition::Always)
         .size(window_size, Condition::Always)
-        .flags(
-            WindowFlags::NO_SAVED_SETTINGS
-                | WindowFlags::NO_COLLAPSE
-                | WindowFlags::NO_RESIZE,
-        )
+        .flags(WindowFlags::NO_SAVED_SETTINGS | WindowFlags::NO_COLLAPSE | WindowFlags::NO_RESIZE)
         .build(|| {
             ui.text_colored(ACCENT, &modal.title);
             ui.separator();
@@ -518,15 +503,12 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
                     if sources.is_empty() {
                         ui.text_disabled("No hub sources available.");
                     }
-                    for (index, (name, kind, repo, url, description)) in
-                        sources.iter().enumerate()
+                    for (index, (name, kind, repo, url, description)) in sources.iter().enumerate()
                     {
                         let selected = selected_source.as_deref() == Some(name.as_str());
                         let marker = if selected { ">" } else { " " };
                         if ui
-                            .selectable_config(format!(
-                                "{marker} {name}##hub-source{index}"
-                            ))
+                            .selectable_config(format!("{marker} {name}##hub-source{index}"))
                             .selected(selected)
                             .build()
                         {
@@ -570,11 +552,7 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
                 ui.text_disabled("Version / Release");
                 ui.same_line();
                 ui.set_next_item_width(420.0);
-                ui.combo_simple_string(
-                    "##hub-version",
-                    &mut version_index,
-                    &release_labels,
-                );
+                ui.combo_simple_string("##hub-version", &mut version_index, &release_labels);
                 if let Some(release) = versions.get(version_index) {
                     ui.text_disabled(format!("Tag: {}", release.tag));
                     if release.assets.is_empty() {
@@ -599,6 +577,10 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
                 ui.text_disabled("No versions fetched yet.");
             }
 
+            if let Some(progress) = download_progress.as_ref() {
+                crate::theme::download_progress_bar(ui, progress);
+            }
+
             if task_busy {
                 ui.text_colored(
                     WARN,
@@ -617,7 +599,8 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
             ui.separator();
             ui.text_colored(DIM, "CUSTOM SOURCE");
             ui.set_next_item_width(320.0);
-            ui.input_text("##hub-custom", &mut modal.fields[0].1).build();
+            ui.input_text("##hub-custom", &mut modal.fields[0].1)
+                .build();
             ui.same_line();
             let kinds = ["driver", "runner", "dxvk"];
             let mut kind_index = kinds
@@ -678,12 +661,7 @@ fn hub_category(kind: tdeck_core::HubKind) -> &'static str {
     }
 }
 
-fn draw_form(
-    ui: &Ui,
-    modal: &mut FormState,
-    submitted: &mut bool,
-    cancelled: &mut bool,
-) {
+fn draw_form(ui: &Ui, modal: &mut FormState, submitted: &mut bool, cancelled: &mut bool) {
     ui.text_colored(ACCENT, &modal.title);
     ui.separator();
     for index in 0..modal.fields.len() {

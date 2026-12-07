@@ -3,11 +3,13 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Tabs, Wrap,
+};
 use ratatui::Frame;
 
 use crate::app::{hub_kind_label, App, Form, Tab, VersionPicker};
-use tdeck_core::hub::{HubSource, ReleaseVersion};
+use tdeck_core::hub::{DownloadProgress, HubSource, ReleaseVersion};
 
 const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
@@ -21,13 +23,17 @@ const LOGO: [&str; 3] = [
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let rows = Layout::vertical([
+    let show_progress = app.download_progress.is_some();
+    let mut constraints = vec![
         Constraint::Length(4),
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(2),
-    ])
-    .split(area);
+    ];
+    if show_progress {
+        constraints.push(Constraint::Length(3));
+    }
+    constraints.push(Constraint::Length(2));
+    let rows = Layout::vertical(constraints).split(area);
 
     draw_header(frame, rows[0], app);
     draw_tabs(frame, rows[1], app);
@@ -37,7 +43,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Tab::Hub => draw_hub(frame, rows[2], app),
         Tab::Logs => draw_logs(frame, rows[2], app),
     }
-    draw_footer(frame, rows[3], app);
+    if show_progress {
+        draw_progress(frame, rows[3], app);
+    }
+    draw_footer(frame, rows[rows.len() - 1], app);
 
     if let Some(form) = &app.modal {
         draw_modal(frame, area, form);
@@ -559,6 +568,110 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(progress) = &app.download_progress else {
+        return;
+    };
+    let frame_index = (app.progress_started_at.elapsed().as_millis() / 120) as usize;
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(ACCENT))
+        .ratio(progress_ratio(progress, frame_index))
+        .label(Span::raw(progress_label(progress, frame_index)));
+    // Center the bar inside the reserved three-row slot.
+    let gauge_area = Rect {
+        y: area.y + area.height / 2,
+        height: 1,
+        ..area
+    };
+    frame.render_widget(gauge, gauge_area);
+}
+
+fn progress_label(progress: &DownloadProgress, frame_index: usize) -> String {
+    if progress.stage == "Downloading" {
+        match progress.total_bytes {
+            Some(total) if total > 0 => {
+                let percent = progress
+                    .percent
+                    .map(|value| value.round().clamp(0.0, 100.0) as u16)
+                    .unwrap_or_else(|| {
+                        ((progress.downloaded_bytes as f64 / total as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u16
+                    });
+                format!(
+                    "[Downloading {}] {}% ({})",
+                    progress.item_name,
+                    percent,
+                    download_summary(progress.downloaded_bytes, total, progress.speed_bps)
+                )
+            }
+            _ => {
+                let dots = ["", ".", "..", "..."][frame_index % 4];
+                format!(
+                    "[Downloading {}] {} downloaded{}",
+                    progress.item_name,
+                    format_bytes(progress.downloaded_bytes),
+                    dots
+                )
+            }
+        }
+    } else {
+        format!("[{} {}]", progress.stage, progress.item_name)
+    }
+}
+
+fn progress_ratio(progress: &DownloadProgress, frame_index: usize) -> f64 {
+    if let Some(percent) = progress.percent {
+        return (percent as f64 / 100.0).clamp(0.0, 1.0);
+    }
+    if progress.stage == "Downloading" {
+        // Unknown total: sweep a segment so the bar still reads as active.
+        (frame_index % 20) as f64 / 20.0
+    } else {
+        1.0
+    }
+}
+
+fn download_summary(downloaded: u64, total: u64, speed_bps: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    let size = if downloaded < MB || total < MB {
+        format!("{} / {}", format_bytes(downloaded), format_bytes(total))
+    } else {
+        format!(
+            "{:.1} / {:.1} MB",
+            downloaded as f64 / MB as f64,
+            total as f64 / MB as f64
+        )
+    };
+    format!("{size} | {}", format_speed(speed_bps))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    }
+}
+
+fn format_speed(bytes_per_second: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes_per_second == 0 {
+        "0 B/s".to_string()
+    } else if bytes_per_second < KB {
+        format!("{bytes_per_second} B/s")
+    } else if bytes_per_second < MB {
+        format!("{:.1} KB/s", bytes_per_second as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB/s", bytes_per_second as f64 / MB as f64)
+    }
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
