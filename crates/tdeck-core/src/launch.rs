@@ -1,8 +1,9 @@
-//! The launch pipeline: clean environment + Wine command, plus the headless
-//! termux-x11 orchestration.
+//! The launch pipeline: clean environment + Wine command, plus the X11
+//! orchestration for headless and Wayland sessions.
 //!
 //! * Headless: `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`
-//! * Wayland / X11: `wine <exe> <args>` (the compositor owns the window)
+//! * Wayland / X11: `wine <exe> <args>` (the compositor owns the window);
+//!   Wayland bridges through Xwayland or termux-x11 because Wine needs X11.
 //! * After the game exits: `wineserver -k` for that prefix.
 
 use std::collections::BTreeMap;
@@ -21,7 +22,7 @@ use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners::{self, WineRuntime};
 use crate::session::{SessionInfo, SessionMode};
 use crate::tweaks::ServicesMode;
-use crate::x11::X11Session;
+use crate::x11::{X11Backend, X11Session};
 
 /// All inputs needed to build one Wine command line.
 pub struct LaunchSpec<'a> {
@@ -227,6 +228,20 @@ pub fn launch_game(
     session: &SessionInfo,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
+    launch_game_with_x11_backend(paths, game_id, session, None, log)
+}
+
+/// Load a game and launch it with an explicit X11 backend override.
+///
+/// The effective backend is `backend`, then the profile's `x11_backend`, then
+/// [`X11Backend::Auto`].
+pub fn launch_game_with_x11_backend(
+    paths: &DeckPaths,
+    game_id: &str,
+    session: &SessionInfo,
+    backend: Option<X11Backend>,
+    log: &mut dyn FnMut(&str),
+) -> Result<ExitStatus> {
     paths.ensure_layout()?;
     let game = find_game(&paths.games_dir(), game_id)?;
     log(&format!("game: {} ({})", game.title, game.id));
@@ -268,22 +283,26 @@ pub fn launch_game(
         )));
     }
 
-    // Headless: own termux-x11 for the duration of the game.
+    // Headless and Wayland need an X11 display; keep its guard alive for the
+    // whole game so a server we started is stopped again afterwards.
+    let x11_backend = backend.or(game.x11_backend).unwrap_or_default();
     let mut x11 = None;
     let display = match session.mode {
         SessionMode::HeadlessTermux => {
-            let guard = X11Session::ensure(&session.runtime_dir, ":0", log)?;
+            let guard = X11Session::ensure_with(&session.runtime_dir, ":0", x11_backend, log)?;
             let display = guard.display().to_string();
             x11 = Some(guard);
             Some(display)
         }
-        SessionMode::X11 => Some(
-            session
-                .display
-                .clone()
-                .unwrap_or_else(|| ":0".to_string()),
-        ),
-        SessionMode::Wayland => session.display.clone(),
+        SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
+        SessionMode::Wayland => {
+            // Wine only speaks X11: bridge the compositor session through
+            // Xwayland or termux-x11 before building the environment.
+            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
     };
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().or_else(|| {
         session

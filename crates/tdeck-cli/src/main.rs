@@ -8,12 +8,14 @@ use clap::{Args, Parser, Subcommand};
 use tdeck_core::config::{load_games_report, save_game};
 use tdeck_core::containers::{create_container, load_container, scan_containers};
 use tdeck_core::drivers::{import_driver, scan_drivers};
+use tdeck_core::hub::{available_sources, HubClient, HubKind, HubSource};
 use tdeck_core::runners::{resolve, scan_runners, which};
 use tdeck_core::session::detect;
 use tdeck_core::{
     kill_container, launch_container_desktop_with, launch_container_tool_with,
-    set_container_defaults, set_container_runner, ContainerDefaults, ContainerLaunchOptions,
-    ContainerTool, DeckPaths, GameConfig, SessionMode, WineArch, VERSION,
+    launch_game_with_x11_backend, set_container_defaults, set_container_runner, ContainerDefaults,
+    ContainerLaunchOptions, ContainerTool, DeckPaths, GameConfig, SessionMode, WineArch,
+    X11Backend, VERSION,
 };
 
 #[derive(Debug, Parser)]
@@ -24,7 +26,8 @@ use tdeck_core::{
     long_about = "TermuxDeck runs Windows games through Wine/Proton with isolated \
                   graphics drivers and per-game Wine containers. Without a subcommand it \
                   opens the TUI outside a display session and the native imgui window inside \
-                  Wayland or X11."
+                  Wayland or X11. `tdeck hub` lists and installs drivers, Wine runners and \
+                  DXVK builds from the remote catalogue."
 )]
 struct Cli {
     /// Override the data root (default: ~/.local/share/termux-deck)
@@ -49,6 +52,13 @@ enum Command {
     Run {
         /// Profile id (the file name without .toml)
         game_id: String,
+        /// External X11 client for headless and Wayland launches
+        #[arg(
+            long,
+            value_name = "auto|termux-x11-extra|termux-x11",
+            value_parser = parse_x11_backend
+        )]
+        x11_backend: Option<X11Backend>,
     },
     /// Create the data layout and a default Wine container
     Init {
@@ -78,6 +88,25 @@ enum Command {
     },
     /// List available Wine/Proton runners
     Runners,
+    /// List and install drivers, Wine runners and DXVK builds
+    Hub {
+        #[command(subcommand)]
+        action: HubCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HubCommand {
+    /// Print every available hub source
+    List,
+    /// Download and install one hub source
+    Install {
+        /// Source name, owner/repo, or direct archive URL
+        id_or_repo: String,
+        /// Component kind; required for direct URLs and uncatalogued owner/repo sources
+        #[arg(long, value_parser = ["driver","runner","dxvk"])]
+        kind: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -90,6 +119,13 @@ struct LaunchFlags {
     dxvk: Option<String>,
     #[arg(long, value_name = "WxH")]
     resolution: Option<String>,
+    /// External X11 client for headless and Wayland launches
+    #[arg(
+        long,
+        value_name = "auto|termux-x11-extra|termux-x11",
+        value_parser = parse_x11_backend
+    )]
+    x11_backend: Option<X11Backend>,
 }
 
 impl LaunchFlags {
@@ -99,8 +135,24 @@ impl LaunchFlags {
             driver: self.driver.clone(),
             dxvk: self.dxvk.clone(),
             resolution: self.resolution.clone(),
+            x11_backend: self.x11_backend,
         }
     }
+}
+
+#[derive(Debug)]
+struct X11BackendParseError(String);
+
+impl std::fmt::Display for X11BackendParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for X11BackendParseError {}
+
+fn parse_x11_backend(value: &str) -> std::result::Result<X11Backend, X11BackendParseError> {
+    value.parse::<X11Backend>().map_err(X11BackendParseError)
 }
 
 #[derive(Debug, Subcommand)]
@@ -154,7 +206,10 @@ fn run() -> Result<u8> {
     tdeck_core::auto_bootstrap(&paths)?;
 
     match cli.command {
-        Some(Command::Run { game_id }) => run_game(&paths, &game_id),
+        Some(Command::Run {
+            game_id,
+            x11_backend,
+        }) => run_game(&paths, &game_id, x11_backend),
         Some(Command::Init { sample }) => init(&paths, sample),
         Some(Command::ImportDriver {
             name,
@@ -178,6 +233,12 @@ fn run() -> Result<u8> {
             } => container_create(&paths, &name, &arch, runner.as_deref(), driver.as_deref()),
         },
         Some(Command::Runners) => runners_command(&paths),
+        Some(Command::Hub { action }) => match action {
+            HubCommand::List => hub_list(&paths),
+            HubCommand::Install { id_or_repo, kind } => {
+                hub_install(&paths, &id_or_repo, kind.as_deref())
+            }
+        },
         None => frontend(paths, cli.tui, cli.gui),
     }
 }
@@ -365,6 +426,129 @@ fn container_create(
     Ok(0)
 }
 
+fn hub_list(paths: &DeckPaths) -> Result<u8> {
+    let sources = available_sources(paths);
+    if sources.is_empty() {
+        println!("no hub sources available");
+        return Ok(0);
+    }
+    println!(
+        "{:<24} {:<8} {:<40} DESCRIPTION",
+        "NAME", "KIND", "REPO/URL"
+    );
+    for source in &sources {
+        let location = source
+            .repo
+            .as_deref()
+            .or(source.url.as_deref())
+            .unwrap_or("-");
+        println!(
+            "{:<24} {:<8} {:<40} {}",
+            source.name,
+            hub_kind_label(source.kind),
+            location,
+            source.description.as_deref().unwrap_or("-")
+        );
+    }
+    println!("{} source(s)", sources.len());
+    Ok(0)
+}
+
+fn hub_install(paths: &DeckPaths, query: &str, kind_override: Option<&str>) -> Result<u8> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("hub source is empty; run `tdeck hub list` to see available sources");
+    }
+    let kind_override = kind_override.map(parse_hub_kind).transpose()?;
+    let sources = available_sources(paths);
+    let client = HubClient::new(paths);
+    let mut log = |line: &str| println!("{line}");
+
+    let installed = if let Some(source) = find_hub_source(&sources, query) {
+        let mut source = source.clone();
+        if let Some(kind) = kind_override {
+            source.kind = kind;
+        }
+        client
+            .download_source(&source, &mut log)
+            .with_context(|| format!("install hub source '{}'", source.name))?
+    } else if is_hub_url(query) {
+        let kind = kind_override
+            .ok_or_else(|| anyhow::anyhow!("direct URLs need --kind driver|runner|dxvk"))?;
+        client
+            .download_url(query, None, Some(kind), &mut log)
+            .with_context(|| format!("install hub URL {query}"))?
+    } else if query.contains('/') {
+        let kind = kind_override.ok_or_else(|| {
+            anyhow::anyhow!("'{query}' is not in the hub catalogue; pass --kind driver|runner|dxvk")
+        })?;
+        let name = repo_name(query)
+            .ok_or_else(|| anyhow::anyhow!("'{query}' has no repository name"))?
+            .to_string();
+        let source = HubSource {
+            name,
+            kind,
+            repo: Some(query.to_string()),
+            url: None,
+            asset: None,
+            description: None,
+        };
+        client
+            .download_source(&source, &mut log)
+            .with_context(|| format!("install hub repo '{query}'"))?
+    } else {
+        bail!("unknown hub source '{query}'; run `tdeck hub list` to see available sources");
+    };
+
+    println!(
+        "installed {} '{}' -> {}",
+        hub_kind_label(installed.kind),
+        installed.name,
+        installed.path.display()
+    );
+    Ok(0)
+}
+
+fn find_hub_source<'a>(sources: &'a [HubSource], query: &str) -> Option<&'a HubSource> {
+    sources.iter().find(|source| {
+        source.name.eq_ignore_ascii_case(query)
+            || source
+                .repo
+                .as_deref()
+                .map(|repo| repo.eq_ignore_ascii_case(query))
+                .unwrap_or(false)
+    })
+}
+
+fn is_hub_url(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn repo_name(repo: &str) -> Option<&str> {
+    repo.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+}
+
+fn parse_hub_kind(value: &str) -> Result<HubKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "driver" => Ok(HubKind::Driver),
+        "runner" => Ok(HubKind::Runner),
+        "dxvk" => Ok(HubKind::Dxvk),
+        other => bail!("unknown hub kind '{other}'; use driver, runner or dxvk"),
+    }
+}
+
+fn hub_kind_label(kind: HubKind) -> &'static str {
+    match kind {
+        HubKind::Driver => "driver",
+        HubKind::Runner => "runner",
+        HubKind::Dxvk => "dxvk",
+    }
+}
+
 fn runners_command(paths: &DeckPaths) -> Result<u8> {
     for alias in ["wine", "proton"] {
         println!(
@@ -393,7 +577,7 @@ fn runners_command(paths: &DeckPaths) -> Result<u8> {
     Ok(0)
 }
 
-fn run_game(paths: &DeckPaths, game_id: &str) -> Result<u8> {
+fn run_game(paths: &DeckPaths, game_id: &str, x11_backend: Option<X11Backend>) -> Result<u8> {
     let session = detect();
     eprintln!(
         "tdeck: session {} — launching {}",
@@ -401,7 +585,7 @@ fn run_game(paths: &DeckPaths, game_id: &str) -> Result<u8> {
         game_id
     );
     let mut log = |line: &str| println!("{line}");
-    let status = tdeck_core::launch::launch_game(paths, game_id, &session, &mut log)?;
+    let status = launch_game_with_x11_backend(paths, game_id, &session, x11_backend, &mut log)?;
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
@@ -477,7 +661,20 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
     println!("games         {} ({} errors)", games.len(), errors.len());
     println!("drivers       {}", drivers.len());
     println!("containers    {}", containers.len());
-    for tool in ["wine", "wineserver", "termux-x11", "box64", "FEXInterpreter", "am"] {
+    for (label, backend) in [
+        ("x11 extra", X11Backend::TermuxX11Extra),
+        ("x11 standard", X11Backend::TermuxX11),
+    ] {
+        println!(
+            "{:<13} {}",
+            label,
+            backend
+                .binary_path()
+                .map(|path| format!("found: {}", path.display()))
+                .unwrap_or_else(|| "not found".to_string())
+        );
+    }
+    for tool in ["wine", "wineserver", "box64", "FEXInterpreter", "am"] {
         println!(
             "{:<13} {}",
             tool,
@@ -527,11 +724,16 @@ mod tests {
 
     #[test]
     fn parses_run_import_and_root() {
-        let cli =
-            Cli::try_parse_from(["tdeck", "--root", "/tmp/deck", "run", "witcher3"]).unwrap();
+        let cli = Cli::try_parse_from(["tdeck", "--root", "/tmp/deck", "run", "witcher3"]).unwrap();
         assert_eq!(cli.root, Some(PathBuf::from("/tmp/deck")));
         match cli.command {
-            Some(Command::Run { game_id }) => assert_eq!(game_id, "witcher3"),
+            Some(Command::Run {
+                game_id,
+                x11_backend,
+            }) => {
+                assert_eq!(game_id, "witcher3");
+                assert!(x11_backend.is_none());
+            }
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -550,6 +752,41 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_x11_backend_flags() {
+        let cli = Cli::try_parse_from([
+            "tdeck",
+            "run",
+            "witcher3",
+            "--x11-backend",
+            "termux-x11-extra",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Run {
+                game_id,
+                x11_backend,
+            }) => {
+                assert_eq!(game_id, "witcher3");
+                assert_eq!(x11_backend, Some(X11Backend::TermuxX11Extra));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["tdeck", "run", "witcher3", "--x11-backend", "system"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "tdeck",
+            "container",
+            "desktop",
+            "default",
+            "--x11-backend",
+            "system",
+        ])
+        .is_err());
     }
 
     #[test]
@@ -575,6 +812,8 @@ mod tests {
             "2.5",
             "--resolution",
             "800x600",
+            "--x11-backend",
+            "auto",
         ])
         .unwrap();
         match cli.command {
@@ -587,6 +826,7 @@ mod tests {
                 assert_eq!(options.driver.as_deref(), Some("turnip"));
                 assert_eq!(options.dxvk.as_deref(), Some("2.5"));
                 assert_eq!(options.resolution.as_deref(), Some("800x600"));
+                assert_eq!(options.x11_backend, Some(X11Backend::Auto));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -656,11 +896,68 @@ mod tests {
     }
 
     #[test]
+    fn parses_hub_commands() {
+        let cli = Cli::try_parse_from(["tdeck", "hub", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Hub {
+                action: HubCommand::List
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["tdeck", "hub", "install", "turnip", "--kind", "driver"]).unwrap();
+        match cli.command {
+            Some(Command::Hub {
+                action: HubCommand::Install { id_or_repo, kind },
+            }) => {
+                assert_eq!(id_or_repo, "turnip");
+                assert_eq!(kind.as_deref(), Some("driver"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "hub", "install", "owner/repo"]).unwrap();
+        match cli.command {
+            Some(Command::Hub {
+                action: HubCommand::Install { kind, .. },
+            }) => assert!(kind.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["tdeck", "hub", "install", "turnip", "--kind", "bogus"]).is_err()
+        );
+    }
+
+    #[test]
+    fn hub_list_without_hub_toml_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        assert_eq!(hub_list(&paths).unwrap(), 0);
+    }
+
+    #[test]
+    fn hub_install_rejects_unknown_and_kindless_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+
+        let err = hub_install(&paths, "definitely-not-a-source", None).unwrap_err();
+        assert!(err.to_string().contains("tdeck hub list"));
+
+        let err = hub_install(&paths, "owner/repo", None).unwrap_err();
+        assert!(err.to_string().contains("--kind"));
+
+        let err = hub_install(&paths, "https://example.test/turnip.zip", None).unwrap_err();
+        assert!(err.to_string().contains("--kind"));
+    }
+
+    #[test]
     fn container_create_and_list() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
 
-        container_create(&paths, "fresh", "win32", Some("system"), None).unwrap();
+        container_create(&paths, "fresh", "win32", None, None).unwrap();
         let info = load_container(&paths, "fresh").unwrap();
         assert_eq!(info.arch, WineArch::Win32);
         assert!(info.default_driver.is_none());

@@ -8,7 +8,7 @@
 
 use imgui::{Condition, Key, Ui, WindowFlags};
 
-use crate::state::{hub_kind_label, runner_kind_label, FormState, GuiState, GuiTab};
+use crate::state::{hub_kind_label, runner_kind_label, FormKind, FormState, GuiState, GuiTab};
 
 const ACCENT: [f32; 4] = [0.34, 0.86, 1.0, 1.0];
 const DIM: [f32; 4] = [0.55, 0.60, 0.66, 1.0];
@@ -49,7 +49,7 @@ fn draw_header(ui: &Ui, state: &GuiState) {
     ui.text_colored(ACCENT, "TERMUXDECK");
     ui.same_line();
     ui.text_disabled(format!(
-        " native game launcher  ·  session {}  ·  {} games  ·  {} drivers",
+        " native game launcher | session {} | {} games | {} drivers",
         state.session.mode.label(),
         state.games.len(),
         state.drivers.len()
@@ -120,14 +120,14 @@ fn draw_library_list(ui: &Ui, state: &mut GuiState) {
             )
         };
         let selected = index == state.selected;
-        let label = format!("{} {}", if selected { "▶" } else { " " }, title);
+        let label = format!("{} {}", if selected { ">" } else { " " }, title);
         if ui.selectable_config(&label).selected(selected).build() {
             state.selected = index;
         }
         if ui.is_item_hovered() {
-            ui.tooltip_text(format!("{driver} · {container}"));
+            ui.tooltip_text(format!("{driver} | {container}"));
         }
-        ui.text_disabled(format!("    {driver} · {container}"));
+        ui.text_disabled(format!("    {driver} | {container}"));
     }
 }
 
@@ -235,7 +235,7 @@ fn draw_details(ui: &Ui, state: &mut GuiState) {
 
     ui.separator();
     if state.launching {
-        ui.text_colored(WARN, "game is running…");
+        ui.text_colored(WARN, "game is running...");
         ui.same_line();
         ui.text_disabled("output streams into the log below");
     } else if ui.button_with_size("Launch", [140.0, 30.0]) || ui.is_key_pressed(Key::F5) {
@@ -271,12 +271,12 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
             )
         };
         let selected = index == state.selected_container;
-        let label = format!("{} {}", if selected { "▶" } else { " " }, name);
+        let label = format!("{} {}", if selected { ">" } else { " " }, name);
         if ui.selectable_config(&label).selected(selected).build() {
             state.selected_container = index;
         }
         ui.same_line();
-        ui.text_disabled(format!("{} · {} game(s)", arch.as_str(), game_count));
+        ui.text_disabled(format!("{} | {} game(s)", arch.as_str(), game_count));
         ui.same_line();
         {
             let _disabled = ui.begin_disabled(game_count > 0);
@@ -319,7 +319,7 @@ fn draw_drivers(ui: &Ui, state: &mut GuiState) {
         } else {
             driver.path.display().to_string()
         };
-        ui.text_disabled(format!("{} · {path}", driver.kind.as_str()));
+        ui.text_disabled(format!("{} | {path}", driver.kind.as_str()));
     }
 
     ui.separator();
@@ -401,6 +401,16 @@ fn draw_modal(ui: &Ui, state: &mut GuiState) {
         return;
     }
 
+    let is_hub = state
+        .modal
+        .as_ref()
+        .map(|modal| modal.kind == FormKind::Hub)
+        .unwrap_or(false);
+    if is_hub {
+        draw_hub_modal(ui, state);
+        return;
+    }
+
     let Some(mut modal) = state.modal.take() else {
         return;
     };
@@ -431,6 +441,137 @@ fn draw_modal(ui: &Ui, state: &mut GuiState) {
         state.submit_modal();
     } else if cancelled {
         state.close_modal();
+    }
+}
+
+/// Visual catalogue for the Remote Hub. Sources are copied out first so the
+/// install/close actions can run after the window closure without borrows.
+fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
+    let Some(mut modal) = state.modal.take() else {
+        return;
+    };
+    let sources: Vec<(
+        String,
+        tdeck_core::HubKind,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = state
+        .hub_sources
+        .iter()
+        .map(|source| {
+            (
+                source.name.clone(),
+                source.kind,
+                source.repo.clone(),
+                source.url.clone(),
+                source.description.clone(),
+            )
+        })
+        .collect();
+
+    let [width, height] = ui.io().display_size;
+    let window_size = [
+        (width * 0.55).clamp(420.0, 860.0),
+        (height * 0.72).clamp(320.0, 640.0),
+    ];
+    let position = [
+        ((width - window_size[0]) * 0.5).max(0.0),
+        ((height - window_size[1]) * 0.5).max(0.0),
+    ];
+
+    let mut install: Option<(String, tdeck_core::HubKind)> = None;
+    let mut download_custom = false;
+    let mut close = false;
+
+    ui.window("Remote Hub")
+        .position(position, Condition::Always)
+        .size(window_size, Condition::Always)
+        .flags(
+            WindowFlags::NO_SAVED_SETTINGS
+                | WindowFlags::NO_COLLAPSE
+                | WindowFlags::NO_RESIZE,
+        )
+        .build(|| {
+            ui.text_colored(ACCENT, &modal.title);
+            ui.separator();
+            ui.text_disabled(
+                "Install a built-in source, or enter a custom name, owner/repo or URL.",
+            );
+            ui.child_window("##hub-source-list")
+                .size([0.0, 260.0])
+                .border(true)
+                .build(|| {
+                    if sources.is_empty() {
+                        ui.text_disabled("No hub sources available.");
+                    }
+                    for (index, (name, kind, repo, url, description)) in
+                        sources.iter().enumerate()
+                    {
+                        ui.text_colored(TEXT, name);
+                        ui.same_line();
+                        ui.text_disabled(hub_category(*kind));
+                        ui.same_line();
+                        if ui.button(format!("Install##hub{index}")) {
+                            install = Some((name.clone(), *kind));
+                        }
+                        if let Some(location) = repo.as_ref().or(url.as_ref()) {
+                            ui.text_disabled(format!("    {location}"));
+                        }
+                        if let Some(description) = description {
+                            ui.text_disabled(format!("    {description}"));
+                        }
+                        ui.separator();
+                    }
+                });
+
+            ui.separator();
+            ui.text_colored(DIM, "CUSTOM SOURCE");
+            ui.set_next_item_width(320.0);
+            ui.input_text("##hub-custom", &mut modal.fields[0].1).build();
+            ui.same_line();
+            let kinds = ["driver", "runner", "dxvk"];
+            let mut kind_index = kinds
+                .iter()
+                .position(|kind| kind.eq_ignore_ascii_case(modal.fields[1].1.trim()))
+                .unwrap_or(0);
+            ui.set_next_item_width(110.0);
+            if ui.combo_simple_string("##hub-kind", &mut kind_index, &kinds) {
+                modal.fields[1].1 = kinds[kind_index].to_string();
+            }
+            ui.same_line();
+            if ui.button("Download custom") {
+                download_custom = true;
+            }
+            if let Some(error) = &modal.error {
+                ui.text_colored(BAD, error);
+            }
+            ui.separator();
+            if ui.button_with_size("Close", [110.0, 28.0]) {
+                close = true;
+            }
+            ui.same_line();
+            ui.text_disabled("Esc closes");
+        });
+
+    if let Some((name, kind)) = install {
+        state.close_modal();
+        state.start_download(name, kind);
+    } else if download_custom {
+        state.modal = Some(modal);
+        state.submit_modal();
+    } else if close {
+        state.close_modal();
+    } else {
+        state.modal = Some(modal);
+    }
+}
+
+fn hub_category(kind: tdeck_core::HubKind) -> &'static str {
+    match kind {
+        tdeck_core::HubKind::Driver => "Driver",
+        tdeck_core::HubKind::Runner => "Runner",
+        tdeck_core::HubKind::Dxvk => "DXVK",
     }
 }
 
@@ -480,7 +621,7 @@ fn draw_log(ui: &Ui, state: &GuiState) {
             || line.starts_with("error:")
         {
             ui.text_colored(BAD, line);
-        } else if line.starts_with("── ") {
+        } else if line.starts_with("-- ") {
             ui.text_colored(ACCENT, line);
         } else {
             ui.text_disabled(line);

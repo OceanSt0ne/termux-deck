@@ -47,7 +47,7 @@ fn draw_brand_row(ui: &Ui, state: &mut GuiState) {
     ui.text_colored(
         theme::MUTED,
         format!(
-            "{} games · {} containers · {} drivers",
+            "{} games | {} containers | {} drivers",
             state.games.len(),
             state.containers.len(),
             state.drivers.len()
@@ -68,7 +68,7 @@ fn draw_brand_row(ui: &Ui, state: &mut GuiState) {
     );
 
     ui.same_line();
-    ui.text_colored(theme::MUTED, "│");
+    ui.text_colored(theme::MUTED, "|");
     ui.same_line();
     ui.text_colored(theme::MUTED, "LAYOUT");
     ui.same_line();
@@ -113,7 +113,7 @@ fn draw_palette_row(ui: &Ui, state: &mut GuiState) {
     }
 
     ui.same_line();
-    ui.text_colored(theme::MUTED, "│");
+    ui.text_colored(theme::MUTED, "|");
     ui.same_line();
 
     let memory = state.telemetry.memory_used_percent();

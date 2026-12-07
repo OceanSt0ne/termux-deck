@@ -119,19 +119,19 @@ pub fn apply(ctx: &mut Context) {
 
 /// Accent heading with a leading glyph and a separator underneath.
 pub fn heading(ui: &Ui, text: &str) {
-    ui.text_colored(ACCENT, format!("▰ {text}"));
+    ui.text_colored(ACCENT, format!("> {text}"));
     ui.separator();
 }
 
 /// Amber section marker without a separator.
 pub fn section(ui: &Ui, text: &str) {
-    ui.text_colored(WARN, format!("▸ {text}"));
+    ui.text_colored(WARN, format!("* {text}"));
 }
 
 /// Small inline chip. The marker and text dim when inactive.
 pub fn chip(ui: &Ui, label: &str, active: bool, color: [f32; 4]) {
     let tint = if active { color } else { MUTED };
-    let marker = if active { "●" } else { "○" };
+    let marker = if active { "*" } else { "-" };
     ui.text_colored(tint, format!("{marker} {label}"));
 }
 

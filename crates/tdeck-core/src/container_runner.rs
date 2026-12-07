@@ -13,12 +13,12 @@ use crate::dxvk::{load_dxvk, sync_dxvk};
 use crate::env::{self, EnvironmentSpec};
 use crate::error::{Error, Result};
 use crate::launch::{self, LaunchPlan};
-use crate::models::{validate_resolution, WineArch};
+use crate::models::{validate_resolution, ContainerInfo, WineArch};
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners;
 use crate::session::{SessionInfo, SessionMode};
 use crate::tweaks::{PerfPreset, ServicesMode, Tweaks};
-use crate::x11::X11Session;
+use crate::x11::{X11Backend, X11Session};
 
 /// A Wine built-in program that can be opened in a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,8 @@ pub struct ContainerLaunchOptions {
     /// Virtual-desktop resolution (`WIDTHxHEIGHT`); `None` uses the container
     /// default / `1280x720`.
     pub resolution: Option<String>,
+    /// External Android X11 client; `None` uses the container default / Auto.
+    pub x11_backend: Option<X11Backend>,
 }
 
 /// Whether a prefix currently has live Wine processes.
@@ -98,6 +100,10 @@ fn trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+fn effective_x11_backend(launch: Option<X11Backend>, container: Option<X11Backend>) -> X11Backend {
+    launch.or(container).unwrap_or_default()
+}
+
 fn build_container_plan(
     paths: &DeckPaths,
     name: &str,
@@ -107,7 +113,17 @@ fn build_container_plan(
     options: &ContainerLaunchOptions,
 ) -> Result<LaunchPlan> {
     let container = ensure_container(paths, name, WineArch::Win64)?;
+    build_container_plan_for(paths, &container, tool, session, explicit_display, options)
+}
 
+fn build_container_plan_for(
+    paths: &DeckPaths,
+    container: &ContainerInfo,
+    tool: Option<ContainerTool>,
+    session: &SessionInfo,
+    explicit_display: Option<&str>,
+    options: &ContainerLaunchOptions,
+) -> Result<LaunchPlan> {
     let runner_name = trimmed(options.runner.as_deref())
         .or_else(|| trimmed(container.default_runner.as_deref()))
         .unwrap_or("wine");
@@ -233,20 +249,45 @@ fn launch_container(
     options: &ContainerLaunchOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
+    let mut x11 = None;
+
+    let container = ensure_container(paths, name, WineArch::Win64)?;
+    let x11_backend = effective_x11_backend(options.x11_backend, container.default_x11_backend);
+
+    // A Wayland compositor still needs an X11 display for Wine, so start or
+    // adopt the bridge before the plan embeds DISPLAY. Headless keeps the
+    // existing order: validate the plan first, then start termux-x11.
     let display = match session.mode {
         SessionMode::HeadlessTermux => Some(":0".to_string()),
         SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
-        SessionMode::Wayland => session.display.clone(),
+        SessionMode::Wayland => {
+            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
     };
 
-    // Validate the runner, driver, DXVK and resolution before touching X11.
-    let plan = build_container_plan(paths, name, tool, session, display.as_deref(), options)?;
+    // Validate the runner, driver, DXVK and resolution before executing. The
+    // headless path also validates before starting termux-x11.
+    let plan = build_container_plan_for(
+        paths,
+        &container,
+        tool,
+        session,
+        display.as_deref(),
+        options,
+    )?;
 
     // Keep the guard until the launch finishes so a started server is killed on
     // every path out of this function.
-    let mut x11 = None;
     if session.mode == SessionMode::HeadlessTermux {
-        x11 = Some(X11Session::ensure(&session.runtime_dir, ":0", log)?);
+        x11 = Some(X11Session::ensure_with(
+            &session.runtime_dir,
+            ":0",
+            x11_backend,
+            log,
+        )?);
     }
 
     log(&format!("container: {name}"));
@@ -262,11 +303,28 @@ fn launch_container(
     log(&format!("exec: {}", plan.describe()));
 
     let result = launch::execute(&plan, log);
+    let result = match result {
+        Ok(status) if tool == Some(ContainerTool::FileManager) && !status.success() => {
+            log("winefile failed; retrying with explorer.exe");
+            launch::execute(&file_manager_fallback(&plan), log)
+        }
+        result => result,
+    };
     launch::shutdown_wineserver(&plan, log);
     if let Some(x11) = x11 {
         x11.stop(log);
     }
     result
+}
+
+/// Swap the tool command's final `winefile` argument for `explorer.exe`.
+fn file_manager_fallback(plan: &LaunchPlan) -> LaunchPlan {
+    let mut fallback = plan.clone();
+    match fallback.args.iter().rposition(|arg| arg == "winefile") {
+        Some(index) => fallback.args[index] = "explorer.exe".to_string(),
+        None => fallback.args.push("explorer.exe".to_string()),
+    }
+    fallback
 }
 
 /// Open the container's virtual desktop.
@@ -406,10 +464,27 @@ mod tests {
     }
 
     #[test]
+    fn effective_x11_backend_prefers_the_launch_override() {
+        assert_eq!(
+            effective_x11_backend(Some(X11Backend::TermuxX11Extra), Some(X11Backend::TermuxX11)),
+            X11Backend::TermuxX11Extra
+        );
+        assert_eq!(
+            effective_x11_backend(None, Some(X11Backend::TermuxX11Extra)),
+            X11Backend::TermuxX11Extra
+        );
+        assert_eq!(
+            effective_x11_backend(None, None),
+            X11Backend::Auto
+        );
+    }
+
+    #[test]
     fn desktop_plan_uses_explorer_and_container_defaults() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
         fake_turnip(&paths);
         set_container_defaults(
@@ -420,6 +495,7 @@ mod tests {
                 dxvk: None,
                 resolution: Some("1920x1080".into()),
                 perf_preset: Some(PerfPreset::Overdrive),
+                x11_backend: None,
             },
         )
         .unwrap();
@@ -445,6 +521,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
 
         let release = paths.dxvk_dir().join("2.5.3");
@@ -482,6 +559,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
 
         let plan = plan_container_launch(
@@ -597,6 +675,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
         fake_turnip(&paths);
 
@@ -621,6 +700,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
         fake_dxvk(&paths, "2.5.3");
 
@@ -672,6 +752,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
 
         let options = ContainerLaunchOptions {
@@ -708,6 +789,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
         create_container(&paths, "direct", WineArch::Win64).unwrap();
 
         let plan = plan_container_launch_with(

@@ -196,7 +196,7 @@ pub fn wait_for_socket(path: &Path, timeout: Duration) -> bool {
         if socket_is_alive(path) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(200));
     }
     socket_is_alive(path)
 }

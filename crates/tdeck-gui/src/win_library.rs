@@ -12,7 +12,7 @@ const TEXT: [f32; 4] = [0.90, 0.93, 0.96, 1.0];
 
 /// Draw the movable library window.
 pub fn draw(ui: &Ui, state: &mut GuiState) {
-    ui.window("Flight Deck — Library & Quick Launch")
+    ui.window("Flight Deck - Library & Quick Launch")
         .position([16.0, 70.0], Condition::FirstUseEver)
         .size([600.0, 470.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -28,7 +28,7 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
 
 /// Heading plus the always-visible create, import and hub actions.
 fn draw_header(ui: &Ui, state: &mut GuiState) {
-    theme::heading(ui, "Flight Deck — Games Library");
+    theme::heading(ui, "Flight Deck - Games Library");
     if ui.button("+ Add Game") {
         state.open_modal(FormKind::AddGame);
     }
@@ -53,7 +53,7 @@ fn draw_search(ui: &Ui, state: &mut GuiState) {
     let matches = state.filtered_games();
     if matches.is_empty() {
         if state.games.is_empty() {
-            ui.text_disabled("No games yet — use + Add Game or Import / Scan.");
+            ui.text_disabled("No games yet - use + Add Game or Import / Scan.");
         } else {
             ui.text_disabled("No games match this search.");
         }
@@ -83,7 +83,7 @@ fn draw_search(ui: &Ui, state: &mut GuiState) {
                     state.select_game(idx);
                 }
                 if ui.is_item_hovered() {
-                    ui.tooltip_text(format!("{id} · {container} · {driver}"));
+                    ui.tooltip_text(format!("{id} | {container} | {driver}"));
                 }
                 // Compact badge so each row shows where the game lives.
                 ui.same_line();
@@ -172,7 +172,7 @@ fn draw_status(ui: &Ui, state: &GuiState) {
         } else {
             state.task_label.as_str()
         };
-        ui.text_colored(ACCENT, format!("busy · {label}"));
+        ui.text_colored(ACCENT, format!("busy | {label}"));
         ui.same_line();
     } else if state.launching {
         ui.text_colored(theme::OK, "launching");

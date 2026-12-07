@@ -6,20 +6,24 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use tdeck_core::config::{load_games_report, save_game, save_game_profile};
+use tdeck_core::container_runner::{
+    container_status as query_container_status, kill_container, launch_container_desktop,
+    launch_container_tool, ContainerStatus, ContainerTool,
+};
 use tdeck_core::containers::{create_container, scan_containers};
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
-use tdeck_core::hub::{builtin_sources, HubClient, HubKind, HubSource};
+use tdeck_core::hub::{available_sources, builtin_sources, HubClient, HubKind, HubSource};
 use tdeck_core::launch::launch_game;
 use tdeck_core::session::{detect, SessionInfo};
-use tdeck_core::{
-    DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, WineArch,
-};
+use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, WineArch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Library,
+    Containers,
+    Hub,
     Logs,
 }
 
@@ -27,14 +31,37 @@ impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Self::Library => "Library",
+            Self::Containers => "Containers",
+            Self::Hub => "Remote Hub",
             Self::Logs => "Logs",
+        }
+    }
+
+    /// One-based tab number shown in the tab bar and bound to `1`-`4`.
+    pub fn number(self) -> usize {
+        match self {
+            Self::Library => 1,
+            Self::Containers => 2,
+            Self::Hub => 3,
+            Self::Logs => 4,
         }
     }
 
     fn next(self) -> Self {
         match self {
-            Self::Library => Self::Logs,
+            Self::Library => Self::Containers,
+            Self::Containers => Self::Hub,
+            Self::Hub => Self::Logs,
             Self::Logs => Self::Library,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Library => Self::Logs,
+            Self::Containers => Self::Library,
+            Self::Hub => Self::Containers,
+            Self::Logs => Self::Hub,
         }
     }
 }
@@ -104,7 +131,11 @@ pub struct App {
     pub selected: usize,
     pub drivers: Vec<DriverProfile>,
     pub containers: Vec<tdeck_core::ContainerInfo>,
+    pub selected_container: usize,
+    pub container_statuses: Vec<ContainerStatus>,
     pub dxvk: Vec<DxvkProfile>,
+    pub hub_sources: Vec<HubSource>,
+    pub selected_hub: usize,
     pub tab: Tab,
     pub should_quit: bool,
     pub log: Vec<String>,
@@ -125,7 +156,9 @@ impl App {
         let (games, errors) = load_games_report(&paths.games_dir());
         let drivers = scan_drivers(&paths.drivers_dir());
         let containers = scan_containers(&paths, &games);
+        let container_statuses = cached_statuses(&paths, &containers);
         let dxvk = scan_dxvk(&paths.dxvk_dir());
+        let hub_sources = available_sources(&paths);
 
         let mut log = vec![format!(
             "TermuxDeck {} — session: {}",
@@ -152,7 +185,11 @@ impl App {
             selected: 0,
             drivers,
             containers,
+            selected_container: 0,
+            container_statuses,
             dxvk,
+            hub_sources,
+            selected_hub: 0,
             tab: Tab::Library,
             should_quit: false,
             log,
@@ -176,6 +213,14 @@ impl App {
         self.games.get(self.selected)
     }
 
+    pub fn selected_container(&self) -> Option<&tdeck_core::ContainerInfo> {
+        self.containers.get(self.selected_container)
+    }
+
+    pub fn selected_hub_source(&self) -> Option<&HubSource> {
+        self.hub_sources.get(self.selected_hub)
+    }
+
     pub fn select_next(&mut self) {
         if !self.games.is_empty() {
             self.selected = (self.selected + 1).min(self.games.len() - 1);
@@ -186,15 +231,69 @@ impl App {
         self.selected = self.selected.saturating_sub(1);
     }
 
+    /// Move the container highlight down, clamped to the last entry.
+    pub fn select_container_next(&mut self) {
+        if !self.containers.is_empty() {
+            self.selected_container = (self.selected_container + 1).min(self.containers.len() - 1);
+        }
+    }
+
+    /// Move the container highlight up, clamped at zero.
+    pub fn select_container_previous(&mut self) {
+        self.selected_container = self.selected_container.saturating_sub(1);
+    }
+
+    /// Move the hub highlight down, clamped to the last entry.
+    pub fn select_hub_next(&mut self) {
+        if !self.hub_sources.is_empty() {
+            self.selected_hub = (self.selected_hub + 1).min(self.hub_sources.len() - 1);
+        }
+    }
+
+    /// Move the hub highlight up, clamped at zero.
+    pub fn select_hub_previous(&mut self) {
+        self.selected_hub = self.selected_hub.saturating_sub(1);
+    }
+
+    /// Move the highlight for the active tab. Logs has no list.
+    pub fn select_active_next(&mut self) {
+        match self.tab {
+            Tab::Library => self.select_next(),
+            Tab::Containers => self.select_container_next(),
+            Tab::Hub => self.select_hub_next(),
+            Tab::Logs => {}
+        }
+    }
+
+    /// Move the highlight for the active tab. Logs has no list.
+    pub fn select_active_previous(&mut self) {
+        match self.tab {
+            Tab::Library => self.select_previous(),
+            Tab::Containers => self.select_container_previous(),
+            Tab::Hub => self.select_hub_previous(),
+            Tab::Logs => {}
+        }
+    }
+
+    pub fn select_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::Containers {
+            self.refresh_container_statuses();
+        }
+    }
+
     pub fn next_tab(&mut self) {
         self.tab = self.tab.next();
+        if self.tab == Tab::Containers {
+            self.refresh_container_statuses();
+        }
     }
 
     pub fn previous_tab(&mut self) {
-        self.tab = match self.tab {
-            Tab::Library => Tab::Logs,
-            Tab::Logs => Tab::Library,
-        };
+        self.tab = self.tab.previous();
+        if self.tab == Tab::Containers {
+            self.refresh_container_statuses();
+        }
     }
 
     /// Start the selected game on a worker thread; logs stream into the UI.
@@ -284,6 +383,127 @@ impl App {
         }
     }
 
+    /// Enter for the active tab: launch a game, open a container desktop, or
+    /// install the highlighted hub source.
+    pub fn enter_active_tab(&mut self) {
+        match self.tab {
+            Tab::Library => self.request_launch(),
+            Tab::Containers => self.launch_selected_container_desktop(),
+            Tab::Hub => self.install_selected_hub_source(),
+            Tab::Logs => {}
+        }
+    }
+
+    /// Refresh the cached running state of every container.
+    pub fn refresh_container_statuses(&mut self) {
+        self.container_statuses = cached_statuses(&self.paths, &self.containers);
+    }
+
+    /// Cached status for a container index; a missing entry is "not running".
+    pub fn container_status(&self, index: usize) -> ContainerStatus {
+        self.container_statuses
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Open the selected container's virtual Wine desktop on a worker thread.
+    pub fn launch_selected_container_desktop(&mut self) {
+        self.launch_selected_container(None);
+    }
+
+    /// Run one Wine built-in program in the selected container.
+    pub fn launch_selected_container_tool(&mut self, tool: ContainerTool) {
+        self.launch_selected_container(Some(tool));
+    }
+
+    fn launch_selected_container(&mut self, tool: Option<ContainerTool>) {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(name) = self
+            .selected_container()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let target = tool.map(ContainerTool::label).unwrap_or("Desktop");
+        let paths = self.paths.clone();
+        let session = self.session.clone();
+        let label = format!("container {name}: {target}");
+
+        self.tab = Tab::Logs;
+        self.push_log(format!("── container {name}: {target} ──"));
+        self.spawn_task(label, move |log| {
+            log(&format!("starting {target} for container '{name}'"));
+            let result = match tool {
+                Some(tool) => launch_container_tool(&paths, &name, tool, &session, log),
+                None => launch_container_desktop(&paths, &name, &session, log),
+            };
+            result
+                .map(|status| format!("container '{name}' exited with {status}"))
+                .map_err(|err| err.to_string())
+        });
+    }
+
+    /// Stop the selected container's Wine processes.
+    pub fn kill_selected_container(&mut self) {
+        let Some(name) = self
+            .selected_container()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        match kill_container(&self.paths, &name) {
+            Ok(()) => {
+                let message = format!("container '{name}' stopped");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+            Err(err) => {
+                let message = format!("could not stop container '{name}': {err}");
+                self.status = "kill failed — see Logs".to_string();
+                self.push_log(message);
+            }
+        }
+        self.refresh_components();
+    }
+
+    /// Download the highlighted hub source on a worker thread.
+    pub fn install_selected_hub_source(&mut self) {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(source) = self.selected_hub_source().cloned() else {
+            self.status = "no hub source selected".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let kind = hub_kind_label(source.kind);
+        let name = source.name.clone();
+        let label = format!("hub {kind}: {name}");
+
+        self.tab = Tab::Logs;
+        self.push_log(format!("── hub: installing {kind} '{name}' ──"));
+        self.spawn_task(label, move |log| {
+            let client = HubClient::new(&paths);
+            let installed = client
+                .download_source(&source, log)
+                .map_err(|err| err.to_string())?;
+            let message = format!(
+                "hub: installed {} '{}'",
+                hub_kind_label(installed.kind),
+                installed.name
+            );
+            log(&message);
+            Ok(message)
+        });
+    }
+
     pub fn cycle_driver(&mut self, forward: bool) {
         let Some(game) = self.selected_game() else {
             return;
@@ -307,11 +527,7 @@ impl App {
             return;
         }
         let current = game.container.clone();
-        let names: Vec<String> = self
-            .containers
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
+        let names: Vec<String> = self.containers.iter().map(|c| c.name.clone()).collect();
         let next = step(&names, &current, forward);
         self.apply_container(&next);
     }
@@ -396,11 +612,7 @@ impl App {
             FormKind::Import => Form {
                 kind,
                 title: "Import Components".to_string(),
-                fields: vec![field(
-                    "Path",
-                    "",
-                    "empty = scan /sdcard, ~, $PREFIX",
-                )],
+                fields: vec![field("Path", "", "empty = scan /sdcard, ~, $PREFIX")],
                 active: 0,
                 hint: "Tab next · Enter import · Esc cancel".to_string(),
                 error: None,
@@ -548,15 +760,12 @@ impl App {
             "" | "win64" => WineArch::Win64,
             "win32" => WineArch::Win32,
             other => {
-                return self.fail_form(
-                    form,
-                    format!("arch must be win32 or win64, got '{other}'"),
-                )
+                return self.fail_form(form, format!("arch must be win32 or win64, got '{other}'"))
             }
         };
         match create_container(&self.paths, &name, arch) {
             Ok(_) => {
-                self.containers = scan_containers(&self.paths, &self.games);
+                self.refresh_components();
                 self.status = format!("container {name} ready");
                 self.push_log(format!("container {name} ready ({})", arch.as_str()));
             }
@@ -583,8 +792,8 @@ impl App {
                     report.errors.len()
                 ))
             } else {
-                let item = import_path(&paths, Path::new(&path_text), None)
-                    .map_err(|e| e.to_string())?;
+                let item =
+                    import_path(&paths, Path::new(&path_text), None).map_err(|e| e.to_string())?;
                 log(&item.message);
                 Ok(format!("import: {}", item.message))
             }
@@ -606,7 +815,7 @@ impl App {
                 )
             }
         };
-        let choice = match hub_choice(&source, kind) {
+        let choice = match hub_choice(&source, kind, &self.hub_sources) {
             Ok(choice) => choice,
             Err(err) => return self.fail_form(form, err),
         };
@@ -649,12 +858,11 @@ impl App {
                 continue;
             }
             let Some((key, value)) = part.split_once('=') else {
-                return self.fail_form(
-                    form,
-                    format!("environment must be KEY=VALUE, got '{part}'"),
-                );
+                return self
+                    .fail_form(form, format!("environment must be KEY=VALUE, got '{part}'"));
             };
-            game.env.insert(key.trim().to_string(), value.trim().to_string());
+            game.env
+                .insert(key.trim().to_string(), value.trim().to_string());
         }
 
         let title = game.title.clone();
@@ -676,9 +884,7 @@ impl App {
 
     fn spawn_task<F>(&mut self, label: String, work: F)
     where
-        F: FnOnce(&mut dyn FnMut(&str)) -> std::result::Result<String, String>
-            + Send
-            + 'static,
+        F: FnOnce(&mut dyn FnMut(&str)) -> std::result::Result<String, String> + Send + 'static,
     {
         if self.task_busy {
             self.status = "a background task is already running".to_string();
@@ -756,6 +962,9 @@ impl App {
         self.drivers = scan_drivers(&self.paths.drivers_dir());
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
+        self.hub_sources = available_sources(&self.paths);
+        self.refresh_container_statuses();
+        self.clamp_selection();
     }
 
     fn reload_games(&mut self) {
@@ -767,6 +976,7 @@ impl App {
             .collect();
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
+        self.refresh_container_statuses();
         self.clamp_selection();
     }
 
@@ -787,7 +997,31 @@ impl App {
         } else {
             self.selected = self.selected.min(self.games.len() - 1);
         }
+        if self.containers.is_empty() {
+            self.selected_container = 0;
+        } else {
+            self.selected_container = self.selected_container.min(self.containers.len() - 1);
+        }
+        if self.hub_sources.is_empty() {
+            self.selected_hub = 0;
+        } else {
+            self.selected_hub = self.selected_hub.min(self.hub_sources.len() - 1);
+        }
+        if self.container_statuses.len() != self.containers.len() {
+            self.refresh_container_statuses();
+        }
     }
+}
+
+/// Best-effort cached running state for every container.
+fn cached_statuses(
+    paths: &DeckPaths,
+    containers: &[tdeck_core::ContainerInfo],
+) -> Vec<ContainerStatus> {
+    containers
+        .iter()
+        .map(|container| query_container_status(paths, &container.name).unwrap_or_default())
+        .collect()
 }
 
 fn field(label: &str, value: &str, hint: &str) -> FormField {
@@ -852,7 +1086,27 @@ fn hub_kind_name(kind: HubKind) -> &'static str {
     }
 }
 
-fn hub_choice(source: &str, kind: HubKind) -> std::result::Result<HubChoice, String> {
+pub(crate) fn hub_kind_label(kind: HubKind) -> &'static str {
+    match kind {
+        HubKind::Driver => "Driver",
+        HubKind::Runner => "Runner",
+        HubKind::Dxvk => "DXVK",
+    }
+}
+
+/// Resolve a hub modal entry against the visible catalogue, then the builtins.
+fn hub_choice(
+    source: &str,
+    kind: HubKind,
+    available: &[HubSource],
+) -> std::result::Result<HubChoice, String> {
+    if let Some(found) = available
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(source))
+        .cloned()
+    {
+        return Ok(HubChoice::Source(found));
+    }
     if let Some(builtin) = builtin_sources()
         .into_iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(source))
@@ -950,11 +1204,87 @@ mod tests {
         let (_tmp, mut app) = app_with_games(&["a"]);
         assert_eq!(app.tab, Tab::Library);
         app.next_tab();
+        assert_eq!(app.tab, Tab::Containers);
+        app.next_tab();
+        assert_eq!(app.tab, Tab::Hub);
+        app.next_tab();
         assert_eq!(app.tab, Tab::Logs);
         app.next_tab();
         assert_eq!(app.tab, Tab::Library);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Logs);
+        app.previous_tab();
+        assert_eq!(app.tab, Tab::Hub);
+        app.previous_tab();
+        assert_eq!(app.tab, Tab::Containers);
+        app.previous_tab();
+        assert_eq!(app.tab, Tab::Library);
+    }
+
+    #[test]
+    fn selecting_each_tab_sets_the_active_tab() {
+        let (_tmp, mut app) = app_with_games(&["a"]);
+        app.select_tab(Tab::Containers);
+        assert_eq!(app.tab, Tab::Containers);
+        assert_eq!(app.tab.number(), 2);
+        app.select_tab(Tab::Hub);
+        assert_eq!(app.tab, Tab::Hub);
+        app.select_tab(Tab::Logs);
+        assert_eq!(app.tab, Tab::Logs);
+        app.select_tab(Tab::Library);
+        assert_eq!(app.tab, Tab::Library);
+    }
+
+    #[test]
+    fn container_selection_clamps_at_both_ends() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        create_container(&app.paths, "two", WineArch::Win64).unwrap();
+        create_container(&app.paths, "three", WineArch::Win64).unwrap();
+        app.refresh_components();
+        assert_eq!(app.containers.len(), 3);
+        assert_eq!(app.selected_container, 0);
+
+        app.select_container_previous();
+        assert_eq!(app.selected_container, 0);
+        for _ in 0..10 {
+            app.select_container_next();
+        }
+        assert_eq!(app.selected_container, app.containers.len() - 1);
+        assert_eq!(
+            app.selected_container().map(|c| c.name.as_str()),
+            Some("two")
+        );
+
+        app.containers.pop();
+        app.clamp_selection();
+        assert_eq!(app.selected_container, app.containers.len() - 1);
+    }
+
+    #[test]
+    fn hub_sources_are_available_and_include_requested_entries() {
+        let (_tmp, app) = app_with_games(&[]);
+        assert!(!app.hub_sources.is_empty());
+        for name in ["purple-turnip", "proton-wine", "dxvk-sarek", "box64"] {
+            assert!(
+                app.hub_sources
+                    .iter()
+                    .any(|source| source.name.eq_ignore_ascii_case(name)),
+                "missing hub source {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn hub_selection_clamps_at_both_ends() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        assert!(!app.hub_sources.is_empty());
+        assert_eq!(app.selected_hub, 0);
+        app.select_hub_previous();
+        assert_eq!(app.selected_hub, 0);
+        for _ in 0..(app.hub_sources.len() + 5) {
+            app.select_hub_next();
+        }
+        assert_eq!(app.selected_hub, app.hub_sources.len() - 1);
     }
 
     #[test]
@@ -1019,7 +1349,10 @@ mod tests {
         assert_ne!(app.games[0].container, "one");
         let (games, _) = load_games_report(&app.paths.games_dir());
         assert_eq!(games[0].container, "two");
-        assert!(app.containers.iter().any(|c| c.name == "two" && c.game_count == 1));
+        assert!(app
+            .containers
+            .iter()
+            .any(|c| c.name == "two" && c.game_count == 1));
     }
 
     #[test]
@@ -1103,9 +1436,7 @@ mod tests {
             Some("1")
         );
         assert_eq!(
-            game.env
-                .get("MESA_VK_WSI_PRESENT_MODE")
-                .map(String::as_str),
+            game.env.get("MESA_VK_WSI_PRESENT_MODE").map(String::as_str),
             Some("mailbox")
         );
 

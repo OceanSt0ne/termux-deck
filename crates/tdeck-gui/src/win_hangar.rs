@@ -8,7 +8,7 @@ use tdeck_core::models::DriveMap;
 use tdeck_core::tweaks::WINDOWS_VERSIONS;
 
 pub fn draw(ui: &Ui, state: &mut GuiState) {
-    ui.window("Hangar — Containers, Registry & DLL Overrides")
+    ui.window("Hangar - Containers, Registry & DLL Overrides")
         .position([16.0, 512.0], Condition::FirstUseEver)
         .size([780.0, 430.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -50,8 +50,8 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
         for (index, (name, arch, game_count, version)) in rows.iter().enumerate() {
             let selected = index == state.selected_container;
             let label = format!(
-                "{} {name} · {arch} · {game_count} games · {version}",
-                if selected { "▶" } else { " " }
+                "{} {name} | {arch} | {game_count} games | {version}",
+                if selected { ">" } else { " " }
             );
             if ui.selectable_config(&label).selected(selected).build() {
                 state.selected_container = index;

@@ -17,7 +17,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tdeck_core::{DeckPaths, Error as CoreError};
+use tdeck_core::{ContainerTool, DeckPaths, Error as CoreError};
 
 /// Errors raised by the terminal frontend.
 #[derive(Debug, thiserror::Error)]
@@ -68,10 +68,7 @@ impl Drop for TerminalSession {
     }
 }
 
-fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut App,
-) -> Result<()> {
+fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     loop {
         app.poll_launch();
         terminal.draw(|frame| ui::draw(frame, app))?;
@@ -93,22 +90,39 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         app.handle_modal_key(key);
         return;
     }
+    let library = app.tab == Tab::Library;
+    let containers = app.tab == Tab::Containers;
+    let hub = app.tab == Tab::Hub;
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
-        KeyCode::Up | KeyCode::Char('k') => app.select_previous(),
-        KeyCode::Down | KeyCode::Char('j') => app.select_next(),
+        KeyCode::Char('1') => app.select_tab(Tab::Library),
+        KeyCode::Char('2') => app.select_tab(Tab::Containers),
+        KeyCode::Char('3') => app.select_tab(Tab::Hub),
+        KeyCode::Char('4') => app.select_tab(Tab::Logs),
         KeyCode::Tab => app.next_tab(),
         KeyCode::BackTab => app.previous_tab(),
-        KeyCode::Enter => app.request_launch(),
-        KeyCode::Char('d') => app.cycle_driver(true),
-        KeyCode::Char('D') => app.cycle_driver(false),
-        KeyCode::Char('c') => app.cycle_container(true),
-        KeyCode::Char('C') => app.cycle_container(false),
-        KeyCode::Char('a') => app.open_modal(FormKind::AddGame),
-        KeyCode::Char('n') => app.open_modal(FormKind::NewContainer),
-        KeyCode::Char('i') => app.open_modal(FormKind::Import),
-        KeyCode::Char('m') => app.open_modal(FormKind::Hub),
-        KeyCode::Char('e') => app.open_modal(FormKind::EditGame),
+        KeyCode::Up => app.select_active_previous(),
+        KeyCode::Down => app.select_active_next(),
+        KeyCode::Enter => app.enter_active_tab(),
+        KeyCode::Char('j') => app.select_active_next(),
+        KeyCode::Char('k') if containers => app.kill_selected_container(),
+        KeyCode::Char('k') => app.select_active_previous(),
+        KeyCode::Char('f') if containers => {
+            app.launch_selected_container_tool(ContainerTool::FileManager)
+        }
+        KeyCode::Char('w') if containers => {
+            app.launch_selected_container_tool(ContainerTool::WineCfg)
+        }
+        KeyCode::Char('/') if hub => app.open_modal(FormKind::Hub),
+        KeyCode::Char('n') if library || containers => app.open_modal(FormKind::NewContainer),
+        KeyCode::Char('d') if library => app.cycle_driver(true),
+        KeyCode::Char('D') if library => app.cycle_driver(false),
+        KeyCode::Char('c') if library => app.cycle_container(true),
+        KeyCode::Char('C') if library => app.cycle_container(false),
+        KeyCode::Char('a') if library => app.open_modal(FormKind::AddGame),
+        KeyCode::Char('i') if library => app.open_modal(FormKind::Import),
+        KeyCode::Char('m') if library => app.open_modal(FormKind::Hub),
+        KeyCode::Char('e') if library => app.open_modal(FormKind::EditGame),
         _ => {}
     }
 }

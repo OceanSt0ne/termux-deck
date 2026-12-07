@@ -18,16 +18,16 @@ use tdeck_core::containers::{
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
-use tdeck_core::hub::{builtin_sources, load_hub, HubClient, HubKind, HubSource};
+use tdeck_core::hub::{available_sources, builtin_sources, HubClient, HubKind, HubSource};
 use tdeck_core::launch::launch_game;
 use tdeck_core::runners::scan_runners;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
-    container_status, kill_container, launch_container_desktop, launch_container_tool,
-    set_container_defaults, ContainerDefaults, ContainerStatus, ContainerTool, DeckPaths,
-    DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset, Result, RunnerKind, Tweaks,
-    WineArch,
+    container_status, kill_container, launch_container_desktop_with, launch_container_tool_with,
+    set_container_defaults, set_container_runner, ContainerDefaults, ContainerLaunchOptions,
+    ContainerStatus, ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile,
+    GameConfig, PerfPreset, Result, RunnerKind, Tweaks, WineArch, X11Backend,
 };
 
 /// Tabs of the native launcher.
@@ -310,8 +310,11 @@ pub struct GuiState {
     pub hub_input: String,
     /// Index into the hub kind combo (`driver`, `runner`, `dxvk`).
     pub hub_kind: usize,
+    /// Per-launch overrides edited in LAUNCH DEFAULTS.
+    pub launch_options: ContainerLaunchOptions,
     pub modal: Option<FormState>,
     pub task_busy: bool,
+    pub task_failed: bool,
     pub log: Vec<String>,
     pub status: String,
     pub errors: Vec<String>,
@@ -348,10 +351,10 @@ impl GuiState {
         let containers = scan_containers(&paths, &games);
         let dxvk_profiles = scan_dxvk(&paths.dxvk_dir());
         let runners = scan_runners(&paths);
-        let hub_sources = load_hub(&paths).sources;
+        let hub_sources = available_sources(&paths);
 
         let mut log = vec![format!(
-            "TermuxDeck {} — {} — {} games",
+            "TermuxDeck {} - {} - {} games",
             tdeck_core::VERSION,
             session.mode,
             games.len()
@@ -378,8 +381,10 @@ impl GuiState {
             hub_sources,
             hub_input: String::new(),
             hub_kind: 0,
+            launch_options: ContainerLaunchOptions::default(),
             modal: None,
             task_busy: false,
+            task_failed: false,
             log,
             status: "ready".to_string(),
             errors: errors
@@ -412,12 +417,16 @@ impl GuiState {
         state.load_tweaks_for_selected();
         state.refresh_container_statuses();
         state.refresh_telemetry();
+        state.sync_launch_options();
         Ok(state)
     }
 
     /// Reload every list that the window displays.
     pub fn refresh(&mut self) {
         let selected_id = self.games.get(self.selected).map(|game| game.id.clone());
+        let selected_container = self
+            .selected_container_info()
+            .map(|container| container.name.clone());
         let (games, errors) = load_games_report(&self.paths.games_dir());
         self.games = games;
         self.errors = errors
@@ -428,7 +437,7 @@ impl GuiState {
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk_profiles = scan_dxvk(&self.paths.dxvk_dir());
         self.runners = scan_runners(&self.paths);
-        self.hub_sources = load_hub(&self.paths).sources;
+        self.hub_sources = available_sources(&self.paths);
 
         if let Some(id) = selected_id {
             if let Some(index) = self.games.iter().position(|game| game.id == id) {
@@ -442,8 +451,15 @@ impl GuiState {
         if self.selected_container >= self.containers.len() {
             self.selected_container = self.containers.len().saturating_sub(1);
         }
+        let selection_changed = selected_container.as_deref()
+            != self
+                .selected_container_info()
+                .map(|container| container.name.as_str());
         self.refresh_container_statuses();
         self.load_tweaks_for_selected();
+        if selection_changed {
+            self.sync_launch_options();
+        }
     }
 
     pub fn selected_game(&self) -> Option<&GameConfig> {
@@ -567,7 +583,7 @@ impl GuiState {
     pub fn set_container_windows_version(&mut self, container: &str, version: &str) {
         match set_windows_version(&self.paths, container, version) {
             Ok(()) => {
-                let message = format!("container '{container}' → {version}");
+                let message = format!("container '{container}' -> {version}");
                 self.log(message.clone());
                 self.status = message;
             }
@@ -799,6 +815,21 @@ impl GuiState {
     /// Highlight a container by index, clamped to the available range.
     pub fn select_container(&mut self, index: usize) {
         self.selected_container = index.min(self.containers.len().saturating_sub(1));
+        self.sync_launch_options();
+    }
+
+    /// Copy the selected container's persisted defaults into the launch editor.
+    pub fn sync_launch_options(&mut self) {
+        self.launch_options = self
+            .selected_container_info()
+            .map(|container| ContainerLaunchOptions {
+                runner: container.default_runner.clone(),
+                driver: container.default_driver.clone(),
+                dxvk: container.default_dxvk.clone(),
+                resolution: container.default_resolution.clone(),
+                x11_backend: container.default_x11_backend,
+            })
+            .unwrap_or_default();
     }
 
     pub fn selected_container_info(&self) -> Option<&tdeck_core::ContainerInfo> {
@@ -837,6 +868,8 @@ impl GuiState {
         dxvk: Option<String>,
         resolution: Option<String>,
         preset: Option<PerfPreset>,
+        runner: Option<String>,
+        x11_backend: Option<X11Backend>,
     ) {
         let Some(name) = self
             .selected_container_info()
@@ -850,20 +883,29 @@ impl GuiState {
             dxvk: normalize_optional(dxvk),
             resolution: normalize_optional(resolution),
             perf_preset: preset,
+            x11_backend,
         };
-        match set_container_defaults(&self.paths, &name, &defaults) {
+        let runner = normalize_runner(runner);
+        let runner_result = set_container_runner(&self.paths, &name, runner.as_deref());
+        let defaults_result = set_container_defaults(&self.paths, &name, &defaults);
+        let outcome = match (runner_result, defaults_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), _) => Err(format!("could not save runner for '{name}': {err}")),
+            (_, Err(err)) => Err(format!("could not save defaults for '{name}': {err}")),
+        };
+        match outcome {
             Ok(()) => {
                 let message = format!("container '{name}' defaults saved");
                 self.log(message.clone());
                 self.status = message;
             }
-            Err(err) => {
-                let message = format!("could not save defaults for '{name}': {err}");
+            Err(message) => {
                 self.log(message.clone());
                 self.status = message;
             }
         }
         self.refresh();
+        self.sync_launch_options();
     }
 
     /// Open the selected container's virtual Wine desktop on a worker thread.
@@ -901,12 +943,14 @@ impl GuiState {
     fn spawn_container_launch(&mut self, name: String, tool: Option<ContainerTool>) {
         let paths = self.paths.clone();
         let session = self.session.clone();
+        let options = self.launch_options.clone();
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
+        self.task_failed = false;
         self.task_label = format!("container: {name}");
         self.task_rx = Some(rx);
         let target = tool.map(ContainerTool::label).unwrap_or("desktop");
-        self.log(format!("── container {name}: {target} ──"));
+        self.log(format!("-- container {name}: {target} --"));
         self.status = format!("running {target} in '{name}'");
 
         std::thread::spawn(move || {
@@ -914,14 +958,45 @@ impl GuiState {
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
             };
-            log(&format!("starting {target} for container '{name}'"));
+            let runner = options.runner.as_deref().unwrap_or("system");
+            log(&format!(
+                "starting {target} for container '{name}' (runner {runner})"
+            ));
             let result = match tool {
-                Some(tool) => launch_container_tool(&paths, &name, tool, &session, &mut log),
-                None => launch_container_desktop(&paths, &name, &session, &mut log),
+                Some(tool) => launch_container_tool_with(
+                    &paths,
+                    &name,
+                    tool,
+                    &session,
+                    &options,
+                    &mut log,
+                ),
+                None => {
+                    launch_container_desktop_with(&paths, &name, &session, &options, &mut log)
+                }
             };
-            let result = result
-                .map(|status| format!("container '{name}' exited with {status}"))
-                .map_err(|err| err.to_string());
+            let result = match result {
+                Ok(status) => {
+                    let message = format!("container '{name}' exited with {status}");
+                    if status.success() {
+                        Ok(message)
+                    } else {
+                        log(&message);
+                        Err(message)
+                    }
+                }
+                Err(err) => {
+                    let mut message = format!("launch failed: {err}");
+                    let lowered = err.to_string().to_ascii_lowercase();
+                    if lowered.contains("runner") && lowered.contains("not found") {
+                        message.push_str(
+                            " (install a runner from the Remote Hub or use the system runner)",
+                        );
+                    }
+                    log(&message);
+                    Err(message)
+                }
+            };
             let _ = tx.send(TaskEvent::Done(result));
         });
     }
@@ -1291,9 +1366,10 @@ impl GuiState {
         let paths = self.paths.clone();
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
+        self.task_failed = false;
         self.task_rx = Some(rx);
-        self.log("── discovery ──");
-        self.status = "scanning for components…".to_string();
+        self.log("-- discovery --");
+        self.status = "scanning for components...".to_string();
 
         std::thread::spawn(move || {
             let log_tx = tx.clone();
@@ -1355,9 +1431,10 @@ impl GuiState {
         let sources = self.hub_sources.clone();
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
+        self.task_failed = false;
         self.task_rx = Some(rx);
-        self.log(format!("── hub: {query} ──"));
-        self.status = format!("resolving {query}…");
+        self.log(format!("-- hub: {query} --"));
+        self.status = format!("resolving {query}...");
 
         std::thread::spawn(move || {
             let log_tx = tx.clone();
@@ -1433,7 +1510,7 @@ impl GuiState {
         let session = self.session.clone();
         let (tx, rx) = mpsc::channel();
 
-        self.log(format!("── launching {title} ({game_id}) ──"));
+        self.log(format!("-- launching {title} ({game_id}) --"));
         self.launching = true;
         self.status = format!("running {title}");
         self.launch_rx = Some(rx);
@@ -1489,7 +1566,7 @@ impl GuiState {
                             self.log.push(format!("game exited with {status}"));
                         }
                         Err(err) => {
-                            self.status = "launch failed — see log".to_string();
+                            self.status = format!("launch failed: {err}");
                             self.log.push(format!("launch failed: {err}"));
                         }
                     }
@@ -1535,11 +1612,13 @@ impl GuiState {
                     self.task_busy = false;
                     match result {
                         Ok(message) => {
+                            self.task_failed = false;
                             self.log(message.clone());
                             self.status = message;
                         }
                         Err(err) => {
-                            self.status = "task failed — see log".to_string();
+                            self.task_failed = true;
+                            self.status = format!("task failed: {err}");
                             self.log.push(format!("task failed: {err}"));
                         }
                     }
@@ -1552,6 +1631,7 @@ impl GuiState {
             self.task_label.clear();
             if disconnected && !done {
                 self.task_busy = false;
+                self.task_failed = true;
                 self.log("background worker stopped unexpectedly");
             }
         }
@@ -1572,7 +1652,7 @@ impl GuiState {
         self.games[self.selected].driver = driver.to_string();
         match save_game(&self.paths.games_dir(), &self.games[self.selected]) {
             Ok(_) => {
-                self.status = format!("{title} → driver {driver}");
+                self.status = format!("{title} -> driver {driver}");
                 self.log(format!("{title}: driver set to {driver}"));
             }
             Err(err) => self.status = format!("could not save profile: {err}"),
@@ -1587,7 +1667,7 @@ impl GuiState {
         self.games[self.selected].container = container.to_string();
         match save_game(&self.paths.games_dir(), &self.games[self.selected]) {
             Ok(_) => {
-                self.status = format!("{title} → container {container}");
+                self.status = format!("{title} -> container {container}");
                 self.log(format!("{title}: container set to {container}"));
                 self.containers = scan_containers(&self.paths, &self.games);
             }
@@ -1604,7 +1684,7 @@ impl GuiState {
         let shown = dxvk.unwrap_or("none");
         match save_game(&self.paths.games_dir(), &self.games[self.selected]) {
             Ok(_) => {
-                self.status = format!("{title} → DXVK {shown}");
+                self.status = format!("{title} -> DXVK {shown}");
                 self.log(format!("{title}: DXVK set to {shown}"));
             }
             Err(err) => self.status = format!("could not save profile: {err}"),
@@ -1639,6 +1719,13 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// `system` and `wine` both mean the implicit system Wine runner.
+fn normalize_runner(value: Option<String>) -> Option<String> {
+    normalize_optional(value).filter(|value| {
+        !value.eq_ignore_ascii_case("system") && !value.eq_ignore_ascii_case("wine")
+    })
 }
 
 fn parse_arch(raw: &str) -> std::result::Result<WineArch, String> {
@@ -2364,24 +2451,187 @@ mod tests {
             Some("2.5.3".to_string()),
             Some("1600x720".to_string()),
             Some(PerfPreset::Battery),
+            Some("proton".to_string()),
+            Some(X11Backend::TermuxX11Extra),
         );
         let defaults = state.selected_container_defaults().unwrap();
         assert_eq!(defaults.driver.as_deref(), Some("turnip"));
         assert_eq!(defaults.dxvk.as_deref(), Some("2.5.3"));
         assert_eq!(defaults.resolution.as_deref(), Some("1600x720"));
         assert_eq!(defaults.perf_preset, Some(PerfPreset::Battery));
+        assert_eq!(defaults.x11_backend, Some(X11Backend::TermuxX11Extra));
+        assert_eq!(
+            state.selected_container_info().unwrap().default_runner.as_deref(),
+            Some("proton")
+        );
+        assert_eq!(state.launch_options.runner.as_deref(), Some("proton"));
+        assert_eq!(
+            state.launch_options.x11_backend,
+            Some(X11Backend::TermuxX11Extra)
+        );
 
-        // Empty strings are normalised to unset.
+        // Empty strings and the system runner are normalised to unset.
         state.save_container_defaults(
             Some("  ".to_string()),
             Some(String::new()),
             Some(String::new()),
+            None,
+            Some("system".to_string()),
             None,
         );
         assert_eq!(
             state.selected_container_defaults().unwrap(),
             ContainerDefaults::default()
         );
+        assert!(state
+            .selected_container_info()
+            .unwrap()
+            .default_runner
+            .is_none());
+        assert!(state.launch_options.runner.is_none());
+        assert!(state.launch_options.x11_backend.is_none());
+    }
+
+    #[test]
+    fn sync_launch_options_reads_the_container_x11_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "client", WineArch::Win64).unwrap();
+        set_container_defaults(
+            &paths,
+            "client",
+            &ContainerDefaults {
+                x11_backend: Some(X11Backend::TermuxX11Extra),
+                ..ContainerDefaults::default()
+            },
+        )
+        .unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "client")
+            .unwrap();
+
+        state.select_container(index);
+        assert_eq!(
+            state.launch_options.x11_backend,
+            Some(X11Backend::TermuxX11Extra)
+        );
+    }
+
+    #[test]
+    fn launch_options_track_container_selection_and_keep_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "alpha", WineArch::Win64).unwrap();
+        create_container(&paths, "beta", WineArch::Win64).unwrap();
+        set_container_defaults(
+            &paths,
+            "alpha",
+            &ContainerDefaults {
+                driver: Some("turnip".to_string()),
+                dxvk: Some("2.5.3".to_string()),
+                resolution: Some("1600x720".to_string()),
+                perf_preset: Some(PerfPreset::Battery),
+                x11_backend: Some(X11Backend::TermuxX11),
+            },
+        )
+        .unwrap();
+        set_container_runner(&paths, "alpha", Some("proton")).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        let alpha = state
+            .containers
+            .iter()
+            .position(|container| container.name == "alpha")
+            .unwrap();
+        let beta = state
+            .containers
+            .iter()
+            .position(|container| container.name == "beta")
+            .unwrap();
+
+        state.select_container(alpha);
+        assert_eq!(state.launch_options.runner.as_deref(), Some("proton"));
+        assert_eq!(state.launch_options.driver.as_deref(), Some("turnip"));
+        assert_eq!(state.launch_options.dxvk.as_deref(), Some("2.5.3"));
+        assert_eq!(
+            state.launch_options.resolution.as_deref(),
+            Some("1600x720")
+        );
+        assert_eq!(
+            state.launch_options.x11_backend,
+            Some(X11Backend::TermuxX11)
+        );
+
+        // Unsaved edits survive a refresh of the same selection.
+        state.launch_options.driver = Some("system".to_string());
+        state.refresh();
+        assert_eq!(state.launch_options.driver.as_deref(), Some("system"));
+
+        // Selecting another container reloads that container's defaults.
+        state.select_container(beta);
+        assert!(state.launch_options.runner.is_none());
+        assert!(state.launch_options.driver.is_none());
+        assert!(state.launch_options.dxvk.is_none());
+        assert!(state.launch_options.resolution.is_none());
+        assert!(state.launch_options.x11_backend.is_none());
+
+        state.select_container(alpha);
+        assert_eq!(state.launch_options.driver.as_deref(), Some("turnip"));
+        assert_eq!(
+            state.launch_options.x11_backend,
+            Some(X11Backend::TermuxX11)
+        );
+    }
+
+    #[test]
+    fn hub_sources_always_include_builtins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        // A custom catalogue must not hide the shipped sources.
+        tdeck_core::hub::save_hub(
+            &paths,
+            &tdeck_core::hub::HubConfig {
+                sources: vec![HubSource {
+                    name: "custom-source".to_string(),
+                    kind: HubKind::Driver,
+                    repo: Some("owner/repo".to_string()),
+                    url: None,
+                    asset: None,
+                    description: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let state = GuiState::new(paths).unwrap();
+        for name in [
+            "purple-turnip",
+            "termux-desktop-turnip",
+            "proton-wine",
+            "hangover-termux",
+            "wine-builds",
+            "dxvk",
+            "dxvk-sarek",
+            "box64",
+        ] {
+            assert!(
+                state
+                    .hub_sources
+                    .iter()
+                    .any(|source| source.name.eq_ignore_ascii_case(name)),
+                "missing hub source {name}"
+            );
+        }
+        assert!(state
+            .hub_sources
+            .iter()
+            .any(|source| source.name == "custom-source"));
     }
 
     #[test]

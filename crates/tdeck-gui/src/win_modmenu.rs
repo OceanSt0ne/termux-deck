@@ -70,9 +70,9 @@ fn draw_task_status(ui: &Ui, state: &GuiState) {
     ui.text_disabled(&state.status);
 }
 
-/// Mod Menu — graphics, drivers and shaders.
+/// Mod Menu - graphics, drivers and shaders.
 pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
-    ui.window("Mod Menu — Graphics, Drivers & Shaders")
+    ui.window("Mod Menu - Graphics, Drivers & Shaders")
         .position([592.0, 70.0], Condition::FirstUseEver)
         .size([520.0, 520.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -126,8 +126,8 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
                     }
                     for (index, name, kind, api_version) in &rows {
                         let selected = current_driver.as_deref() == Some(name.as_str());
-                        let marker = if selected { "▶" } else { " " };
-                        let label = format!("{marker} {name} · {kind} · API {api_version}");
+                        let marker = if selected { ">" } else { " " };
+                        let label = format!("{marker} {name} | {kind} | API {api_version}");
                         if ui
                             .selectable_config(format!("{label}##driver{index}"))
                             .selected(selected)
@@ -308,9 +308,9 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
         });
 }
 
-/// Engine Room — Box64 / FEX and Wine tuning.
+/// Engine Room - Box64 / FEX and Wine tuning.
 pub fn draw_engine(ui: &Ui, state: &mut GuiState) {
-    ui.window("Engine Room — Box64 / FEX & Wine")
+    ui.window("Engine Room - Box64 / FEX & Wine")
         .position([1128.0, 70.0], Condition::FirstUseEver)
         .size([520.0, 520.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)

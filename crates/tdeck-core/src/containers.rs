@@ -17,6 +17,7 @@ use crate::paths::DeckPaths;
 use crate::util::{
     atomic_write, copy_dir_all, ensure_symlink, list_dirs, now_unix, remove_file_if_exists,
 };
+use crate::x11::X11Backend;
 
 /// Metadata file written at the root of every container.
 pub const META_FILE: &str = ".tdeck-container.toml";
@@ -45,6 +46,8 @@ struct ContainerMeta {
     pub default_driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_runner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_x11_backend: Option<X11Backend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_dxvk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +93,7 @@ pub fn create_container(
         drive_maps: Vec::new(),
         default_driver: None,
         default_runner: None,
+        default_x11_backend: None,
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
@@ -178,6 +182,7 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         drive_maps: Vec::new(),
         default_driver: None,
         default_runner: None,
+        default_x11_backend: None,
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
@@ -193,6 +198,7 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         drive_maps: meta.drive_maps,
         default_driver: meta.default_driver,
         default_runner: meta.default_runner,
+        default_x11_backend: meta.default_x11_backend,
         default_dxvk: meta.default_dxvk,
         default_resolution: meta.default_resolution,
         default_perf_preset: meta.default_perf_preset,
@@ -240,6 +246,7 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
         drive_maps: Vec::new(),
         default_driver: None,
         default_runner: None,
+        default_x11_backend: None,
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
@@ -264,6 +271,8 @@ pub struct ContainerDefaults {
     pub resolution: Option<String>,
     /// Performance preset; `None` uses `Balanced`.
     pub perf_preset: Option<crate::tweaks::PerfPreset>,
+    /// External Android X11 client; `None` uses Auto.
+    pub x11_backend: Option<X11Backend>,
 }
 
 impl ContainerDefaults {
@@ -274,6 +283,7 @@ impl ContainerDefaults {
             dxvk: info.default_dxvk.clone(),
             resolution: info.default_resolution.clone(),
             perf_preset: info.default_perf_preset,
+            x11_backend: info.default_x11_backend,
         }
     }
 }
@@ -313,6 +323,7 @@ pub fn set_container_defaults(
     meta.default_dxvk = normalized_optional(&defaults.dxvk);
     meta.default_resolution = resolution;
     meta.default_perf_preset = defaults.perf_preset;
+    meta.default_x11_backend = defaults.x11_backend;
     write_meta(&info.path, &meta)
 }
 
@@ -455,6 +466,7 @@ fn read_or_new_meta(info: &ContainerInfo) -> ContainerMeta {
         drive_maps: info.drive_maps.clone(),
         default_driver: info.default_driver.clone(),
         default_runner: info.default_runner.clone(),
+        default_x11_backend: info.default_x11_backend,
         default_dxvk: info.default_dxvk.clone(),
         default_resolution: info.default_resolution.clone(),
         default_perf_preset: info.default_perf_preset,
@@ -752,6 +764,7 @@ mod tests {
                 dxvk: Some("2.5.3".into()),
                 resolution: Some("1600x720".into()),
                 perf_preset: Some(crate::tweaks::PerfPreset::Battery),
+                x11_backend: Some(X11Backend::TermuxX11Extra),
             },
         )
         .unwrap();
@@ -776,6 +789,7 @@ mod tests {
         assert_eq!(clone.default_runner.as_deref(), Some("proton-ge-9-20"));
         assert_eq!(clone.default_dxvk.as_deref(), Some("2.5.3"));
         assert_eq!(clone.default_resolution.as_deref(), Some("1600x720"));
+        assert_eq!(clone.default_x11_backend, Some(X11Backend::TermuxX11Extra));
         assert_eq!(
             clone.default_perf_preset,
             Some(crate::tweaks::PerfPreset::Battery)
@@ -980,6 +994,7 @@ mod tests {
             dxvk: Some("2.5.3".into()),
             resolution: Some("1920x1080".into()),
             perf_preset: Some(crate::tweaks::PerfPreset::Overdrive),
+            x11_backend: Some(X11Backend::TermuxX11Extra),
         };
         set_container_defaults(&paths, "direct", &defaults).unwrap();
 
@@ -993,6 +1008,7 @@ mod tests {
             dxvk: Some(String::new()),
             resolution: None,
             perf_preset: None,
+            x11_backend: None,
         };
         set_container_defaults(&paths, "direct", &cleared).unwrap();
         let info = load_container(&paths, "direct").unwrap();
@@ -1000,6 +1016,7 @@ mod tests {
         assert_eq!(info.default_dxvk, None);
         assert_eq!(info.default_resolution, None);
         assert_eq!(info.default_perf_preset, None);
+        assert_eq!(info.default_x11_backend, None);
         assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
     }
 
@@ -1035,6 +1052,7 @@ mod tests {
                 dxvk: Some("2.5.3".into()),
                 resolution: Some("1600x900".into()),
                 perf_preset: Some(crate::tweaks::PerfPreset::Battery),
+                x11_backend: None,
             },
         )
         .unwrap();

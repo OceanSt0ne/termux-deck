@@ -71,19 +71,13 @@ fn detect_kind(name: &str) -> RunnerKind {
 
 /// Resolve a game's `runner` field to a concrete Wine invocation.
 ///
-/// `wine` / `system` use the Wine binary from `$PATH`; `proton` /
-/// `system-proton` use the `proton` on `$PATH`; any other name must exist
-/// under `runners/<name>`.
+/// `wine` / `system` use the Wine binary from `$PATH`; when no system Wine is
+/// installed they fall back to the first valid runner under `runners/`.
+/// `proton` / `system-proton` use the `proton` on `$PATH`; any other name must
+/// exist under `runners/<name>`.
 pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
     if name == "wine" || name == "system" {
-        let wine = which("wine").unwrap_or_else(|| PathBuf::from("wine"));
-        let wineserver = which("wineserver");
-        return Ok(WineRuntime {
-            wine,
-            wineserver,
-            wrapper: None,
-            label: "system wine".to_string(),
-        });
+        return resolve_system(paths, which("wine"), which("wineserver"));
     }
 
     if name == "proton" || name == "system-proton" {
@@ -94,6 +88,52 @@ pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
         return proton_runtime(&proton);
     }
 
+    resolve_named(paths, name)
+}
+
+/// Resolve the system Wine branch, falling back to an installed runner.
+fn resolve_system(
+    paths: &DeckPaths,
+    wine: Option<PathBuf>,
+    wineserver: Option<PathBuf>,
+) -> Result<WineRuntime> {
+    if let Some(wine) = wine {
+        return Ok(WineRuntime {
+            wine,
+            wineserver,
+            wrapper: None,
+            label: "system wine".to_string(),
+        });
+    }
+
+    if let Some(runtime) = first_installed_runner(paths) {
+        return Ok(runtime);
+    }
+
+    Err(Error::Launch(
+        "no Wine runner found: system wine is not on PATH. \
+         Download a runner from the Remote Hub (for example: \
+         tdeck hub install proton-wine) or import/install a runner."
+            .to_string(),
+    ))
+}
+
+/// First valid installed runner, with deterministic (sorted) selection.
+fn first_installed_runner(paths: &DeckPaths) -> Option<WineRuntime> {
+    let entries = fs::read_dir(paths.runners_dir()).ok()?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .find_map(|name| resolve_named(paths, &name).ok())
+}
+
+/// Resolve a named runner under `runners/<name>` without any fallback.
+fn resolve_named(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
     let dir = paths.runners_dir().join(name);
     if !dir.is_dir() {
         return Err(Error::NotFound {
@@ -317,11 +357,31 @@ mod tests {
     }
 
     #[test]
-    fn system_runner_falls_back_to_the_command_name() {
+    fn system_runner_falls_back_to_an_installed_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner(tmp.path(), "proton-wine", false);
+        // Simulate an absent system Wine without touching the global PATH.
+        let runtime = resolve_system(&paths, None, None).unwrap();
+        assert!(runtime.wine.ends_with("runners/proton-wine/bin/wine"));
+        assert!(runtime
+            .wineserver
+            .as_ref()
+            .is_some_and(|path| path.ends_with("runners/proton-wine/bin/wineserver")));
+        assert!(runtime.label.contains("proton-wine"));
+    }
+
+    #[test]
+    fn system_runner_without_wine_reports_a_hint() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path());
-        let runtime = resolve(&paths, "wine").unwrap();
-        assert!(!runtime.wine.as_os_str().is_empty());
+        match resolve_system(&paths, None, None).unwrap_err() {
+            Error::Launch(message) => {
+                assert!(message.contains("system wine is not on PATH"));
+                assert!(message.contains("Remote Hub"));
+                assert!(message.contains("tdeck hub install proton-wine"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]

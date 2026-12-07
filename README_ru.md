@@ -44,10 +44,11 @@ Wine-контейнер и собственное окружение. В `$PREFI
 * **Один контейнер на игру или общий.** Контейнер — это полноценный
   `WINEPREFIX`. Укажите нескольким профилям одно имя `container`, если они
   совместимы, или заведите отдельный префикс каждой игре.
-* **Корректная работа с сессией.** Без сервера дисплея TermuxDeck запускает
-  `termux-x11`, ждёт его сокет, выводит на передний план Android-активность и
-  запускает игру на виртуальном рабочем столе Wine. В Wayland или X11 игра
-  открывается обычным окном, которым управляет композитор.
+* **Корректная работа с сессией.** Без сервера дисплея TermuxDeck выводит на
+  передний план Android-активность выбранного клиента (`termux-x11-extra` или
+  `termux-x11`), запускает его, ждёт сокет и запускает игру на виртуальном
+  рабочем столе Wine. В Wayland или X11 игра открывается обычным окном,
+  которым управляет композитор.
 * **Чистое окружение.** Дочерний процесс стартует из явного белого списка
   (`PATH`, `HOME`, переменные дисплея, звук), а не из всего окружения Termux.
   Значения `[env]` профиля имеют последнее слово.
@@ -93,16 +94,25 @@ pkg install rust git clang pkg-config vulkan-headers libandroid-shmem
 ```bash
 pkg install sdl2 mesa                # native GUI (SDL2 + GLES), default build
 pkg install wine                     # a system Wine runner
-pkg install termux-x11-nightly       # headless mode (termux-x11)
+pkg install termux-x11-nightly       # standard X11 client (headless mode)
 pkg install x11-repo                 # if a package needs the X11 repository
 pkg install curl tar unzip zstd xz binutils   # discovery / Remote Hub helpers
 ```
 
 `sdl2` и `mesa` нужны для сборки по умолчанию с кокпитом; без SDL2 собирайте с
 `--no-default-features`. `wine` даёт системный раннер, `termux-x11-nightly` —
-режим без дисплея, `x11-repo` — дополнительные пакеты. `curl`, `tar`, `unzip`,
-`zstd`, `xz` и `binutils` нужны авто-обнаружению и Remote Hub для скачивания и
-распаковки архивов.
+стандартный внешний клиент X11, `x11-repo` — дополнительные пакеты. `curl`,
+`tar`, `unzip`, `zstd`, `xz` и `binutils` нужны авто-обнаружению и Remote Hub
+для скачивания и распаковки архивов.
+
+Есть два внешних Android-клиента X11: `termux-x11` и `termux-x11-extra`. Их
+можно установить одновременно, а `X11Backend` выбирает нужный: `auto` (по
+умолчанию), `termux-x11-extra` или `termux-x11`. Стандартный клиент ставится
+командой `pkg install termux-x11-nightly`. Extra — это отдельный APK и
+сопутствующий пакет; подходящий пакет указан в примечаниях к его релизу. Оба
+бинарника лежат в `$PREFIX/bin`, а
+`tdeck doctor` печатает статус `x11 extra` и `x11 standard` (`found: <path>` или
+`not found`).
 
 Box64 и FEX-Emu — необязательные трансляторы CPU. Установите их сами и
 положите сборку в `runners/` (см. раздел «Раннеры»).
@@ -238,8 +248,14 @@ kind = "runner"
 url = "https://example.com/wine-build.tar.zst"
 ```
 
-Сеть используется только при явном запуске загрузки. Точки входа: `m` в TUI и
-**Remote Hub** в Flight Deck кокпита (модальная форма Download from GitHub/URL).
+Сеть используется только при явном запуске загрузки. Точки входа: модальное
+окно **Remote Hub** в кокпите со списком встроенных репозиториев (описание,
+категория `Driver`/`Runner`/`DXVK` и кнопка `Install`) и полями для своего
+`owner/repo` или URL; вкладка `[3] Remote Hub` в TUI, где `Enter` ставит
+выбранный источник, а `/` открывает форму своего источника (`m` в Library
+по-прежнему открывает Remote Hub); CLI `tdeck hub list` печатает каталог, а
+`tdeck hub install <id_or_repo> [--kind driver|runner|dxvk]` скачивает и
+устанавливает запись.
 
 ## Cockpit GUI
 
@@ -255,26 +271,40 @@ url = "https://example.com/wine-build.tar.zst"
 | **Flight Deck** | библиотека, поиск, карточка игры, добавление, правка и удаление профиля, запуск и выбор `perf_preset` |
 | **Mod Menu** | драйверы, флаги Turnip/Mesa, DXVK/VKD3D и параметры дисплея |
 | **Engine Room** | dynarec Box64/FEX и Wine/Proton; пресеты Battery и Overdrive подписаны здесь как Stability и Performance |
-| **Containers & Overrides** | контейнеры, версия Windows, карты дисков, переопределения DLL и `[env]` |
+| **Containers & Overrides** | контейнеры и параметры запуска, версия Windows, карты дисков, переопределения DLL и `[env]` |
 | **Avionics Telemetry** | живой лог с фильтрами и монитор: RAM, CPU, частота GPU KGSL, uptime и число процессов Wine/Box64 |
 
 Раскладки: `Default Cockpit`, `Containers Focus` и `Full Tuning`. `F5`
 запускает игру. Модальные формы: Add Game, New Container, Auto-Scan/Import,
-Download from GitHub/URL и Edit. Тема: глубокая тактическая подложка
+Remote Hub и Edit. Тема: глубокая тактическая подложка
 `#0B0E14`, панели `#121721`, циановый акцент `#00E5FF`, янтарные
 предупреждения `#FFB300`.
 
-Окно **Containers & Overrides** показывает карточки контейнеров с поиском:
-arch, число игр, статус (`RUNNING` и число процессов либо `stopped`), версия
-Windows и значения по умолчанию — драйвер, DXVK, разрешение и пресет. Видимые
-действия: `Launch Desktop` (`explorer /desktop=TermuxDeck,<resolution>`),
-`File Manager` (`winefile`), `WineCfg`, `Regedit`, `Kill Prefix`
+Окно **Hangar** (**Containers & Overrides**) показывает карточки контейнеров с
+поиском: arch, число игр, статус (`RUNNING` и число процессов либо `stopped`),
+версия Windows и значения по умолчанию — драйвер, DXVK, разрешение и пресет.
+Видимые действия: `Launch Desktop` (`explorer /desktop=TermuxDeck,<resolution>`),
+`File Manager`, `WineCfg`, `Regedit`, `Kill Prefix`
 (`wineserver -k` в пределах `WINEPREFIX`), `+ New Container`, клонирование и
-удаление. Каждый контейнер хранит параметры запуска по умолчанию в
-`.tdeck-container.toml`: драйвер, раннер, сборку DXVK, разрешение и пресет
-Box64; они используются для прямого запуска без профиля игры. Флаги CLI
-перекрывают эти значения, но не перезаписывают сохранённые по умолчанию.
-Контейнеры можно запускать без какого-либо `.exe`.
+удаление. `File Manager` сначала запускает `winefile`, а после неудачного выхода
+повторяет тот же план с `explorer.exe`. Под кнопками действий есть короткая
+строка статуса, а stdout/stderr и ошибки запуска идут в Avionics Telemetry →
+`LIVE LOG`.
+
+Блок `LAUNCH DEFAULTS` содержит выпадающий список `Runner` (из `runners/` и
+системного `PATH`) и список `X11 Client` (`Auto`, `termux-x11-extra`,
+`termux-x11`); выбор сохраняется вместе с параметрами контейнера. `Launch
+Desktop`, `File Manager`, `WineCfg` и `Regedit` берут текущие несохранённые
+значения `driver`, `runner`, `DXVK`, `resolution` и `X11 Client` прямо из
+интерфейса. Каждый контейнер хранит параметры запуска по умолчанию в
+`.tdeck-container.toml`: драйвер, раннер, сборку DXVK, разрешение, пресет Box64
+и `default_x11_backend`; они используются для прямого запуска без профиля игры.
+Флаги CLI перекрывают эти значения, но не перезаписывают сохранённые по
+умолчанию. Контейнеры можно запускать без какого-либо `.exe`.
+
+Модальное окно **Remote Hub** перечисляет все встроенные репозитории с
+описанием, категорией `Driver`/`Runner`/`DXVK` и кнопкой `Install`, сохраняя
+поля для своего `owner/repo` или URL.
 
 Настоящему окну нужны Wayland или X11; `--gui` в headless-сессии намеренно
 отклоняется. Сборка по умолчанию включает SDL2, запасной вариант только с
@@ -340,6 +370,7 @@ driver = "system"
 dxvk = "2.5.3"
 resolution = "1280x720"
 runner = "wine"
+x11_backend = "auto"
 arch = "win64"
 working_dir = "C:/Games/Witcher3/bin/x64"
 description = "DX12 build with DXVK 2.5.3"
@@ -389,6 +420,7 @@ WINEDEBUG = "-all"
 | `dxvk` | нет | нет | релиз DXVK в `dxvk/`; `none` не трогает префикс |
 | `resolution` | нет | `1280x720` | `WIDTHxHEIGHT`; 320–7680 × 240–4320 |
 | `runner` | нет | `wine` | `wine`, `system` или каталог в `runners/` |
+| `x11_backend` | нет | `auto` | внешний X11-клиент: `auto`, `termux-x11-extra` или `termux-x11`; используется в headless- и Wayland-запусках |
 | `arch` | нет | `win64` | `win64` или `win32` |
 | `working_dir` | нет | каталог исполняемого файла | рабочий каталог процесса |
 | `description` | нет | нет | произвольная заметка для интерфейса |
@@ -407,16 +439,18 @@ WINEDEBUG = "-all"
 | `tdeck --tui` | принудительно терминальный интерфейс |
 | `tdeck --gui` | принудительно кокпит; ошибка, если он не собран или нет живой сессии Wayland/X11 |
 | `tdeck --root DIR` | явный корень данных для этого запуска |
-| `tdeck run <game-id>` | запускает один профиль и передаёт его вывод |
+| `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | запускает один профиль и передаёт его вывод |
 | `tdeck init [--sample]` | создаёт раскладку, контейнер `default` и пример |
 | `tdeck import-driver <name> <dir> [--force]` | копирует драйвер и генерирует `icd.json` |
 | `tdeck list` | печатает профили с контейнером, драйвером, DXVK и разрешением |
 | `tdeck container list` | печатает все контейнеры с архитектурой, драйвером по умолчанию, раннером, разрешением и числом игр |
-| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH]` | открывает Wine-рабочий стол этого контейнера напрямую, без профиля игры |
-| `tdeck container tool <name> <winefile\|winecfg\|regedit\|cmd> [same flags]` | запускает одну Wine-утилиту в этом контейнере |
+| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | открывает Wine-рабочий стол этого контейнера напрямую, без профиля игры |
+| `tdeck container tool <name> <winefile\|winecfg\|regedit\|cmd> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | запускает одну Wine-утилиту в этом контейнере |
 | `tdeck container kill <name>` | выполняет `wineserver -k` только для этого префикса |
 | `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | создаёт контейнер и записывает его значения по умолчанию |
 | `tdeck runners` | печатает системные `wine`/`proton` и установленные записи `runners/<name>`, пригодные для `--runner` |
+| `tdeck hub list` | печатает все источники Remote Hub |
+| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk]` | скачивает и устанавливает источник; `--kind` нужен для прямого URL и источника вне каталога |
 | `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, пути инструментов и `/dev/shm` |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
@@ -429,21 +463,27 @@ TUI доступен всегда. В живой сессии Wayland или X11
 `imgui`, если бэкенд SDL2 был собран, иначе откатывается к TUI с подсказкой о
 сборке. В сессии без дисплея Termux всегда открывается TUI.
 
+Вкладки TUI: `[1] Library`, `[2] Containers`, `[3] Remote Hub`, `[4] Logs`.
+`Logs` остаётся панелью прогресса запусков и загрузок.
+
 Клавиши терминала:
 
 | Клавиша | Действие |
 |---|---|
-| `Up` / `k` | предыдущая игра |
-| `Down` / `j` | следующая игра |
-| `Tab` / `Shift+Tab` | переключение вкладок библиотеки и логов |
-| `Enter` | запуск выбранной игры |
-| `a` | добавить игру |
-| `e` | редактировать выбранную игру |
-| `n` | новый контейнер |
-| `i` | импорт и авто-обнаружение |
-| `m` | Remote Hub |
-| `d` / `D` | следующий / предыдущий драйвер |
-| `c` / `C` | следующий / предыдущий контейнер |
+| `1`–`4` | выбрать вкладку `[1] Library`, `[2] Containers`, `[3] Remote Hub` или `[4] Logs` |
+| `Tab` / `Shift+Tab` | переключение вкладок по кругу |
+| `Up` / `k` | вверх по активному списку (в `Containers` клавиша `k` завершает префикс) |
+| `Down` / `j` | вниз по активному списку |
+| `Enter` | запустить игру, открыть рабочий стол контейнера или установить источник Remote Hub |
+| `a` | добавить игру (Library) |
+| `e` | редактировать выбранную игру (Library) |
+| `i` | импорт и авто-обнаружение (Library) |
+| `m` | Remote Hub (Library) |
+| `d` / `D` | следующий / предыдущий драйвер (Library) |
+| `c` / `C` | следующий / предыдущий контейнер (Library) |
+| `n` | новый контейнер (Library или Containers) |
+| `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
+| `/` | форма своего источника (Remote Hub) |
 | `q` / `Esc` | выход |
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
@@ -471,15 +511,28 @@ TUI доступен всегда. В живой сессии Wayland или X11
 TermuxDeck ищет живой сокет дисплея в `$XDG_RUNTIME_DIR`, затем в `$PREFIX/tmp`
 (в Termux нет `/dev/shm` и нет сессии входа):
 
-* **Wayland** — живой сокет `wayland-*`. Игра идёт обычным окном;
-  `WAYLAND_DISPLAY` и `DISPLAY` передаются.
+* **Wayland** — живой X11-дисплей используется, если он есть; иначе TermuxDeck
+  запускает `Xwayland` и при неудаче откатывается к выбранному клиенту
+  termux-x11. В Wine передаются и `WAYLAND_DISPLAY`, и `DISPLAY`: Wine говорит
+  по X11, поэтому `DISPLAY` обязателен.
 * **X11** — живой сокет X11. Игра идёт обычным окном на этом дисплее.
-* **Без дисплея** — дисплея нет. TermuxDeck запускает `termux-x11 :0 -ac`, ждёт
-  сокет до 15 секунд, стартует Android-активность
-  `com.termux.x11/com.termux.x11.MainActivity` и запускает
+* **Без дисплея** — дисплея нет. Перед запуском сервера TermuxDeck выводит на
+  передний план Android-активность выбранного клиента; для
+  `termux-x11-extra` он находит активность пакета `com.termux.x11.extra`
+  через `cmd package resolve-activity --brief` и `pm list packages` и при
+  отсутствии пакета использует
+  `com.termux.x11/com.termux.x11.MainActivity`. Затем запускается бинарник
+  (`termux-x11-extra` или `termux-x11`) как `<binary> :0 -ac`, и TermuxDeck
+  ждёт `.X11-unix/X0` до 15 секунд, опрашивая сокет каждые 200 мс. Досрочный
+  выход обёртки с кодом 0 не отменяет ожидание. Игра запускается как
   `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. После выхода
-  игры выполняет `wineserver -k` и останавливает только тот X-сервер, который
-  запустил сам.
+  игры выполняется `wineserver -k` и останавливается только тот X-сервер,
+  который запустил сам TermuxDeck.
+
+Клиент X11 задаётся флагом `--x11-backend`, затем сохранённым значением:
+`x11_backend` профиля игры или `default_x11_backend` контейнера в
+`.tdeck-container.toml`; без явного выбора используется `auto`. Флаг работает
+с `tdeck run`, `tdeck container desktop` и `tdeck container tool`.
 
 Определение можно переопределить для диагностики:
 
@@ -487,6 +540,9 @@ TermuxDeck ищет живой сокет дисплея в `$XDG_RUNTIME_DIR`, 
 TERMUX_DECK_SESSION=wayland tdeck
 TERMUX_DECK_SESSION=x11 tdeck --gui
 TERMUX_DECK_SESSION=headless tdeck --tui
+
+tdeck run witcher3 --x11-backend termux-x11-extra
+tdeck container desktop witcher --x11-backend termux-x11
 ```
 
 ## Драйверы
@@ -524,7 +580,11 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
 Поле `runner` выбирает способ вызова Wine. `tdeck runners` печатает `wine` и
 `proton` из `PATH`, а также каждый каталог в `runners/`.
 
-* `wine` или `system` — системный Wine: `wine` и `wineserver`, найденные в `PATH`.
+* `wine` или `system` — сначала системный Wine: `wine` и `wineserver` из `PATH`.
+  Если его нет, TermuxDeck детерминированно берёт первый подходящий
+  установленный каталог в `runners/`, а не жёстко заданное имя. Если не найдено
+  ничего, запуск завершается понятной ошибкой с подсказкой скачать раннер из
+  Remote Hub, например `tdeck hub install proton-wine`.
 * `--runner proton` (или `system-proton`) — ищет launcher `proton` в `PATH` и
   берёт его Wine из `files/bin` или `dist/bin`.
 * любое другое имя — каталог `runners/<name>/`. TermuxDeck ищет `bin/wine`,
@@ -533,10 +593,10 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
 
 Для прямого запуска контейнера приоритет такой: флаг CLI `--runner` перекрывает
 `default_runner` из `.tdeck-container.toml` контейнера, а тот перекрывает `wine`.
-Флаги `--driver`, `--dxvk` и `--resolution` перекрывают значения контейнера по
-умолчанию; `--dxvk none` отключает сохранённую сборку DXVK. Значения по
-умолчанию: драйвер `system`, раннер `wine`, DXVK выключен, разрешение
-`1280x720`.
+Флаги `--driver`, `--dxvk`, `--resolution` и `--x11-backend` перекрывают
+значения контейнера по умолчанию; `--dxvk none` отключает сохранённую сборку
+DXVK. Значения по умолчанию: драйвер `system`, раннер `wine`, DXVK выключен,
+разрешение `1280x720`.
 
 Бинарник Box64 или FEX-Emu внутри каталога раннера используется как обёртка,
 поэтому `runner = "proton-ge-9-20"` превращается в `box64 wine ...`, когда эта
@@ -617,13 +677,18 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
   остальные инструменты требуют графической сессии и рабочего раннера Wine.
 * **Прямой запуск из CLI** — `tdeck container desktop` и `tdeck container tool`
   работают через `container_runner`. В `HeadlessTermux` TermuxDeck запускает
-  `termux-x11 :0 -ac`, выводит на передний план
-  `com.termux.x11/com.termux.x11.MainActivity`, запускает рабочий стол или
+  выбранный клиент (`termux-x11-extra` или `termux-x11`) с `:0 -ac`, ждёт
+  `.X11-unix/X0` до 15 секунд, выводит на передний план активность этого
+  клиента (для Extra — с откатом на стандартную
+  `com.termux.x11/com.termux.x11.MainActivity`), запускает рабочий стол или
   утилиту, затем выполняет `wineserver -k` и останавливает только тот X-сервер,
   который запустил сам.
 * **`--runner` не находится** — имя должно разрешаться; `tdeck runners` печатает
-  доступные. Отсутствующий именованный раннер завершает запуск с ошибкой до
-  старта; `wine` использует саму команду `wine`.
+  доступные. Для `wine`/`system` TermuxDeck берёт системный `wine` из `PATH`,
+  затем первый подходящий установленный каталог в `runners/`; если нет ни того,
+  ни другого, запуск падает до старта с подсказкой установить раннер из Remote
+  Hub, например `tdeck hub install proton-wine`. Отсутствующий именованный
+  раннер завершает запуск ошибкой.
 * **`tdeck container kill <name>` не трогает другие контейнеры** — он выполняет
   `wineserver -k` только в пределах `WINEPREFIX` этого контейнера.
 * **Свежий контейнер пуст** — в нём нет игр и настройки реестра; это
@@ -632,10 +697,20 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
   выполняется только в пределах `WINEPREFIX` этого контейнера.
 * **Прямой запуск берёт не те параметры** — если драйвер по умолчанию не
   задан, используется `system`; без DXVK по умолчанию он выключен; разрешение
-  по умолчанию — `1280x720`, пресет — `Balanced`.
-* **termux-x11 не стартует** — установите `termux-x11-nightly`, убедитесь, что
-  `$PREFIX/tmp` доступен для записи, и проверьте, какой каталог времени
-  выполнения видит `tdeck doctor`.
+  по умолчанию — `1280x720`, пресет — `Balanced`, клиент X11 — `auto`.
+* **`File Manager` не открылся** — сначала запускается `winefile`; если он
+  завершился неудачно, TermuxDeck повторяет тот же план с `explorer.exe`.
+* **X11-клиент не найден или не стартует** — `tdeck doctor` показывает
+  `x11 extra` и `x11 standard` (`found: <path>` или `not found`). Стандартный
+  клиент ставится через `pkg install termux-x11-nightly`; Extra — отдельный APK и
+  сопутствующий пакет из его релиза. Если выбран конкретный отсутствующий
+  клиент, запуск падает до спавна с понятной ошибкой; `auto` выбирает
+  установленный. Выберите другой `--x11-backend` или установите соответствующий
+  клиент, затем проверьте, что `$PREFIX/tmp` доступен для записи, и какой
+  каталог времени выполнения видит `tdeck doctor`.
+* **Вывод запуска потерялся** — stdout/stderr и ошибки прямых запусков из
+  кокпита идут в Avionics Telemetry → `LIVE LOG`, а вкладка `[4] Logs` в TUI
+  остаётся панелью прогресса.
 * **Чёрное окно или падение внутри Wine** — попробуйте другой драйвер, меньшее
   `resolution` или задайте `WINEDEBUG=+d3d` в `[env]`. Принудительно задайте
   сессию через `TERMUX_DECK_SESSION`, чтобы исключить проблемы определения.

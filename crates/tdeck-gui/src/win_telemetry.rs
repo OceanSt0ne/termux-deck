@@ -8,7 +8,7 @@ use crate::state::{GuiState, LogFilter};
 use crate::theme;
 
 pub fn draw(ui: &Ui, state: &mut GuiState) {
-    ui.window("Avionics Telemetry — Live Logs & System Monitor")
+    ui.window("Avionics Telemetry - Live Logs & System Monitor")
         .position([804.0, 512.0], Condition::FirstUseEver)
         .size([620.0, 430.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -126,7 +126,7 @@ fn draw_system(ui: &Ui, state: &GuiState) {
     ui.same_line();
     ProgressBar::new(f32::from(percent) / 100.0)
         .size([260.0, 14.0])
-        .overlay_text(format!("{used_mb}/{total_mb} MB · {percent}%"))
+        .overlay_text(format!("{used_mb}/{total_mb} MB | {percent}%"))
         .build(ui);
 
     let cpu_mhz = snapshot.cpu_avg_mhz();
@@ -148,7 +148,7 @@ fn draw_system(ui: &Ui, state: &GuiState) {
     let seconds = secs % 60;
     ui.text(format!("Uptime {hours}h {minutes}m {seconds}s"));
     ui.text(format!(
-        "Wine processes {} · box64 {}",
+        "Wine processes {} | box64 {}",
         snapshot.wine_processes, snapshot.box64_processes
     ));
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::x11::X11Backend;
 
 /// Windows architecture of a Wine container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -64,6 +65,9 @@ pub struct GameConfig {
     pub resolution: String,
     #[serde(default = "default_runner")]
     pub runner: String,
+    /// External Android X11 client; `None` uses [`X11Backend::Auto`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x11_backend: Option<X11Backend>,
     #[serde(default)]
     pub arch: WineArch,
     /// Working directory inside the prefix. Defaults to the executable's dir.
@@ -104,6 +108,7 @@ impl GameConfig {
             dxvk: None,
             resolution: default_resolution(),
             runner: default_runner(),
+            x11_backend: None,
             arch: WineArch::Win64,
             working_dir: None,
             description: None,
@@ -342,6 +347,9 @@ pub struct ContainerInfo {
     /// Runner used when the container is launched without a game profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_runner: Option<String>,
+    /// External Android X11 client for direct launches; `None` uses Auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_x11_backend: Option<X11Backend>,
     /// DXVK build used when the container is launched without a game profile.
     pub default_dxvk: Option<String>,
     /// Resolution used by the container's virtual desktop.
@@ -363,6 +371,7 @@ impl ContainerInfo {
             drive_maps: Vec::new(),
             default_driver: None,
             default_runner: None,
+            default_x11_backend: None,
             default_dxvk: None,
             default_resolution: None,
             default_perf_preset: None,
@@ -445,6 +454,17 @@ driver = "system"
 "#;
         let game: GameConfig = toml::from_str(text).unwrap();
         assert_eq!(game.tweaks, crate::tweaks::Tweaks::default());
+        assert_eq!(game.x11_backend, None);
+    }
+
+    #[test]
+    fn x11_backend_round_trips_as_kebab_case() {
+        let mut game = GameConfig::sample("demo");
+        game.x11_backend = Some(X11Backend::TermuxX11Extra);
+        let text = toml::to_string(&game).unwrap();
+        assert!(text.contains("x11_backend = \"termux-x11-extra\""));
+        let loaded: GameConfig = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.x11_backend, Some(X11Backend::TermuxX11Extra));
     }
 
     #[test]

@@ -37,9 +37,10 @@ pub use discover::{
 };
 pub use error::{Error, Result};
 pub use hub::{
-    builtin_sources, load_hub, save_hub, HubConfig, HubKind, HubSource, InstalledComponent,
+    available_sources, builtin_sources, load_hub, save_hub, HubConfig, HubKind, HubSource,
+    InstalledComponent,
 };
-pub use launch::{launch_game, LaunchPlan};
+pub use launch::{launch_game, launch_game_with_x11_backend, LaunchPlan};
 pub use models::{
     ContainerInfo, DriverKind, DriverProfile, DxvkProfile, GameConfig, RunnerInfo, RunnerKind,
     WineArch,
@@ -50,6 +51,7 @@ pub use telemetry::{collect as collect_telemetry, TelemetrySnapshot};
 pub use tweaks::{
     Box64Tweaks, DllOverride, GraphicsTweaks, PerfPreset, ServicesMode, Tweaks, WineTweaks,
 };
+pub use x11::{installed_backends, resolve_binary, X11Backend};
 
 /// Library version taken from Cargo metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

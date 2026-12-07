@@ -3,12 +3,10 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Form, Tab};
+use crate::app::{hub_kind_label, App, Form, Tab};
 
 const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
@@ -34,6 +32,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_tabs(frame, rows[1], app);
     match app.tab {
         Tab::Library => draw_library(frame, rows[2], app),
+        Tab::Containers => draw_containers(frame, rows[2], app),
+        Tab::Hub => draw_hub(frame, rows[2], app),
         Tab::Logs => draw_logs(frame, rows[2], app),
     }
     draw_footer(frame, rows[3], app);
@@ -64,10 +64,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         )),
         Line::from(vec![
             Span::styled("session ", Style::default().fg(DIM)),
-            Span::styled(
-                app.session.mode.label(),
-                Style::default().fg(ACCENT),
-            ),
+            Span::styled(app.session.mode.label(), Style::default().fg(ACCENT)),
             Span::raw("   "),
             Span::styled("library ", Style::default().fg(DIM)),
             Span::raw(format!("{} games", app.games.len())),
@@ -87,18 +84,14 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
-    let selected = match app.tab {
-        Tab::Library => 0,
-        Tab::Logs => 1,
-    };
-    let tabs = Tabs::new(vec![Tab::Library.title(), Tab::Logs.title()])
-        .select(selected)
+    let tabs = [Tab::Library, Tab::Containers, Tab::Hub, Tab::Logs]
+        .iter()
+        .map(|tab| format!("[{}] {}", tab.number(), tab.title()))
+        .collect::<Vec<_>>();
+    let tabs = Tabs::new(tabs)
+        .select(app.tab.number().saturating_sub(1))
         .style(Style::default().fg(DIM))
-        .highlight_style(
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
-        )
+        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
         .divider(" · ");
     frame.render_widget(tabs, area);
 }
@@ -191,10 +184,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, game: Option<&tdeck_co
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(
-            game.id.clone(),
-            Style::default().fg(DIM),
-        )),
+        Line::from(Span::styled(game.id.clone(), Style::default().fg(DIM))),
         Line::from(""),
         field("Executable", &game.executable),
     ];
@@ -204,12 +194,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, game: Option<&tdeck_co
     lines.push(field(
         "Container",
         &match container {
-            Some(c) => format!(
-                "{} ({}, {} games)",
-                c.name,
-                c.arch.as_str(),
-                c.game_count
-            ),
+            Some(c) => format!("{} ({}, {} games)", c.name, c.arch.as_str(), c.game_count),
             None => format!("{} (missing)", game.container),
         },
     ));
@@ -220,10 +205,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, game: Option<&tdeck_co
             None => format!("{} (missing)", game.driver),
         },
     ));
-    lines.push(field(
-        "DXVK",
-        game.dxvk.as_deref().unwrap_or("not managed"),
-    ));
+    lines.push(field("DXVK", game.dxvk.as_deref().unwrap_or("not managed")));
     lines.push(field("Runner", &game.runner));
     lines.push(field("Resolution", &game.resolution));
     lines.push(field("Wine arch", game.arch.as_str()));
@@ -261,6 +243,278 @@ fn field(label: &str, value: &str) -> Line<'static> {
         Span::styled(format!("{label:<12}"), Style::default().fg(DIM)),
         Span::raw(value.to_string()),
     ])
+}
+
+fn draw_containers(frame: &mut Frame, area: Rect, app: &App) {
+    let columns =
+        Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)]).split(area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DIM))
+        .title(format!(" Containers ({}) ", app.containers.len()));
+    if app.containers.is_empty() {
+        let hint = Paragraph::new(vec![
+            Line::from("No Wine containers yet."),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Press n to create one.",
+                Style::default().fg(DIM),
+            )),
+        ])
+        .block(block)
+        .wrap(Wrap { trim: true });
+        frame.render_widget(hint, columns[0]);
+        draw_container_details(frame, columns[1], app, None);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .containers
+        .iter()
+        .enumerate()
+        .map(|(index, container)| {
+            let status = app.container_status(index);
+            let (badge, badge_style) = if status.running {
+                (
+                    format!("[running {} proc]", status.processes),
+                    Style::default().fg(Color::Green),
+                )
+            } else {
+                ("[stopped]".to_string(), Style::default().fg(DIM))
+            };
+            let defaults = container_defaults_summary(container);
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        container.name.clone(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(badge, badge_style),
+                ]),
+                Line::from(Span::styled(
+                    format!(
+                        "{} · {} games",
+                        container.arch.as_str(),
+                        container.game_count
+                    ),
+                    Style::default().fg(DIM),
+                )),
+                Line::from(Span::styled(defaults, Style::default().fg(DIM))),
+            ])
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(20, 55, 70))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default().with_selected(Some(app.selected_container));
+    frame.render_stateful_widget(list, columns[0], &mut state);
+
+    draw_container_details(frame, columns[1], app, app.selected_container());
+}
+
+fn container_defaults_summary(container: &tdeck_core::ContainerInfo) -> String {
+    let driver = container.default_driver.as_deref().unwrap_or("system");
+    let runner = container.default_runner.as_deref().unwrap_or("default");
+    let dxvk = container.default_dxvk.as_deref().unwrap_or("dxvk off");
+    let resolution = container
+        .default_resolution
+        .as_deref()
+        .unwrap_or("1280x720");
+    format!("{driver} · {runner} · {dxvk} · {resolution}")
+}
+
+fn draw_container_details(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    container: Option<&tdeck_core::ContainerInfo>,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DIM))
+        .title(" Container Details ");
+
+    let Some(container) = container else {
+        frame.render_widget(
+            Paragraph::new("Select a container.")
+                .style(Style::default().fg(DIM))
+                .block(block),
+            area,
+        );
+        return;
+    };
+
+    let status = app
+        .containers
+        .iter()
+        .position(|entry| entry.name == container.name)
+        .map(|index| app.container_status(index))
+        .unwrap_or_default();
+    let status_text = if status.running {
+        format!("running ({} processes)", status.processes)
+    } else {
+        "stopped".to_string()
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            container.name.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            container.path.display().to_string(),
+            Style::default().fg(DIM),
+        )),
+        Line::from(""),
+        field("Arch", container.arch.as_str()),
+        field("Games", &container.game_count.to_string()),
+        field("Status", &status_text),
+        field(
+            "Driver",
+            container.default_driver.as_deref().unwrap_or("system"),
+        ),
+        field(
+            "Runner",
+            container.default_runner.as_deref().unwrap_or("default"),
+        ),
+        field(
+            "DXVK",
+            container.default_dxvk.as_deref().unwrap_or("not managed"),
+        ),
+        field(
+            "Resolution",
+            container
+                .default_resolution
+                .as_deref()
+                .unwrap_or("1280x720"),
+        ),
+        field(
+            "Windows",
+            container
+                .windows_version
+                .as_deref()
+                .unwrap_or("not recorded"),
+        ),
+        field(
+            "Services",
+            container.services_mode.as_deref().unwrap_or("default"),
+        ),
+        field(
+            "Perf preset",
+            container
+                .default_perf_preset
+                .map(|preset| preset.label())
+                .unwrap_or("Balanced"),
+        ),
+    ];
+    if !container.drive_maps.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Drives",
+            Style::default().fg(ACCENT),
+        )));
+        for map in &container.drive_maps {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {}: ", map.letter), Style::default().fg(DIM)),
+                Span::raw(map.target.clone()),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Enter Desktop · f Files · w WineCfg · k Kill · n New",
+        Style::default().fg(DIM),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_hub(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DIM))
+        .title(format!(" Remote Hub - {} sources ", app.hub_sources.len()));
+
+    if app.hub_sources.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("No hub sources available."),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Press / to install a custom owner/repo or URL.",
+                    Style::default().fg(DIM),
+                )),
+            ])
+            .block(block)
+            .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .hub_sources
+        .iter()
+        .map(|source| {
+            let kind_style = match source.kind {
+                tdeck_core::HubKind::Driver => Style::default().fg(ACCENT),
+                tdeck_core::HubKind::Runner => Style::default().fg(Color::Green),
+                tdeck_core::HubKind::Dxvk => Style::default().fg(Color::Magenta),
+            };
+            let location = source
+                .repo
+                .as_deref()
+                .or(source.url.as_deref())
+                .unwrap_or("no repo or URL");
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        source.name.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(hub_kind_label(source.kind), kind_style),
+                ]),
+                Line::from(Span::styled(location.to_string(), Style::default().fg(DIM))),
+            ];
+            if let Some(description) = &source.description {
+                lines.push(Line::from(Span::styled(
+                    description.clone(),
+                    Style::default().fg(DIM),
+                )));
+            }
+            ListItem::new(lines)
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(20, 55, 70))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default().with_selected(Some(app.selected_hub));
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
@@ -305,7 +559,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled("task: ", Style::default().fg(ACCENT)),
             Span::styled(
-                app.task_label.clone().unwrap_or_else(|| "running".to_string()),
+                app.task_label
+                    .clone()
+                    .unwrap_or_else(|| "running".to_string()),
                 Style::default().fg(Color::White),
             ),
             Span::raw("  "),
@@ -314,34 +570,53 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.status.is_empty() {
         Line::from(Span::styled("ready", Style::default().fg(DIM)))
     } else {
-        Line::from(Span::styled(
-            app.status.clone(),
-            Style::default().fg(WARN),
-        ))
+        Line::from(Span::styled(app.status.clone(), Style::default().fg(WARN)))
     };
-    let keys = Line::from(vec![
-        Span::styled("↑↓", Style::default().fg(ACCENT)),
-        Span::raw(" select  "),
-        Span::styled("a", Style::default().fg(ACCENT)),
-        Span::raw(" add  "),
-        Span::styled("n", Style::default().fg(ACCENT)),
-        Span::raw(" container  "),
-        Span::styled("i", Style::default().fg(ACCENT)),
-        Span::raw(" import  "),
-        Span::styled("m", Style::default().fg(ACCENT)),
-        Span::raw(" hub  "),
-        Span::styled("e", Style::default().fg(ACCENT)),
-        Span::raw(" edit  "),
-        Span::styled("d/c", Style::default().fg(ACCENT)),
-        Span::raw(" driver/container  "),
-        Span::styled("Tab", Style::default().fg(ACCENT)),
-        Span::raw(" logs  "),
-        Span::styled("Enter", Style::default().fg(ACCENT)),
-        Span::raw(" launch  "),
-        Span::styled("q", Style::default().fg(ACCENT)),
-        Span::raw(" quit"),
-    ]);
-    frame.render_widget(Paragraph::new(vec![status, keys]), area);
+    frame.render_widget(Paragraph::new(vec![status, footer_hints(app.tab)]), area);
+}
+
+fn footer_hints(tab: Tab) -> Line<'static> {
+    let entries: &[(&str, &str)] = match tab {
+        Tab::Library => &[
+            ("Up/Down", "select"),
+            ("Enter", "launch"),
+            ("a", "add"),
+            ("n", "new container"),
+            ("i", "import"),
+            ("m", "hub"),
+            ("e", "edit"),
+            ("d/c", "driver/container"),
+            ("1-4/Tab", "tabs"),
+            ("q", "quit"),
+        ],
+        Tab::Containers => &[
+            ("Up/Down", "select"),
+            ("Enter", "desktop"),
+            ("f", "files"),
+            ("w", "winecfg"),
+            ("k", "kill"),
+            ("n", "new"),
+            ("1-4/Tab", "tabs"),
+            ("q", "quit"),
+        ],
+        Tab::Hub => &[
+            ("Up/Down", "select"),
+            ("Enter", "install"),
+            ("/", "custom"),
+            ("1-4/Tab", "tabs"),
+            ("q", "quit"),
+        ],
+        Tab::Logs => &[("1-4/Tab", "tabs"), ("q", "quit")],
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, (key, label)) in entries.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(*key, Style::default().fg(ACCENT)));
+        spans.push(Span::raw(format!(" {label}")));
+    }
+    Line::from(spans)
 }
 
 fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
@@ -367,9 +642,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
         .border_style(Style::default().fg(ACCENT))
         .title(Span::styled(
             format!(" {} ", form.title),
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(modal_area);
     frame.render_widget(block, modal_area);
@@ -412,9 +685,5 @@ fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
         )));
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

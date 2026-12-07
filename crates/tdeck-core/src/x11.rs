@@ -1,53 +1,242 @@
-//! termux-x11 lifecycle for the headless (`HeadlessTermux`) launch mode.
+//! X11 lifecycle for the headless and Wayland launch modes.
 //!
 //! In a plain Termux session there is no display server. Before launching a
-//! game TermuxDeck starts `termux-x11 :0 -ac`, waits for its UNIX socket,
-//! focuses the Android activity, and after the game exits it stops only the
-//! server it started itself.
+//! game TermuxDeck starts `termux-x11-extra :0 -ac` or `termux-x11 :0 -ac`,
+//! waits for its UNIX socket, focuses the Android activity, and after the game
+//! exits it stops only the server it started itself.
+//!
+//! A Wayland session has no X11 display even though Wine requires one, so
+//! [`X11Session::ensure_wayland`] adopts a live X11 server when possible and
+//! otherwise bridges through `Xwayland` (with `termux-x11` as a fallback).
 
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::paths::prefix_dir;
-use crate::session::{termux_x11_alive, wait_for_socket, x11_socket_path};
+use crate::runners::which;
+use crate::session::{
+    parse_display_number, socket_is_alive, termux_x11_alive, wait_for_socket, x11_socket_path,
+    SessionInfo,
+};
 
-/// How long to wait for a freshly spawned termux-x11 socket.
+/// How long to wait for a freshly spawned X11 server socket.
 pub const START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Android activity that shows the X11 canvas.
 pub const X11_ACTIVITY: &str = "com.termux.x11/com.termux.x11.MainActivity";
 
-/// Guard that owns the termux-x11 process if TermuxDeck started it.
+/// Android package of the `termux-x11-extra` client.
+pub const X11_EXTRA_PACKAGE: &str = "com.termux.x11.extra";
+/// Android activity of the `termux-x11-extra` client.
+pub const X11_EXTRA_ACTIVITY: &str = "com.termux.x11.extra/com.termux.x11.MainActivity";
+
+/// External Android X11 client used for headless and Wayland launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum X11Backend {
+    /// Prefer `termux-x11-extra`, then `termux-x11`.
+    #[default]
+    Auto,
+    /// The `termux-x11-extra` client (`com.termux.x11.extra`).
+    TermuxX11Extra,
+    /// The standard `termux-x11` client.
+    TermuxX11,
+}
+
+impl X11Backend {
+    /// Every selectable backend, with `Auto` first.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::TermuxX11Extra, Self::TermuxX11];
+
+    /// Stable configuration / CLI spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::TermuxX11Extra => "termux-x11-extra",
+            Self::TermuxX11 => "termux-x11",
+        }
+    }
+
+    /// Human-readable label for the UIs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::TermuxX11Extra => "Termux:X11 Extra",
+            Self::TermuxX11 => "Termux:X11",
+        }
+    }
+
+    /// Binary name, or `None` for `Auto`.
+    pub fn command(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::TermuxX11Extra => Some("termux-x11-extra"),
+            Self::TermuxX11 => Some("termux-x11"),
+        }
+    }
+
+    /// Absolute binary path under `$PREFIX/bin`, when it exists.
+    ///
+    /// `Auto` prefers `termux-x11-extra`, then `termux-x11`. A concrete backend
+    /// only inspects its own binary.
+    pub fn binary_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Auto => Self::TermuxX11Extra
+                .binary_path()
+                .or_else(|| Self::TermuxX11.binary_path()),
+            concrete => {
+                let path = prefix_dir().join("bin").join(concrete.command()?);
+                path.is_file().then_some(path)
+            }
+        }
+    }
+
+    /// Is this backend's binary present in `$PREFIX/bin`?
+    ///
+    /// For `Auto`, true when either concrete client is installed.
+    pub fn installed(self) -> bool {
+        self.binary_path().is_some()
+    }
+}
+
+impl FromStr for X11Backend {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "termux-x11-extra" => Ok(Self::TermuxX11Extra),
+            "termux-x11" => Ok(Self::TermuxX11),
+            _ => Err(format!(
+                "unknown X11 backend '{value}' (expected auto, termux-x11-extra or termux-x11)"
+            )),
+        }
+    }
+}
+
+/// Concrete X11 clients installed in `$PREFIX/bin`, Extra first.
+pub fn installed_backends() -> Vec<X11Backend> {
+    [X11Backend::TermuxX11Extra, X11Backend::TermuxX11]
+        .into_iter()
+        .filter(|backend| backend.installed())
+        .collect()
+}
+
+/// Resolve `backend` to an installed client and its absolute binary path.
+///
+/// `Auto` deterministically prefers `termux-x11-extra`. Returns
+/// [`Error::Launch`] with installation guidance when the requested binary (or,
+/// for `Auto`, both binaries) is absent.
+pub fn resolve_binary(backend: X11Backend) -> Result<(X11Backend, PathBuf)> {
+    match backend {
+        X11Backend::Auto => {
+            for candidate in [X11Backend::TermuxX11Extra, X11Backend::TermuxX11] {
+                if let Some(path) = candidate.binary_path() {
+                    return Ok((candidate, path));
+                }
+            }
+            Err(missing_binary_error(X11Backend::Auto))
+        }
+        concrete => concrete
+            .binary_path()
+            .map(|path| (concrete, path))
+            .ok_or_else(|| missing_binary_error(concrete)),
+    }
+}
+
+fn missing_binary_error(backend: X11Backend) -> Error {
+    let bin = prefix_dir().join("bin");
+    match backend.command() {
+        None => Error::Launch(format!(
+            "no Termux:X11 client found in $PREFIX/bin ({}); install termux-x11-extra \
+             or termux-x11 so its binary is available in $PREFIX/bin \
+             (termux-x11: pkg install termux-x11-nightly; for termux-x11-extra \
+             follow the companion package in its release notes)",
+            bin.display()
+        )),
+        Some("termux-x11") => Error::Launch(format!(
+            "termux-x11 is not installed in $PREFIX/bin ({}); install termux-x11 \
+             (for example: pkg install termux-x11-nightly) so its binary is available \
+             in $PREFIX/bin",
+            bin.display()
+        )),
+        Some("termux-x11-extra") => Error::Launch(format!(
+            "termux-x11-extra is not installed in $PREFIX/bin ({}); install its \
+             companion package from the termux-x11-extra release notes so \
+             $PREFIX/bin/termux-x11-extra is available",
+            bin.display()
+        )),
+        Some(command) => Error::Launch(format!(
+            "{command} is not installed in $PREFIX/bin ({}); install {command} \
+             so its binary is available in $PREFIX/bin",
+            bin.display()
+        )),
+    }
+}
+
+fn selected_backend(backend: X11Backend) -> X11Backend {
+    match backend {
+        X11Backend::Auto => installed_backends()
+            .first()
+            .copied()
+            .unwrap_or(X11Backend::TermuxX11),
+        concrete => concrete,
+    }
+}
+
+/// Guard that owns the X11 server process if TermuxDeck started it.
 #[derive(Debug)]
 pub struct X11Session {
     child: Option<Child>,
     display: String,
+    label: &'static str,
 }
 
 impl X11Session {
-    /// Ensure a termux-x11 server is alive for `display`.
+    /// Ensure an X11 server is alive for `display`, using the automatic client.
     ///
     /// If one is already running it is adopted (never stopped on drop).
-    pub fn ensure(
-        runtime_dir: &std::path::Path,
+    pub fn ensure(runtime_dir: &Path, display: &str, log: &mut dyn FnMut(&str)) -> Result<Self> {
+        Self::ensure_with(runtime_dir, display, X11Backend::Auto, log)
+    }
+
+    /// Ensure an X11 server is alive for `display`, using `backend`.
+    ///
+    /// If one is already running it is adopted (never stopped on drop).
+    pub fn ensure_with(
+        runtime_dir: &Path,
         display: &str,
+        backend: X11Backend,
         log: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        let selected = selected_backend(backend);
         if termux_x11_alive(runtime_dir, display) {
-            log(&format!("termux-x11 {display} already running"));
+            let command = selected.command().unwrap_or("termux-x11");
+            log(&format!("{command} {display} already running"));
+            // Make sure the canvas is in front even when we adopted it.
+            focus_android_activity_for(selected, log);
             return Ok(Self {
                 child: None,
                 display: display.to_string(),
+                label: command,
             });
         }
 
         let socket = x11_socket_path(runtime_dir, display)
             .ok_or_else(|| Error::Launch(format!("invalid X11 display '{display}'")))?;
-        log(&format!("starting termux-x11 {display} -ac"));
+        let (resolved, binary) = resolve_binary(backend)?;
+        let command = resolved.command().unwrap_or("termux-x11");
+        // The activity must be in front before the server draws its first
+        // frame; otherwise the user can miss the startup window.
+        focus_android_activity_for(resolved, log);
+        log(&format!("starting {command} {display} -ac"));
 
-        let mut command = Command::new("termux-x11");
-        command
+        let mut child_command = Command::new(&binary);
+        child_command
             .arg(display)
             .arg("-ac")
             .stdin(Stdio::null())
@@ -55,12 +244,21 @@ impl X11Session {
             .stderr(Stdio::null());
         // termux-x11 needs the Termux prefix and runtime dir; inherit the host
         // environment here (the clean environment is only for Wine).
-        let mut child = command.spawn().map_err(|e| {
-            Error::Launch(format!(
-                "cannot start termux-x11: {e} (install with: pkg install termux-x11-nightly)"
-            ))
+        let mut child = child_command.spawn().map_err(|e| {
+            if resolved == X11Backend::TermuxX11Extra {
+                Error::Launch(format!(
+                    "cannot start termux-x11-extra: {e} (check its companion package \
+                     and $PREFIX/bin/termux-x11-extra)"
+                ))
+            } else {
+                Error::Launch(format!(
+                    "cannot start termux-x11: {e} (install with: pkg install termux-x11-nightly)"
+                ))
+            }
         })?;
 
+        // A wrapper exiting early is not proof of failure: keep waiting for
+        // the socket until the timeout, then report the child's status.
         if !wait_for_socket(&socket, START_TIMEOUT) {
             let status = child.try_wait().ok().flatten();
             let _ = child.kill();
@@ -70,19 +268,75 @@ impl X11Session {
                 None => String::new(),
             };
             return Err(Error::Launch(format!(
-                "termux-x11 did not create {} within {}s{hint}",
+                "{command} did not create {} within {}s{hint}",
                 socket.display(),
                 START_TIMEOUT.as_secs()
             )));
         }
 
-        log(&format!("termux-x11 socket ready: {}", socket.display()));
-        focus_android_activity(log);
+        log(&format!("{command} socket ready: {}", socket.display()));
 
         Ok(Self {
             child: Some(child),
             display: display.to_string(),
+            label: command,
         })
+    }
+
+    /// Ensure an X11 display for a Wayland session with the automatic client.
+    ///
+    /// A live X11 socket is adopted. Otherwise `Xwayland` is started on the
+    /// first free display, falling back to the termux-x11 lifecycle when it is
+    /// unavailable or fails.
+    pub fn ensure_wayland(session: &SessionInfo, log: &mut dyn FnMut(&str)) -> Result<Self> {
+        Self::ensure_wayland_with(session, X11Backend::Auto, log)
+    }
+
+    /// Ensure an X11 display for a Wayland session using `backend` as the
+    /// termux-x11 fallback.
+    pub fn ensure_wayland_with(
+        session: &SessionInfo,
+        backend: X11Backend,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<Self> {
+        if let Some(display) = live_display(session) {
+            log(&format!(
+                "using live X11 display {display} for the Wayland session"
+            ));
+            return Ok(Self {
+                child: None,
+                display,
+                label: "Xwayland",
+            });
+        }
+
+        if which("Xwayland").is_some() {
+            match start_xwayland(&session.runtime_dir, log) {
+                Ok(guard) => return Ok(guard),
+                Err(error) => log(&format!(
+                    "Xwayland unavailable: {error}; falling back to {}",
+                    selected_backend(backend).as_str()
+                )),
+            }
+        } else {
+            log(&format!(
+                "Xwayland is not on PATH; falling back to {}",
+                selected_backend(backend).as_str()
+            ));
+        }
+
+        let fallback_available = backend != X11Backend::Auto || !installed_backends().is_empty();
+        if fallback_available {
+            return Self::ensure_with(&session.runtime_dir, ":0", backend, log);
+        }
+
+        Err(Error::Launch(
+            "the Wayland session has no usable X11 display, and Wine requires X11. \
+             Install Xwayland or termux-x11 (for example: pkg install xwayland \
+             termux-x11-nightly), and/or install a Remote Hub runner \
+             (tdeck hub install proton-wine)."
+                .to_string(),
+        ))
     }
 
     pub fn display(&self) -> &str {
@@ -101,7 +355,7 @@ impl X11Session {
 
     fn terminate(&mut self, log: &mut dyn FnMut(&str)) {
         if let Some(mut child) = self.child.take() {
-            log("stopping termux-x11");
+            log(&format!("stopping {}", self.label));
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -117,41 +371,264 @@ impl Drop for X11Session {
     }
 }
 
+/// Adopt a live X11 socket named by the session or the live environment.
+fn live_display(session: &SessionInfo) -> Option<String> {
+    let candidates = [session.display.clone(), std::env::var("DISPLAY").ok()];
+    for display in candidates.into_iter().flatten() {
+        if display.trim().is_empty() {
+            continue;
+        }
+        if x11_display_alive(&session.runtime_dir, &display) {
+            return Some(display);
+        }
+    }
+    None
+}
+
+/// Start Xwayland on the first free display and return an owned guard.
+fn start_xwayland(runtime_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<X11Session> {
+    let mut number = 1u32;
+    while x11_display_alive(runtime_dir, &format!(":{number}")) {
+        number += 1;
+        if number > 99 {
+            return Err(Error::Launch(
+                "no free X11 display for Xwayland".to_string(),
+            ));
+        }
+    }
+    let display = format!(":{number}");
+
+    log(&format!(
+        "starting Xwayland {display} -rootless -ac -nolisten tcp"
+    ));
+    let mut child = Command::new("Xwayland")
+        .arg(&display)
+        .args(["-rootless", "-ac", "-nolisten", "tcp"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::Launch(format!("cannot start Xwayland: {e}")))?;
+
+    // Wait for the socket even if the child exits immediately; Xwayland can
+    // fork or trap the parent before the display is ready.
+    if wait_for_x11_display(runtime_dir, &display, START_TIMEOUT) {
+        log(&format!("Xwayland socket ready for {display}"));
+        return Ok(X11Session {
+            child: Some(child),
+            display,
+            label: "Xwayland",
+        });
+    }
+
+    let status = child.try_wait().ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    let hint = match status {
+        Some(status) => format!(", process exited with {status}"),
+        None => String::new(),
+    };
+    Err(Error::Launch(format!(
+        "Xwayland did not create a socket for {display} within {}s{hint}",
+        START_TIMEOUT.as_secs()
+    )))
+}
+
+/// Is any conventional X11 socket for `display` alive?
+fn x11_display_alive(runtime_dir: &Path, display: &str) -> bool {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return false;
+    };
+    let name = format!("X{number}");
+    let candidates = [
+        runtime_dir.join(".X11-unix").join(&name),
+        prefix_dir().join("tmp/.X11-unix").join(&name),
+        PathBuf::from("/tmp/.X11-unix").join(&name),
+    ];
+    candidates.iter().any(|socket| socket_is_alive(socket))
+}
+
+/// Poll the conventional X11 socket locations with the shared 200ms cadence.
+fn wait_for_x11_display(runtime_dir: &Path, display: &str, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if x11_display_alive(runtime_dir, display) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    x11_display_alive(runtime_dir, display)
+}
+
 /// Bring the Termux:X11 activity to the foreground. Best effort: a desktop
 /// session has no Android `am`, and that is fine.
 pub fn focus_android_activity(log: &mut dyn FnMut(&str)) {
-    if !prefix_dir().join("bin/am").is_file() {
+    focus_android_activity_for(X11Backend::TermuxX11, log);
+}
+
+/// Bring the selected client's Android activity to the foreground.
+fn focus_android_activity_for(backend: X11Backend, log: &mut dyn FnMut(&str)) {
+    let prefix = prefix_dir();
+    let am = prefix.join("bin/am");
+    if !am.is_file() {
         return;
     }
+
+    if backend == X11Backend::TermuxX11Extra {
+        if let Some(component) = extra_activity_component(&prefix) {
+            log(&format!("focusing Termux:X11 Extra activity ({component})"));
+            if start_android_activity(&am, &component, log) {
+                return;
+            }
+            log("Termux:X11 Extra activity failed; falling back to Termux:X11");
+        } else {
+            log("Termux:X11 Extra package not found; focusing Termux:X11 activity");
+        }
+    }
+
     log("focusing Termux:X11 activity");
-    match Command::new("am")
-        .args(["start", "-n", X11_ACTIVITY])
+    let _ = start_android_activity(&am, X11_ACTIVITY, log);
+}
+
+fn start_android_activity(am: &Path, component: &str, log: &mut dyn FnMut(&str)) -> bool {
+    match Command::new(am)
+        .args(["start", "-n", component])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
     {
-        Ok(status) if status.success() => {}
-        Ok(status) => log(&format!("am start returned {status}")),
-        Err(err) => log(&format!("am start failed: {err}")),
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            log(&format!("am start returned {status}"));
+            false
+        }
+        Err(err) => {
+            log(&format!("am start failed: {err}"));
+            false
+        }
     }
+}
+
+/// Exact `package/Activity` component for `termux-x11-extra`, when Android can
+/// resolve it.
+fn extra_activity_component(prefix: &Path) -> Option<String> {
+    if let Some(component) = resolve_extra_activity(prefix) {
+        return Some(component);
+    }
+    if extra_package_installed(prefix) {
+        return Some(X11_EXTRA_ACTIVITY.to_string());
+    }
+    None
+}
+
+fn resolve_extra_activity(prefix: &Path) -> Option<String> {
+    let cmd = prefix.join("bin/cmd");
+    if !cmd.is_file() {
+        return None;
+    }
+    let output = Command::new(cmd)
+        .args(["package", "resolve-activity", "--brief", X11_EXTRA_PACKAGE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().rev().find_map(|line| {
+        line.split_whitespace()
+            .find(|token| {
+                token
+                    .strip_prefix(X11_EXTRA_PACKAGE)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(str::to_string)
+    })
+}
+
+fn extra_package_installed(prefix: &Path) -> bool {
+    let pm = prefix.join("bin/pm");
+    if !pm.is_file() {
+        return false;
+    }
+    let output = Command::new(pm)
+        .args(["list", "packages", X11_EXTRA_PACKAGE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let expected = format!("package:{X11_EXTRA_PACKAGE}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.trim() == expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::SessionMode;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn activity_name_is_the_documented_one() {
+        assert_eq!(X11_ACTIVITY, "com.termux.x11/com.termux.x11.MainActivity");
+        assert_eq!(X11_EXTRA_PACKAGE, "com.termux.x11.extra");
         assert_eq!(
-            X11_ACTIVITY,
-            "com.termux.x11/com.termux.x11.MainActivity"
+            X11_EXTRA_ACTIVITY,
+            "com.termux.x11.extra/com.termux.x11.MainActivity"
         );
+    }
+
+    #[test]
+    fn backend_names_and_parsing_are_stable() {
+        assert_eq!(
+            X11Backend::ALL.map(X11Backend::as_str),
+            ["auto", "termux-x11-extra", "termux-x11"]
+        );
+        assert_eq!("AUTO".parse(), Ok(X11Backend::Auto));
+        assert_eq!("termux-x11-extra".parse(), Ok(X11Backend::TermuxX11Extra));
+        assert_eq!("Termux-X11".parse(), Ok(X11Backend::TermuxX11));
+        assert!("system".parse::<X11Backend>().is_err());
+        assert_eq!(X11Backend::default(), X11Backend::Auto);
+        assert_eq!(X11Backend::Auto.command(), None);
+        assert_eq!(
+            X11Backend::TermuxX11Extra.command(),
+            Some("termux-x11-extra")
+        );
+        assert_eq!(X11Backend::TermuxX11.command(), Some("termux-x11"));
     }
 
     #[test]
     fn wait_timeout_is_bounded() {
         assert!(START_TIMEOUT.as_secs() >= 5);
         assert!(START_TIMEOUT.as_secs() <= 60);
+    }
+
+    #[test]
+    fn wayland_adopts_a_live_x11_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join(".X11-unix/X3");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let session = SessionInfo {
+            mode: SessionMode::Wayland,
+            runtime_dir: tmp.path().to_path_buf(),
+            wayland_socket: None,
+            x11_socket: None,
+            display: Some(":3".to_string()),
+        };
+
+        let guard = X11Session::ensure_wayland(&session, &mut |_| {}).unwrap();
+        assert_eq!(guard.display(), ":3");
+        assert!(!guard.owned());
     }
 }

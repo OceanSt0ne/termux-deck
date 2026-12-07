@@ -128,6 +128,28 @@ mod tests {
     }
 
     #[test]
+    fn hub_modal_renders_the_source_catalog() {
+        let _guard = imgui_guard();
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        assert!(state
+            .hub_sources
+            .iter()
+            .any(|source| source.name.eq_ignore_ascii_case("purple-turnip")));
+
+        let mut context = imgui::Context::create();
+        context.fonts().build_rgba32_texture();
+        context.io_mut().display_size = [1280.0, 720.0];
+        state.apply_layout(LayoutPreset::DefaultCockpit);
+        state.open_modal(FormKind::Hub);
+        {
+            let ui = context.frame();
+            draw(&ui, &mut state);
+        }
+        let _draw_data = context.render();
+        assert!(state.modal.is_some(), "hub modal stays open without a click");
+    }
+
+    #[test]
     fn ui_frame_toggles_windows_without_panicking() {
         let _guard = imgui_guard();
         let (_tmp, mut state) = state_with_games(&["demo"]);

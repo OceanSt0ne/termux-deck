@@ -213,6 +213,30 @@ pub fn load_hub(paths: &DeckPaths) -> HubConfig {
     }
 }
 
+/// Built-in sources plus any custom `hub.toml` entries that are not already
+/// covered by a builtin.
+///
+/// An entry is considered a duplicate when its `name` matches a builtin
+/// case-insensitively, or when both entries name the same repository
+/// (case-insensitively). Builtin order is preserved and custom entries are
+/// appended after it.
+pub fn available_sources(paths: &DeckPaths) -> Vec<HubSource> {
+    let mut sources = builtin_sources();
+    for source in load_hub(paths).sources {
+        let duplicate = sources.iter().any(|existing| {
+            existing.name.eq_ignore_ascii_case(&source.name)
+                || match (&existing.repo, &source.repo) {
+                    (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                    _ => false,
+                }
+        });
+        if !duplicate {
+            sources.push(source);
+        }
+    }
+    sources
+}
+
 /// Write the catalogue atomically.
 pub fn save_hub(paths: &DeckPaths, config: &HubConfig) -> Result<PathBuf> {
     paths.ensure_layout()?;
@@ -1320,6 +1344,31 @@ mod tests {
                 sources: builtin_sources()
             }
         );
+    }
+
+    #[test]
+    fn available_sources_keeps_builtins_and_appends_custom_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let custom = HubSource {
+            name: "my-runner".to_string(),
+            kind: HubKind::Runner,
+            repo: Some("me/my-runner".to_string()),
+            url: None,
+            asset: Some("arm64".to_string()),
+            description: Some("custom".to_string()),
+        };
+        let config = HubConfig {
+            // A builtin copy (same name and repo) must not be appended twice.
+            sources: vec![builtin_sources()[0].clone(), custom.clone()],
+        };
+        save_hub(&paths, &config).unwrap();
+
+        let sources = available_sources(&paths);
+        let builtins = builtin_sources();
+        assert_eq!(sources.len(), builtins.len() + 1);
+        assert_eq!(&sources[..builtins.len()], builtins.as_slice());
+        assert_eq!(sources.last(), Some(&custom));
     }
 
     #[test]

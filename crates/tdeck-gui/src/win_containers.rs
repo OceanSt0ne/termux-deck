@@ -5,10 +5,10 @@ use imgui::{Condition, StyleColor, Ui, WindowFlags};
 use crate::state::{FormKind, GuiState};
 use crate::theme;
 use tdeck_core::tweaks::{ENGINE_PRESETS, RESOLUTIONS, WINDOWS_VERSIONS};
-use tdeck_core::{ContainerDefaults, ContainerTool, PerfPreset};
+use tdeck_core::{ContainerDefaults, ContainerTool, PerfPreset, X11Backend};
 
 pub fn draw(ui: &Ui, state: &mut GuiState) {
-    ui.window("Hangar — Containers & Overrides")
+    ui.window("Hangar - Containers & Overrides")
         .position([16.0, 70.0], Condition::FirstUseEver)
         .size([820.0, 760.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -101,14 +101,14 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
                     .unwrap_or_else(|| "1280x720".to_string());
                 let status = state.container_status(index);
                 let (status_label, status_color) = if status.running {
-                    (format!("RUNNING · {} proc", status.processes), theme::OK)
+                    (format!("RUNNING | {} proc", status.processes), theme::OK)
                 } else {
                     ("stopped".to_string(), theme::MUTED)
                 };
 
                 let label = format!(
-                    "{} {name} · {arch} · {game_count} games · {version}##container{index}",
-                    if selected { "▶" } else { " " }
+                    "{} {name} | {arch} | {game_count} games | {version}##container{index}",
+                    if selected { ">" } else { " " }
                 );
                 if ui.selectable_config(&label).selected(selected).build() {
                     state.select_container(index);
@@ -117,7 +117,7 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
                 ui.same_line();
                 ui.text_colored(
                     theme::MUTED,
-                    format!("driver {driver} · dxvk {dxvk} · {resolution}"),
+                    format!("driver {driver} | dxvk {dxvk} | {resolution}"),
                 );
             }
         });
@@ -150,8 +150,14 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
             }
         }
     }
-    if state.task_busy {
+    if state.task_failed {
+        ui.text_colored(theme::DANGER, &state.status);
+    } else if state.task_busy {
+        ui.text_colored(theme::WARN, &state.status);
+        ui.same_line();
         ui.text_disabled(&state.task_label);
+    } else {
+        ui.text_disabled(&state.status);
     }
 }
 
@@ -164,16 +170,69 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
 
     let defaults: ContainerDefaults = state.selected_container_defaults().unwrap_or_default();
 
+    let mut runner_names: Vec<String> = Vec::with_capacity(state.runners.len() + 2);
+    runner_names.push("system".to_string());
+    for (name, _, _) in &state.runners {
+        if !runner_names.iter().any(|existing| existing == name) {
+            runner_names.push(name.clone());
+        }
+    }
+    if tdeck_core::runners::which("proton").is_some()
+        && !runner_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("proton"))
+    {
+        runner_names.push("proton".to_string());
+    }
+    let current_runner = state.launch_options.runner.as_deref().unwrap_or("system");
+    let mut runner_index = runner_names
+        .iter()
+        .position(|name| name == current_runner)
+        .unwrap_or(0);
+    if runner_index >= runner_names.len() {
+        runner_index = 0;
+    }
+    ui.text_disabled("Runner");
+    ui.same_line();
+    ui.set_next_item_width(220.0);
+    if ui.combo_simple_string("##default-runner", &mut runner_index, &runner_names) {
+        if let Some(name) = runner_names.get(runner_index) {
+            state.launch_options.runner = Some(name.clone());
+        }
+    }
+
+    let x11_labels = ["Auto", "termux-x11-extra", "termux-x11"];
+    let current_x11 = state
+        .launch_options
+        .x11_backend
+        .unwrap_or(X11Backend::Auto);
+    let mut x11_index = X11Backend::ALL
+        .iter()
+        .position(|backend| *backend == current_x11)
+        .unwrap_or(0);
+    if x11_index >= x11_labels.len() {
+        x11_index = 0;
+    }
+    ui.text_disabled("X11 Client");
+    ui.same_line();
+    ui.set_next_item_width(220.0);
+    if ui.combo_simple_string("##default-x11-backend", &mut x11_index, &x11_labels) {
+        if let Some(backend) = X11Backend::ALL.get(x11_index) {
+            state.launch_options.x11_backend = Some(*backend);
+        }
+    }
+
     let mut driver_names: Vec<String> = Vec::with_capacity(state.drivers.len() + 1);
     driver_names.push("system".to_string());
     driver_names.extend(state.drivers.iter().map(|driver| driver.name.clone()));
-    let current_driver = defaults
+    let current_driver = state
+        .launch_options
         .driver
-        .clone()
-        .unwrap_or_else(|| "system".to_string());
+        .as_deref()
+        .unwrap_or("system");
     let mut driver_index = driver_names
         .iter()
-        .position(|name| name == &current_driver)
+        .position(|name| name == current_driver)
         .unwrap_or(0);
     if driver_index >= driver_names.len() {
         driver_index = 0;
@@ -181,7 +240,11 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
     ui.text_disabled("Driver");
     ui.same_line();
     ui.set_next_item_width(220.0);
-    ui.combo_simple_string("##default-driver", &mut driver_index, &driver_names);
+    if ui.combo_simple_string("##default-driver", &mut driver_index, &driver_names) {
+        if let Some(name) = driver_names.get(driver_index) {
+            state.launch_options.driver = Some(name.clone());
+        }
+    }
 
     let mut dxvk_names: Vec<String> = Vec::with_capacity(state.dxvk_profiles.len() + 1);
     dxvk_names.push("none".to_string());
@@ -191,10 +254,10 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
             .iter()
             .map(|profile| profile.name.clone()),
     );
-    let current_dxvk = defaults.dxvk.clone().unwrap_or_else(|| "none".to_string());
+    let current_dxvk = state.launch_options.dxvk.as_deref().unwrap_or("none");
     let mut dxvk_index = dxvk_names
         .iter()
-        .position(|name| name == &current_dxvk)
+        .position(|name| name == current_dxvk)
         .unwrap_or(0);
     if dxvk_index >= dxvk_names.len() {
         dxvk_index = 0;
@@ -202,9 +265,17 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
     ui.text_disabled("DXVK");
     ui.same_line();
     ui.set_next_item_width(220.0);
-    ui.combo_simple_string("##default-dxvk", &mut dxvk_index, &dxvk_names);
+    if ui.combo_simple_string("##default-dxvk", &mut dxvk_index, &dxvk_names) {
+        if let Some(name) = dxvk_names.get(dxvk_index) {
+            state.launch_options.dxvk = Some(name.clone());
+        }
+    }
 
-    let current_resolution = defaults.resolution.as_deref().unwrap_or("1280x720");
+    let current_resolution = state
+        .launch_options
+        .resolution
+        .as_deref()
+        .unwrap_or("1280x720");
     let mut resolution_index = RESOLUTIONS
         .iter()
         .position(|resolution| *resolution == current_resolution)
@@ -215,7 +286,11 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
     ui.text_disabled("Resolution");
     ui.same_line();
     ui.set_next_item_width(220.0);
-    ui.combo_simple_string("##default-resolution", &mut resolution_index, RESOLUTIONS);
+    if ui.combo_simple_string("##default-resolution", &mut resolution_index, RESOLUTIONS) {
+        if let Some(name) = RESOLUTIONS.get(resolution_index) {
+            state.launch_options.resolution = Some((*name).to_string());
+        }
+    }
 
     let preset_labels: Vec<&str> = ENGINE_PRESETS
         .iter()
@@ -235,19 +310,21 @@ fn draw_defaults(ui: &Ui, state: &mut GuiState) {
     ui.combo_simple_string("##default-preset", &mut preset_index, &preset_labels);
 
     if ui.button("Save Defaults") {
-        let driver = driver_names
-            .get(driver_index)
-            .filter(|name| name.as_str() != "system")
-            .cloned();
-        let dxvk = dxvk_names
-            .get(dxvk_index)
-            .filter(|name| name.as_str() != "none")
-            .cloned();
-        let resolution = RESOLUTIONS
-            .get(resolution_index)
-            .map(|value| value.to_string());
+        let driver = state
+            .launch_options
+            .driver
+            .clone()
+            .filter(|name| !name.eq_ignore_ascii_case("system"));
+        let dxvk = state
+            .launch_options
+            .dxvk
+            .clone()
+            .filter(|name| !name.eq_ignore_ascii_case("none") && !name.eq_ignore_ascii_case("off"));
+        let resolution = state.launch_options.resolution.clone();
         let preset = ENGINE_PRESETS.get(preset_index).copied();
-        state.save_container_defaults(driver, dxvk, resolution, preset);
+        let runner = state.launch_options.runner.clone();
+        let x11_backend = state.launch_options.x11_backend;
+        state.save_container_defaults(driver, dxvk, resolution, preset, runner, x11_backend);
     }
 }
 
