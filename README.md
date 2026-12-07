@@ -61,9 +61,9 @@ flag.
 
 | Crate | Role |
 |---|---|
-| `tdeck-core` | models, TOML store, tweaks, telemetry, session detection, isolation, launch pipeline |
+| `tdeck-core` | models, TOML store, tweaks, telemetry, `container_runner` for standalone container launches, session detection, isolation, launch pipeline |
 | `tdeck-tui` | `ratatui` + `crossterm` terminal frontend |
-| `tdeck-gui` | cockpit frontend: `imgui-rs` over SDL2 + GLES; `theme`, `topbar` and five windows in the `win_*` modules |
+| `tdeck-gui` | cockpit frontend: `imgui-rs` over SDL2 + GLES; `theme`, `topbar` and five windows in the `win_*` modules, with `win_containers` for the Hangar window |
 | `tdeck-cli` | the `tdeck` binary, subcommands and frontend auto-selection |
 
 `crates/tdeck-cli` defaults to `default = ["sdl2"]`, so a plain
@@ -193,22 +193,36 @@ Deck **Remote Hub**.
 
 The `imgui` frontend is a Lazarus-style cockpit: five independent floating
 windows on a deep tactical desktop, each movable and collapsible. The fixed top
-bar toggles every window and also carries the session indicator, live telemetry
-chips and `KILL ALL WINE`.
+bar is a Lazarus Component Palette with `[1] Games`, `[2] Containers`,
+`[3] Mod Menu`, `[4] Engine` and `[5] Telemetry`; it toggles every window and
+also carries the session indicator, live telemetry chips and `KILL ALL WINE`.
 
 | Window | Contents |
 |---|---|
 | **Flight Deck** | library, search, game details, add/edit/delete, launch and perf preset |
 | **Mod Menu** | drivers, Turnip/Mesa flags, DXVK/VKD3D and display settings |
 | **Engine Room** | Box64/FEX dynarec and Wine/Proton tuning; presets are labelled Stability / Balanced / Performance / Mobox Extreme / Unity Fix / Custom |
-| **Hangar** | containers, Windows version, drive maps, DLL overrides and `[env]` |
+| **Containers & Overrides** | searchable container cards, launch tools, clone/delete, Windows version, drive maps, DLL overrides and `[env]` |
 | **Avionics Telemetry** | filtered live log, RAM, CPU, KGSL GPU, uptime and Wine/box64 process counts |
 
-The top bar has three layout presets: `Default Cockpit`, `Tuning Mode` and
-`Minimal`. `F5` launches the selected game. Modal forms cover **Add Game**,
-**New Container**, **Auto-Scan/Import**, **Download from GitHub/URL** and
-**Edit**. The theme is a deep tactical desktop (`#0B0E14`), `#121721` panels,
-cyan `#00E5FF` accent and amber `#FFB300` warnings.
+The top bar has three layout presets: `Default Cockpit`, `Containers Focus` and
+`Full Tuning`. `F5` launches the selected game.
+
+The Hangar window is now **Containers & Overrides**: searchable container cards
+show arch, game count, status (`RUNNING` with a process count, or `stopped`),
+Windows version and the default driver, DXVK, resolution and preset. Visible
+actions are **Launch Desktop** (`explorer /desktop=TermuxDeck,<resolution>`),
+**File Manager** (`winefile`), **WineCfg**, **Regedit**, **Kill Prefix**
+(`wineserver -k` scoped by `WINEPREFIX`), **+ New Container**, clone and delete.
+
+Each container stores its launch defaults in `.tdeck-container.toml`: default
+driver, DXVK build, resolution and Box64 perf preset. They are used for direct
+launches with no game profile, so a container can be launched without any `.exe`.
+
+Modal forms cover **Add Game**, **New Container**, **Auto-Scan/Import**,
+**Download from GitHub/URL** and **Edit**. The theme is a deep tactical desktop
+(`#0B0E14`), `#121721` panels, cyan `#00E5FF` accent and amber `#FFB300`
+warnings.
 
 A real window needs a live Wayland or X11 session; `--gui` is refused in a
 headless session. The default build includes SDL2. For a TUI-only fallback,
@@ -247,7 +261,9 @@ selecting Windows 10, 11, 7 or XP updates `system.reg`. `C:` is the prefix,
 while `D:` → `/sdcard/Download` and `E:` → `/sdcard/Games` are auto-mapped for a
 new container only when those targets exist; any drive can be remapped.
 Containers can be cloned, and DLL overrides plus custom `[env]` entries are
-editable from the Hangar.
+editable from the Hangar. Per-container defaults are stored in each container's
+`.tdeck-container.toml`, separately from a game's `[tweaks]`; a direct container
+launch takes the driver, DXVK, resolution and Box64 preset from that metadata.
 
 ## Game profiles
 
@@ -373,9 +389,10 @@ Cockpit actions:
 
 | Input | Action |
 |---|---|
-| top-bar window buttons | show or hide Flight Deck, Mod Menu, Engine Room, Hangar, Avionics Telemetry |
-| layout combo | apply `Default Cockpit`, `Tuning Mode` or `Minimal` |
+| `[1]`..`[5]` top-bar buttons | toggle Flight Deck, Containers & Overrides, Mod Menu, Engine Room and Avionics Telemetry |
+| layout combo | apply `Default Cockpit`, `Containers Focus` or `Full Tuning` |
 | `F5` / Flight Deck **Launch** | launch the selected game |
+| **Launch Desktop** / **File Manager** / **WineCfg** / **Regedit** / **Kill Prefix** | visible buttons in Containers & Overrides; open the container desktop or tool, or stop that prefix |
 | `KILL ALL WINE` | stop `wineserver` and stray Wine processes |
 | modal **OK** / **Cancel** | submit or close the form; `Esc` also closes |
 | window title bar / collapse arrow | move or collapse that window |
@@ -518,6 +535,16 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 * **D: or E: is missing** — Android drives are auto-mapped when a container is
   created and only if `/sdcard/Download` or `/sdcard/Games` exists; add the map
   in the Hangar otherwise.
+* **Direct container launch does nothing** — **Launch Desktop** and the tool
+  buttons need a graphical session and a working Wine runner; `tdeck doctor`
+  shows what is detected.
+* **A fresh container has no games or custom registry** — new containers start
+  with no game profiles and no registry customization.
+* **`Kill Prefix` leaves another prefix running** — expected: it runs
+  `wineserver -k` only for that container's `WINEPREFIX`.
+* **Container defaults are not what you picked** — with no default driver the
+  container uses `system`, no default DXVK means off, the default resolution is
+  `1280x720` and the default preset is `Balanced`.
 * **Telemetry shows `n/a` or zero** — `/proc` and `/sys` reads are best effort,
   and some kernels omit those files.
 * **Profile errors** — `tdeck list` and `tdeck doctor` print the file and the
