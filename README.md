@@ -27,7 +27,7 @@ only.
 Two frontends share the same `tdeck-core` launch pipeline:
 
 * a `ratatui` terminal UI for plain Termux sessions;
-* a native `imgui` window for live Wayland or X11 sessions.
+* an `imgui` cockpit for live Wayland or X11 sessions.
 
 The binary picks the right one automatically, or you can force either with a
 flag.
@@ -49,20 +49,30 @@ flag.
 * **Clean environment.** The child process starts from an explicit whitelist,
   not from the whole Termux environment. Per-game `[env]` values have the final
   say.
+* **Cockpit control.** Five floating windows — Flight Deck, Mod Menu, Engine
+  Room, Hangar and Avionics Telemetry — share one fixed top bar with layout
+  presets, live telemetry and `KILL ALL WINE`. The TUI remains for headless
+  sessions.
+* **Per-game tuning.** A typed `[tweaks]` table covers Turnip/Mesa,
+  DXVK/VKD3D, Box64 and Wine. Named presets write the same variables the cockpit
+  edits; `[env]` still has the final word.
 
 ## Architecture
 
 | Crate | Role |
 |---|---|
-| `tdeck-core` | models, TOML store, session detection, isolation, launch pipeline |
+| `tdeck-core` | models, TOML store, tweaks, telemetry, session detection, isolation, launch pipeline |
 | `tdeck-tui` | `ratatui` + `crossterm` terminal frontend |
-| `tdeck-gui` | `imgui-rs` frontend; the SDL2 + GLES backend is the default |
+| `tdeck-gui` | cockpit frontend: `imgui-rs` over SDL2 + GLES; `theme`, `topbar` and five windows in the `win_*` modules |
 | `tdeck-cli` | the `tdeck` binary, subcommands and frontend auto-selection |
 
 `crates/tdeck-cli` defaults to `default = ["sdl2"]`, so a plain
-`cargo build --release` includes both the TUI and the native GUI. Build with
+`cargo build --release` includes both the TUI and the cockpit. Build with
 `--no-default-features` for a TUI-only binary; SDL2 is still required for the
 default build.
+
+The cockpit needs no new crates. Telemetry reads `/proc` and `/sys` directly,
+needs no root, and degrades to empty fields when a kernel omits a file.
 
 ## Requirements
 
@@ -84,6 +94,9 @@ pkg install curl tar unzip zstd xz binutils   # discovery / Remote Hub helpers
 
 Box64 or FEX-Emu are optional CPU translators. Install them yourself and put the
 build under `runners/` (see [Runners](#runners)).
+
+Tweaks and the cockpit need no new packages. Telemetry is best effort: it reads
+`/proc` and `/sys` without root, and some kernels omit parts of it.
 
 ## Install
 
@@ -139,8 +152,7 @@ driver directories with `lib/libvulkan_*.so`, runner directories with
 `.tzst`, `.tar.xz`, `.txz`, `.tar.gz`, `.tgz`, `.zip` and `.deb` form are
 extracted into `cache/` and then imported. Discovery is idempotent, local-only,
 and skips hidden directories, `.git`, `target`, `node_modules` and its own data
-root. Entry points: TUI `i`; GUI **Drivers & Runners** → **Auto-Scan** /
-**Import Path**.
+root. Entry points: TUI `i`; cockpit Flight Deck **Import / Scan**.
 
 ## Remote Hub
 
@@ -174,47 +186,151 @@ URL. For GitHub, TermuxDeck queries the latest release through the API and score
 assets, preferring archives and `kind`/`android`/`aarch64`/`arm64` keywords. It
 downloads with `curl`, extracts the archive and imports the result. Custom
 entries use `[[sources]]` with kind `driver`, `runner` or `dxvk`. The network is
-touched only when you invoke a download. Entry points: TUI `m`; GUI **Remote
-Hub** tab.
+touched only when you invoke a download. Entry points: TUI `m`; cockpit Flight
+Deck **Remote Hub**.
+
+## Cockpit GUI
+
+The `imgui` frontend is a Lazarus-style cockpit: five independent floating
+windows on a deep tactical desktop, each movable and collapsible. The fixed top
+bar toggles every window and also carries the session indicator, live telemetry
+chips and `KILL ALL WINE`.
+
+| Window | Contents |
+|---|---|
+| **Flight Deck** | library, search, game details, add/edit/delete, launch and perf preset |
+| **Mod Menu** | drivers, Turnip/Mesa flags, DXVK/VKD3D and display settings |
+| **Engine Room** | Box64/FEX dynarec and Wine/Proton tuning; presets are labelled Stability / Balanced / Performance / Mobox Extreme / Unity Fix / Custom |
+| **Hangar** | containers, Windows version, drive maps, DLL overrides and `[env]` |
+| **Avionics Telemetry** | filtered live log, RAM, CPU, KGSL GPU, uptime and Wine/box64 process counts |
+
+The top bar has three layout presets: `Default Cockpit`, `Tuning Mode` and
+`Minimal`. `F5` launches the selected game. Modal forms cover **Add Game**,
+**New Container**, **Auto-Scan/Import**, **Download from GitHub/URL** and
+**Edit**. The theme is a deep tactical desktop (`#0B0E14`), `#121721` panels,
+cyan `#00E5FF` accent and amber `#FFB300` warnings.
+
+A real window needs a live Wayland or X11 session; `--gui` is refused in a
+headless session. The default build includes SDL2. For a TUI-only fallback,
+build with `--no-default-features`.
+
+## Tweaks and presets
+
+Every profile may carry a `[tweaks]` table. It is backward compatible: the
+field uses `#[serde(default)]`, and a default table is omitted when the profile
+is written, so older files load unchanged.
+
+* **Graphics:** `tu_debug`, `wsi_present_mode`, `mesa_no_error`,
+  `gl_version_override`, `glsl_version_override`, `dxvk_hud`, `dxvk_async`,
+  `dxvk_state_cache`, `dxvk_frame_rate`, `vkd3d_config`, `dpi`,
+  `offscreen_mode`, `video_memory_mb`, `mouse_warp`.
+* **Box64:** `bigblock`, `strongmem`, `safeflags`, `fastnan`, `fastround`,
+  `x87double`, `wait`, `callret`, `aligned_atomics`, `log`, `nobanner`,
+  `showsegv`.
+* **Wine:** `esync`, `fsync`, `large_address_aware`, `staging_shared_memory`,
+  `cpu_topology`, `audio_backend`, `pulse_latency_ms`.
+* **Profile:** `dll_overrides`, `services_mode` (`full` or `essential`) and
+  `perf_preset`.
+
+Presets are **Battery**, **Balanced**, **Overdrive**, **Mobox Extreme**,
+**Unity Fix** and **Custom**. The Engine Room labels Battery as *Stability* and
+Overdrive as *Performance*. The generated environment includes `TU_DEBUG`,
+`MESA_*`, `DXVK_*`, `VKD3D_CONFIG`, `WINE_DPI`, `WINE_OFFSCREEN_MODE`,
+`WINE_VIDEO_MEMORY_MB`, `WINE_MOUSE_WARP`, `BOX64_*`,
+`WINEESYNC`/`WINEFSYNC`/`WINE_LARGE_ADDRESS_AWARE`/`STAGING_SHARED_MEMORY`,
+`WINE_CPU_TOPOLOGY`, `WINE_AUDIO_DRIVER`, `PULSE_LATENCY_MSEC` and
+`WINEDLLOVERRIDES`. It is applied after the driver and DXVK variables and before
+`[env]`, so `[env]` still wins.
+
+Container services `essential` disables `plugplay`, `spooler` and `wuauserv`;
+selecting Windows 10, 11, 7 or XP updates `system.reg`. `C:` is the prefix,
+while `D:` → `/sdcard/Download` and `E:` → `/sdcard/Games` are auto-mapped for a
+new container only when those targets exist; any drive can be remapped.
+Containers can be cloned, and DLL overrides plus custom `[env]` entries are
+editable from the Hangar.
 
 ## Game profiles
 
-Each game is one TOML file: `games/<id>.toml`. The schema is flat, with an
-optional `[env]` table at the end. A complete example:
+Each game is one TOML file: `games/<id>.toml`. The schema is flat, with
+optional `[tweaks]` and `[env]` tables at the end. A complete example:
 
 ```toml
-id = "witcher3"                       # optional; defaults to the file name
+id = "witcher3"
 title = "The Witcher 3"
 executable = "C:/Games/Witcher3/bin/x64/witcher3.exe"
 args = ["-skipIntro"]
 
-container = "witcher"                 # directory under containers/
-driver = "system"                     # "system" (host Vulkan) or a drivers/ entry
-dxvk = "2.5.3"                        # optional; directory under dxvk/
-resolution = "1280x720"               # used for the headless virtual desktop
-runner = "wine"                       # "wine" / "system", or a runners/ entry
-arch = "win64"                        # "win64" or "win32"
+container = "witcher"
+driver = "system"
+dxvk = "2.5.3"
+resolution = "1280x720"
+runner = "wine"
+arch = "win64"
 working_dir = "C:/Games/Witcher3/bin/x64"
 description = "DX12 build with DXVK 2.5.3"
 
+[tweaks]
+perf_preset = "balanced"
+services_mode = "full"
+
+[tweaks.graphics]
+tu_debug = ["noconform", "gmem"]
+wsi_present_mode = "mailbox"
+mesa_no_error = true
+dxvk_hud = ["fps", "gpuload"]
+dxvk_frame_rate = 60
+
+[tweaks.box64]
+bigblock = 2
+strongmem = 1
+safeflags = 1
+fastnan = true
+fastround = true
+
+[tweaks.wine]
+esync = true
+fsync = true
+large_address_aware = true
+cpu_topology = "4:4,5,6,7"
+
+[[tweaks.dll_overrides]]
+dll = "d3d11"
+mode = "n,b"
+
 [env]
-BOX64_DYNAREC_BIGBLOCK = "1"
-MESA_VK_WSI_PRESENT_MODE = "mailbox"
 WINEDEBUG = "-all"
 ```
 
-`title` and `executable` are required. `id` defaults to the file name;
-`container` defaults to `default`; `arch` defaults to `win64`. `driver` is
-`system` or a directory under `drivers/`; `dxvk` is optional. `[env]` has final
-precedence over every other source of environment variables.
+`title` and `executable` are required. Field reference:
+
+| Key | Required | Default | Meaning |
+|---|---|---|---|
+| `id` | no | file name | profile id: letters, digits, `.`, `-`, `_` |
+| `title` | yes | — | display name |
+| `executable` | yes | — | absolute path, `C:/...`, or a path inside the container's `drive_c` |
+| `args` | no | `[]` | extra game arguments |
+| `container` | no | `default` | Wine container name |
+| `driver` | yes | — | `system` or a directory under `drivers/` |
+| `dxvk` | no | none | optional release under `dxvk/`; omitted leaves the prefix untouched |
+| `resolution` | no | `1280x720` | `WIDTHxHEIGHT` for the headless virtual desktop |
+| `runner` | no | `wine` | `wine`, `system`, or a directory under `runners/` |
+| `arch` | no | `win64` | `win64` or `win32` |
+| `working_dir` | no | executable directory | process working directory |
+| `description` | no | none | free-form note for the interface |
+| `[env]` | no | empty | game-only variables; override everything else |
+| `[tweaks]` | no | default | per-game tuning; see [Tweaks and presets](#tweaks-and-presets) |
+
+`id` defaults to the file name, `container` to `default` and `arch` to `win64`.
+`[env]` has final precedence over every other source of environment variables;
+`[tweaks]` is optional and is omitted from the file when it equals the default.
 
 ## Command line
 
 | Command | What it does |
 |---|---|
-| `tdeck` | open the TUI outside a display session, the native window inside Wayland/X11 |
+| `tdeck` | open the TUI outside a display session, the cockpit inside Wayland/X11 |
 | `tdeck --tui` | force the terminal interface |
-| `tdeck --gui` | force the native window; errors if no live Wayland/X11 session |
+| `tdeck --gui` | force the cockpit window; errors if no live Wayland/X11 session |
 | `tdeck --root DIR` | use an explicit data root for this run |
 | `tdeck run <game-id>` | launch one profile and forward its output |
 | `tdeck init [--sample]` | create the layout, `default` container and optional example |
@@ -229,7 +345,7 @@ conflict on purpose. The data root can also be set with `TERMUX_DECK_HOME`.
 ## Frontends and keys
 
 The TUI is always available. In a live Wayland or X11 session `tdeck` opens the
-native window when the SDL2 backend was compiled in, and falls back to the TUI
+cockpit when the SDL2 backend was compiled in, and falls back to the TUI
 otherwise (with a build hint). In a plain headless Termux session it always
 opens the TUI.
 
@@ -253,13 +369,19 @@ Terminal keys:
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
 between fields, `Enter` submits, and `Backspace` or typing edits the value.
 
-The native window has the tabs **Library**, **Containers**, **Drivers &
-Runners** and **Remote Hub**, with modal windows for Add Game, New Container,
-Auto-Scan/Import, Download from GitHub/URL and Edit `[env]`. `F5` or **Launch**
-starts the selected game, and a log panel shows live output. Both frontends can
-create and delete containers and save or delete game profiles. The window uses
-the full client area, has no title bar, and does not persist layout to
-`imgui.ini`.
+Cockpit actions:
+
+| Input | Action |
+|---|---|
+| top-bar window buttons | show or hide Flight Deck, Mod Menu, Engine Room, Hangar, Avionics Telemetry |
+| layout combo | apply `Default Cockpit`, `Tuning Mode` or `Minimal` |
+| `F5` / Flight Deck **Launch** | launch the selected game |
+| `KILL ALL WINE` | stop `wineserver` and stray Wine processes |
+| modal **OK** / **Cancel** | submit or close the form; `Esc` also closes |
+| window title bar / collapse arrow | move or collapse that window |
+
+Both frontends can create and delete containers and save or delete game
+profiles. The cockpit does not persist its layout to `imgui.ini`.
 
 ## Sessions and headless mode
 
@@ -344,7 +466,8 @@ locale, `TERM`, `TMPDIR`/`TEMP`/`TMP`, `USER`, `LOGNAME`, `SHELL`,
 1. `WINEPREFIX`, `WINEARCH`, display variables for the detected session;
 2. the driver's `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` / `LD_LIBRARY_PATH`;
 3. `WINEDLLOVERRIDES` when DXVK is selected;
-4. the profile's `[env]` block, which overrides everything above.
+4. the variables generated by the profile's `[tweaks]` table;
+5. the profile's `[env]` block, which overrides everything above.
 
 Variable names must be ASCII letters, digits, `_` or `.`.
 
@@ -370,14 +493,16 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 * **`native GUI not compiled in`** — rebuild with the defaults
   (`cargo build --release`). If you built with `--no-default-features`, that is
   expected; use `--tui` or rebuild with SDL2.
+* **`--gui` refused in a headless session** — by design; the cockpit needs a
+  live Wayland or X11 socket. Use `--tui` or start a display session.
 * **`driver '<name>' not found`** — import it with `tdeck import-driver`, or set
   `driver = "system"` to use the host Vulkan stack. `tdeck list` reports the
   components of every profile.
 * **Remote Hub download fails** — install `curl`, `tar`, `unzip`, `zstd`, `xz`
   and `binutils`; check the network and the entries in `hub.toml`.
 * **Discovery finds nothing** — check the scan roots, place an unpacked driver
-  containing `lib/libvulkan_*.so`, or use **Import Path** in the GUI. In the TUI
-  press `i`.
+  containing `lib/libvulkan_*.so`, or use **Import / Scan** in the cockpit
+  Flight Deck. In the TUI press `i`.
 * **`wine` not found** — install Wine (`pkg install wine`) or place a build in
   `runners/<name>/` and set `runner` to that name. `tdeck doctor` lists what it
   can see.
@@ -386,6 +511,15 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 * **Black window or a crash inside Wine** — try another driver, a smaller
   `resolution`, or set `WINEDEBUG=+d3d` in `[env]`. Force the session with
   `TERMUX_DECK_SESSION` to isolate detection problems.
+* **Tweaks look ignored** — the profile's `[env]` block overrides generated
+  tweak variables. Remove the conflicting key or change `[env]`.
+* **Changing services does nothing to a running game** — `services_mode` only
+  affects new launches.
+* **D: or E: is missing** — Android drives are auto-mapped when a container is
+  created and only if `/sdcard/Download` or `/sdcard/Games` exists; add the map
+  in the Hangar otherwise.
+* **Telemetry shows `n/a` or zero** — `/proc` and `/sys` reads are best effort,
+  and some kernels omit those files.
 * **Profile errors** — `tdeck list` and `tdeck doctor` print the file and the
   parse error; they exit with code `2` when any profile is invalid.
 
