@@ -1,4 +1,10 @@
 //! imgui widget tree for TermuxDeck.
+//!
+//! The cockpit is a set of independent floating windows driven by
+//! [`crate::state::WindowVisibility`]. The older tab-based rendering helpers
+//! below are retained for reference but are no longer part of the frame.
+
+#![allow(dead_code)]
 
 use imgui::{Condition, Key, Ui, WindowFlags};
 
@@ -11,54 +17,30 @@ const GOOD: [f32; 4] = [0.45, 0.90, 0.55, 1.0];
 const TEXT: [f32; 4] = [0.90, 0.93, 0.96, 1.0];
 const BAD: [f32; 4] = [1.0, 0.45, 0.40, 1.0];
 
+/// Draw one cockpit frame. Floating windows sit on the tactical desktop; the
+/// fixed top bar is always present and the modal form is drawn last.
 pub fn draw(ui: &Ui, state: &mut GuiState) {
-    let [width, height] = ui.io().display_size;
-    ui.window("TermuxDeck")
-        .position([0.0, 0.0], Condition::Always)
-        .size([width, height], Condition::Always)
-        .title_bar(false)
-        .resizable(false)
-        .movable(false)
-        .flags(WindowFlags::NO_SAVED_SETTINGS)
-        .build(|| {
-            draw_header(ui, state);
-            ui.separator();
-            draw_tabs(ui, state);
-            ui.separator();
+    crate::topbar::draw(ui, state);
 
-            let available = ui.content_region_avail();
-            let log_height = (available[1] * 0.24).clamp(90.0, 180.0);
-            let body_height = (available[1] - log_height - 18.0).max(120.0);
-            let tab = state.tab;
+    if state.windows.library {
+        crate::win_library::draw(ui, state);
+    }
+    if state.windows.modmenu {
+        crate::win_modmenu::draw_graphics(ui, state);
+    }
+    if state.windows.engine_room {
+        crate::win_modmenu::draw_engine(ui, state);
+    }
+    if state.windows.hangar {
+        crate::win_hangar::draw(ui, state);
+    }
+    if state.windows.telemetry {
+        crate::win_telemetry::draw(ui, state);
+    }
 
-            ui.child_window("##body")
-                .size([0.0, body_height])
-                .border(true)
-                .build(|| match tab {
-                    GuiTab::Library => draw_library(ui, state),
-                    GuiTab::Containers => draw_containers(ui, state),
-                    GuiTab::Drivers => draw_drivers(ui, state),
-                    GuiTab::Hub => draw_hub(ui, state),
-                });
-
-            ui.spacing();
-            ui.child_window("##log")
-                .size([0.0, log_height])
-                .border(true)
-                .build(|| draw_log(ui, state));
-
-            ui.separator();
-            let color = if state.task_busy || state.launching {
-                WARN
-            } else if state.status.contains("failed") || state.status.contains("could not") {
-                WARN
-            } else {
-                DIM
-            };
-            ui.text_colored(color, &state.status);
-            ui.same_line();
-            ui.text_disabled("· F5 launch · click a game to select");
-        });
+    if state.modal.is_none() && ui.is_key_pressed(Key::F5) {
+        state.request_launch();
+    }
 
     draw_modal(ui, state);
 }

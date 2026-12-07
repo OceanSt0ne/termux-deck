@@ -4,12 +4,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use tdeck_core::bootstrap::auto_bootstrap;
 use tdeck_core::config::{
     delete_game, game_path, load_games_report, save_game, save_game_profile,
 };
-use tdeck_core::containers::{create_container, delete_container, scan_containers};
+use tdeck_core::containers::{
+    add_drive_map as core_add_drive_map, clone_container, create_container, delete_container,
+    remove_drive_map as core_remove_drive_map, scan_containers, set_services_mode,
+    set_windows_version,
+};
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
@@ -17,8 +22,10 @@ use tdeck_core::hub::{builtin_sources, load_hub, HubClient, HubKind, HubSource};
 use tdeck_core::launch::launch_game;
 use tdeck_core::runners::scan_runners;
 use tdeck_core::session::{detect, SessionInfo};
+use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
-    DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, RunnerKind, WineArch,
+    DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset, Result,
+    RunnerKind, Tweaks, WineArch,
 };
 
 /// Tabs of the native launcher.
@@ -47,6 +54,180 @@ impl GuiTab {
             Self::Drivers => Self::Hub,
             Self::Hub => Self::Library,
         }
+    }
+}
+
+/// Independent cockpit windows the launcher can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    Library,
+    ModMenu,
+    EngineRoom,
+    Hangar,
+    Telemetry,
+}
+
+impl WindowKind {
+    pub const ALL: [WindowKind; 5] = [
+        WindowKind::Library,
+        WindowKind::ModMenu,
+        WindowKind::EngineRoom,
+        WindowKind::Hangar,
+        WindowKind::Telemetry,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Library => "Library",
+            Self::ModMenu => "Mod Menu",
+            Self::EngineRoom => "Engine Room",
+            Self::Hangar => "Hangar",
+            Self::Telemetry => "Telemetry",
+        }
+    }
+}
+
+/// Which cockpit windows are currently visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowVisibility {
+    pub library: bool,
+    pub modmenu: bool,
+    pub engine_room: bool,
+    pub hangar: bool,
+    pub telemetry: bool,
+}
+
+impl Default for WindowVisibility {
+    fn default() -> Self {
+        Self {
+            library: true,
+            modmenu: true,
+            engine_room: true,
+            hangar: true,
+            telemetry: true,
+        }
+    }
+}
+
+impl WindowVisibility {
+    pub fn get(&self, kind: WindowKind) -> bool {
+        match kind {
+            WindowKind::Library => self.library,
+            WindowKind::ModMenu => self.modmenu,
+            WindowKind::EngineRoom => self.engine_room,
+            WindowKind::Hangar => self.hangar,
+            WindowKind::Telemetry => self.telemetry,
+        }
+    }
+
+    pub fn set(&mut self, kind: WindowKind, visible: bool) {
+        match kind {
+            WindowKind::Library => self.library = visible,
+            WindowKind::ModMenu => self.modmenu = visible,
+            WindowKind::EngineRoom => self.engine_room = visible,
+            WindowKind::Hangar => self.hangar = visible,
+            WindowKind::Telemetry => self.telemetry = visible,
+        }
+    }
+
+    pub fn toggle(&mut self, kind: WindowKind) {
+        let visible = self.get(kind);
+        self.set(kind, !visible);
+    }
+}
+
+/// Named cockpit arrangements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutPreset {
+    DefaultCockpit,
+    TuningMode,
+    Minimal,
+}
+
+impl LayoutPreset {
+    pub const ALL: [LayoutPreset; 3] = [
+        LayoutPreset::DefaultCockpit,
+        LayoutPreset::TuningMode,
+        LayoutPreset::Minimal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DefaultCockpit => "Default Cockpit",
+            Self::TuningMode => "Tuning Mode",
+            Self::Minimal => "Minimal",
+        }
+    }
+
+    pub fn visibility(self) -> WindowVisibility {
+        match self {
+            Self::DefaultCockpit => WindowVisibility::default(),
+            Self::TuningMode => WindowVisibility {
+                library: false,
+                modmenu: true,
+                engine_room: true,
+                hangar: true,
+                telemetry: true,
+            },
+            Self::Minimal => WindowVisibility {
+                library: true,
+                modmenu: false,
+                engine_room: false,
+                hangar: false,
+                telemetry: true,
+            },
+        }
+    }
+}
+
+/// Severity filter for the log pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogFilter {
+    pub const ALL: [LogFilter; 4] = [
+        LogFilter::All,
+        LogFilter::Info,
+        LogFilter::Warn,
+        LogFilter::Error,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Info => "Info",
+            Self::Warn => "Warn",
+            Self::Error => "Error",
+        }
+    }
+
+    pub fn matches(self, line: &str) -> bool {
+        let level = log_level(line);
+        match self {
+            Self::All => true,
+            Self::Info => level == Self::Info,
+            Self::Warn => matches!(level, Self::Warn | Self::Error),
+            Self::Error => level == Self::Error,
+        }
+    }
+}
+
+fn log_level(line: &str) -> LogFilter {
+    if line.contains("ERR")
+        || line.contains("error")
+        || line.contains("fail")
+        || line.contains("panic")
+    {
+        LogFilter::Error
+    } else if line.contains("WARN") || line.contains("warn") {
+        LogFilter::Warn
+    } else {
+        LogFilter::Info
     }
 }
 
@@ -129,8 +310,27 @@ pub struct GuiState {
     pub status: String,
     pub errors: Vec<String>,
     pub launching: bool,
+    pub windows: WindowVisibility,
+    pub layout: LayoutPreset,
+    pub search: String,
+    pub tweaks: Tweaks,
+    pub tweaks_dirty: bool,
+    pub telemetry: TelemetrySnapshot,
+    pub log_filter: LogFilter,
+    pub new_container_arch: usize,
+    pub clone_target: String,
+    pub windows_version_index: usize,
+    pub services_essential: bool,
+    pub dll_new_name: String,
+    pub dll_new_mode: usize,
+    pub env_new_key: String,
+    pub env_new_value: String,
+    pub drive_letter: String,
+    pub drive_path: String,
+    pub kill_status: String,
     launch_rx: Option<Receiver<LaunchEvent>>,
     task_rx: Option<Receiver<TaskEvent>>,
+    last_telemetry: Instant,
 }
 
 impl GuiState {
@@ -154,7 +354,7 @@ impl GuiState {
             log.push(format!("profile error in {}: {err}", path.display()));
         }
 
-        Ok(Self {
+        let mut state = Self {
             paths,
             session,
             tab: GuiTab::Library,
@@ -177,13 +377,36 @@ impl GuiState {
                 .map(|(path, err)| format!("{}: {err}", path.display()))
                 .collect(),
             launching: false,
+            windows: WindowVisibility::default(),
+            layout: LayoutPreset::DefaultCockpit,
+            search: String::new(),
+            tweaks: Tweaks::default(),
+            tweaks_dirty: false,
+            telemetry: TelemetrySnapshot::default(),
+            log_filter: LogFilter::All,
+            new_container_arch: 0,
+            clone_target: String::new(),
+            windows_version_index: 0,
+            services_essential: false,
+            dll_new_name: String::new(),
+            dll_new_mode: 0,
+            env_new_key: String::new(),
+            env_new_value: String::new(),
+            drive_letter: String::new(),
+            drive_path: String::new(),
+            kill_status: String::new(),
             launch_rx: None,
             task_rx: None,
-        })
+            last_telemetry: Instant::now(),
+        };
+        state.load_tweaks_for_selected();
+        state.refresh_telemetry();
+        Ok(state)
     }
 
     /// Reload every list that the window displays.
     pub fn refresh(&mut self) {
+        let selected_id = self.games.get(self.selected).map(|game| game.id.clone());
         let (games, errors) = load_games_report(&self.paths.games_dir());
         self.games = games;
         self.errors = errors
@@ -196,16 +419,332 @@ impl GuiState {
         self.runners = scan_runners(&self.paths);
         self.hub_sources = load_hub(&self.paths).sources;
 
-        if self.selected >= self.games.len() {
+        if let Some(id) = selected_id {
+            if let Some(index) = self.games.iter().position(|game| game.id == id) {
+                self.selected = index;
+            } else if self.selected >= self.games.len() {
+                self.selected = self.games.len().saturating_sub(1);
+            }
+        } else if self.selected >= self.games.len() {
             self.selected = self.games.len().saturating_sub(1);
         }
         if self.selected_container >= self.containers.len() {
             self.selected_container = self.containers.len().saturating_sub(1);
         }
+        self.load_tweaks_for_selected();
     }
 
     pub fn selected_game(&self) -> Option<&GameConfig> {
         self.games.get(self.selected)
+    }
+
+    /// Show or hide one cockpit window.
+    pub fn toggle_window(&mut self, kind: WindowKind) {
+        self.windows.toggle(kind);
+    }
+
+    /// Set the visibility of one cockpit window.
+    pub fn set_window(&mut self, kind: WindowKind, visible: bool) {
+        self.windows.set(kind, visible);
+    }
+
+    /// Apply a named arrangement and its window visibility.
+    pub fn apply_layout(&mut self, preset: LayoutPreset) {
+        self.layout = preset;
+        self.windows = preset.visibility();
+    }
+
+    /// Select a game by index and load its tweaks.
+    pub fn select_game(&mut self, index: usize) {
+        if index < self.games.len() {
+            self.selected = index;
+            self.load_tweaks_for_selected();
+        }
+    }
+
+    /// Copy the selected game's tweaks into the editor buffer.
+    pub fn load_tweaks_for_selected(&mut self) {
+        self.tweaks = self
+            .selected_game()
+            .map(|game| game.tweaks.clone())
+            .unwrap_or_default();
+        self.tweaks_dirty = false;
+    }
+
+    /// Persist the tweak editor buffer into the selected game profile.
+    pub fn save_tweaks(&mut self) {
+        let Some(mut game) = self.selected_game().cloned() else {
+            self.status = "no game selected".to_string();
+            return;
+        };
+        let id = game.id.clone();
+        let snapshot = self.tweaks.clone();
+        game.tweaks = snapshot.clone();
+        self.save_profile(game);
+        let persisted = self
+            .games
+            .iter()
+            .find(|game| game.id == id)
+            .map(|game| game.tweaks == snapshot)
+            .unwrap_or(false);
+        if persisted {
+            self.status = format!("tweaks saved to {id}");
+            self.tweaks_dirty = false;
+        }
+    }
+
+    /// Apply a named performance preset and persist it immediately.
+    pub fn apply_perf_preset(&mut self, preset: PerfPreset) {
+        self.tweaks.apply_preset(preset);
+        self.tweaks_dirty = true;
+        self.save_tweaks();
+        let message = format!("preset {} applied", preset.label());
+        self.log(message.clone());
+        self.status = message;
+    }
+
+    /// Ask wineserver (and any stray Wine processes) to stop.
+    pub fn kill_all_wine(&mut self) {
+        let result = std::process::Command::new("wineserver")
+            .arg("-k")
+            .status();
+        let _ = std::process::Command::new("pkill")
+            .arg("-f")
+            .arg("wine")
+            .status();
+        let message = match result {
+            Ok(status) if status.success() => "wineserver stopped".to_string(),
+            Ok(status) => format!("wineserver -k exited with {status}"),
+            Err(err) => format!("wineserver -k failed: {err}"),
+        };
+        self.kill_status = message.clone();
+        self.status = message.clone();
+        self.log(message);
+    }
+
+    /// Clone the highlighted container's prefix into a new container id.
+    pub fn clone_selected_container(&mut self, target: &str) {
+        let target = target.trim();
+        if target.is_empty() {
+            self.status = "enter a target container name".to_string();
+            return;
+        }
+        let Some(source) = self
+            .containers
+            .get(self.selected_container)
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        match clone_container(&self.paths, &source, target) {
+            Ok(info) => {
+                let message = format!("cloned container '{}' to '{}'", source, info.name);
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not clone container '{source}': {err}");
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn set_container_windows_version(&mut self, container: &str, version: &str) {
+        match set_windows_version(&self.paths, container, version) {
+            Ok(()) => {
+                let message = format!("container '{container}' → {version}");
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not set Windows version on '{container}': {err}");
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn set_container_services(&mut self, container: &str, essential: bool) {
+        let mode = if essential { "essential" } else { "full" };
+        match set_services_mode(&self.paths, container, mode) {
+            Ok(()) => {
+                let message = format!("container '{container}' services: {mode}");
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not set services on '{container}': {err}");
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn add_drive_map(&mut self, container: &str, letter: &str, target: &str) {
+        let target = target.trim();
+        if target.is_empty() {
+            self.status = "enter a drive target path".to_string();
+            return;
+        }
+        match core_add_drive_map(&self.paths, container, letter, Path::new(target)) {
+            Ok(()) => {
+                let message = format!("mapped drive {letter}: in '{container}'");
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not map drive {letter}: in '{container}': {err}");
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn remove_drive_map(&mut self, container: &str, letter: &str) {
+        match core_remove_drive_map(&self.paths, container, letter) {
+            Ok(()) => {
+                let message = format!("removed drive {letter}: from '{container}'");
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not remove drive {letter}: from '{container}': {err}");
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
+    }
+
+    /// Add (or replace) one `WINEDLLOVERRIDES` entry and persist it.
+    pub fn add_dll_override(&mut self, dll: &str, mode: &str) {
+        let dll = dll.trim();
+        let mode = mode.trim();
+        let entry = DllOverride {
+            dll: dll.to_string(),
+            mode: mode.to_string(),
+        };
+        if !entry.is_valid() {
+            self.status = format!("invalid DLL override '{dll}={mode}'");
+            self.log(self.status.clone());
+            return;
+        }
+        if let Some(existing) = self
+            .tweaks
+            .dll_overrides
+            .iter_mut()
+            .find(|entry| entry.dll.eq_ignore_ascii_case(dll))
+        {
+            existing.mode = mode.to_string();
+        } else {
+            self.tweaks.dll_overrides.push(entry);
+        }
+        self.tweaks_dirty = true;
+        self.save_tweaks();
+    }
+
+    pub fn remove_dll_override(&mut self, index: usize) {
+        if index >= self.tweaks.dll_overrides.len() {
+            return;
+        }
+        self.tweaks.dll_overrides.remove(index);
+        self.tweaks_dirty = true;
+        self.save_tweaks();
+    }
+
+    /// Add an environment variable to the selected game and persist it.
+    pub fn add_env_var(&mut self, key: &str, value: &str) {
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        {
+            self.status = format!("invalid environment key '{key}'");
+            self.log(self.status.clone());
+            return;
+        }
+        let Some(mut game) = self.selected_game().cloned() else {
+            self.status = "no game selected".to_string();
+            return;
+        };
+        let id = game.id.clone();
+        game.env.insert(key.to_string(), value.to_string());
+        self.save_profile(game);
+        let saved = self
+            .selected_game()
+            .map(|game| game.env.get(key) == Some(&value.to_string()))
+            .unwrap_or(false);
+        if saved {
+            self.status = format!("environment {key} set on {id}");
+        }
+    }
+
+    pub fn remove_env_var(&mut self, key: &str) {
+        let key = key.trim();
+        let Some(mut game) = self.selected_game().cloned() else {
+            self.status = "no game selected".to_string();
+            return;
+        };
+        let id = game.id.clone();
+        if game.env.remove(key).is_none() {
+            return;
+        }
+        self.save_profile(game);
+        self.status = format!("environment {key} removed from {id}");
+    }
+
+    /// Collect a fresh telemetry snapshot and reset the poll throttle.
+    pub fn refresh_telemetry(&mut self) {
+        self.telemetry = telemetry::collect();
+        self.last_telemetry = Instant::now();
+    }
+
+    /// Log lines matching the active filter, newest first, at most 500.
+    pub fn filtered_log(&self) -> Vec<&str> {
+        self.log
+            .iter()
+            .rev()
+            .filter(|line| self.log_filter.matches(line.as_str()))
+            .take(500)
+            .map(|line| line.as_str())
+            .collect()
+    }
+
+    /// Indices of games matching the search box (empty search = all).
+    pub fn filtered_games(&self) -> Vec<usize> {
+        let query = self.search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.games.len()).collect();
+        }
+        self.games
+            .iter()
+            .enumerate()
+            .filter(|(_, game)| {
+                game.id.to_ascii_lowercase().contains(&query)
+                    || game.title.to_ascii_lowercase().contains(&query)
+                    || game
+                        .description
+                        .as_deref()
+                        .map(|description| description.to_ascii_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn selected_tweaks(&self) -> &Tweaks {
+        &self.tweaks
+    }
+
+    pub fn selected_tweaks_mut(&mut self) -> &mut Tweaks {
+        &mut self.tweaks
     }
 
     pub fn set_tab(&mut self, tab: GuiTab) {
@@ -700,6 +1239,9 @@ impl GuiState {
 
     /// Drain worker messages; call once per frame.
     pub fn poll_launch(&mut self) {
+        if self.last_telemetry.elapsed() >= Duration::from_secs(1) {
+            self.refresh_telemetry();
+        }
         self.poll_tasks();
 
         let mut events = Vec::new();
@@ -1217,5 +1759,306 @@ mod tests {
             .unwrap()
             .contains("unknown hub kind"));
         assert!(!state.task_busy);
+    }
+
+    #[test]
+    fn window_toggles_and_layout_presets() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        assert_eq!(state.windows, WindowVisibility::default());
+        assert_eq!(state.layout, LayoutPreset::DefaultCockpit);
+
+        state.toggle_window(WindowKind::Library);
+        assert!(!state.windows.get(WindowKind::Library));
+        state.set_window(WindowKind::Library, true);
+        assert!(state.windows.get(WindowKind::Library));
+
+        state.apply_layout(LayoutPreset::TuningMode);
+        assert_eq!(state.layout, LayoutPreset::TuningMode);
+        assert!(!state.windows.library);
+        assert!(state.windows.modmenu);
+        assert!(state.windows.engine_room);
+        assert!(state.windows.hangar);
+        assert!(state.windows.telemetry);
+
+        state.apply_layout(LayoutPreset::Minimal);
+        assert_eq!(state.layout, LayoutPreset::Minimal);
+        assert!(state.windows.library);
+        assert!(!state.windows.modmenu);
+        assert!(!state.windows.engine_room);
+        assert!(!state.windows.hangar);
+        assert!(state.windows.telemetry);
+
+        state.apply_layout(LayoutPreset::DefaultCockpit);
+        assert_eq!(state.windows, WindowVisibility::default());
+        assert_eq!(LayoutPreset::ALL.len(), 3);
+        assert_eq!(WindowKind::ALL.len(), 5);
+    }
+
+    #[test]
+    fn select_game_loads_its_tweaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        save_game(&paths.games_dir(), &GameConfig::sample("alpha")).unwrap();
+        let mut beta = GameConfig::sample("beta");
+        beta.tweaks = Tweaks::preset(PerfPreset::Battery);
+        save_game(&paths.games_dir(), &beta).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        let index = state
+            .games
+            .iter()
+            .position(|game| game.id == "beta")
+            .unwrap();
+        state.select_game(index);
+        assert_eq!(state.selected, index);
+        assert_eq!(state.tweaks.perf_preset, PerfPreset::Battery);
+        assert_eq!(state.selected_tweaks().perf_preset, PerfPreset::Battery);
+        state.selected_tweaks_mut().box64.bigblock = 1;
+        assert_eq!(state.tweaks.box64.bigblock, 1);
+    }
+
+    #[test]
+    fn save_tweaks_persists_round_trip() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let id = state.games[state.selected].id.clone();
+        state.tweaks.graphics.dxvk_hud = vec!["fps".to_string()];
+        state.tweaks.box64.bigblock = 3;
+        state.tweaks_dirty = true;
+
+        state.save_tweaks();
+        assert!(!state.tweaks_dirty);
+        assert!(state.status.contains("tweaks saved"));
+
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        assert_eq!(game.tweaks.box64.bigblock, 3);
+        assert_eq!(game.tweaks.graphics.dxvk_hud, vec!["fps".to_string()]);
+
+        let text =
+            std::fs::read_to_string(state.paths.games_dir().join(format!("{id}.toml"))).unwrap();
+        assert!(text.contains("[tweaks"));
+    }
+
+    #[test]
+    fn apply_perf_preset_changes_box64_and_persists() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let id = state.games[state.selected].id.clone();
+        state.apply_perf_preset(PerfPreset::Overdrive);
+        assert_eq!(state.tweaks.box64.bigblock, 3);
+        assert!(state.status.contains("Overdrive"));
+
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        assert_eq!(game.tweaks.box64.bigblock, 3);
+        assert_eq!(game.tweaks.perf_preset, PerfPreset::Overdrive);
+    }
+
+    #[test]
+    fn add_and_remove_dll_override() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let id = state.games[state.selected].id.clone();
+
+        state.add_dll_override("d3d11", "n,b");
+        assert!(state
+            .tweaks
+            .dll_overrides
+            .iter()
+            .any(|entry| entry.dll == "d3d11" && entry.mode == "n,b"));
+
+        // Re-adding the same DLL replaces its mode instead of duplicating it.
+        state.add_dll_override("d3d11", "d");
+        assert_eq!(
+            state
+                .tweaks
+                .dll_overrides
+                .iter()
+                .filter(|entry| entry.dll == "d3d11")
+                .count(),
+            1
+        );
+        assert_eq!(state.tweaks.dll_overrides[0].mode, "d");
+
+        // Invalid names are rejected without touching the list.
+        state.add_dll_override("bad name", "n");
+        assert_eq!(state.tweaks.dll_overrides.len(), 1);
+
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        assert_eq!(game.tweaks.dll_overrides.len(), 1);
+
+        state.remove_dll_override(0);
+        assert!(state.tweaks.dll_overrides.is_empty());
+
+        // Out-of-range removals are ignored.
+        state.remove_dll_override(9);
+        assert!(state.tweaks.dll_overrides.is_empty());
+    }
+
+    #[test]
+    fn add_and_remove_env_var() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let id = state.games[state.selected].id.clone();
+
+        state.add_env_var("BOX64_DYNAREC_BIGBLOCK", "1");
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        assert_eq!(game.env.get("BOX64_DYNAREC_BIGBLOCK").unwrap(), "1");
+
+        // Invalid keys are rejected.
+        state.add_env_var("bad key", "x");
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        assert!(!game.env.contains_key("bad key"));
+
+        state.remove_env_var("BOX64_DYNAREC_BIGBLOCK");
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == id).unwrap();
+        assert!(!game.env.contains_key("BOX64_DYNAREC_BIGBLOCK"));
+    }
+
+    #[test]
+    fn filtered_log_applies_levels_newest_first() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.log = vec![
+            "all good".to_string(),
+            "WARN slow".to_string(),
+            "ERROR boom".to_string(),
+            "panic now".to_string(),
+        ];
+
+        state.log_filter = LogFilter::All;
+        assert_eq!(
+            state.filtered_log(),
+            vec!["panic now", "ERROR boom", "WARN slow", "all good"]
+        );
+
+        state.log_filter = LogFilter::Error;
+        assert_eq!(state.filtered_log(), vec!["panic now", "ERROR boom"]);
+
+        state.log_filter = LogFilter::Warn;
+        assert_eq!(
+            state.filtered_log(),
+            vec!["panic now", "ERROR boom", "WARN slow"]
+        );
+
+        state.log_filter = LogFilter::Info;
+        assert_eq!(state.filtered_log(), vec!["all good"]);
+
+        assert_eq!(LogFilter::ALL.len(), 4);
+        assert_eq!(LogFilter::Error.label(), "Error");
+    }
+
+    #[test]
+    fn filtered_log_is_capped_at_500() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.log = (0..600).map(|i| format!("info {i}")).collect();
+        state.log_filter = LogFilter::Info;
+        let filtered = state.filtered_log();
+        assert_eq!(filtered.len(), 500);
+        assert_eq!(filtered.first().copied(), Some("info 599"));
+    }
+
+    #[test]
+    fn filtered_games_matches_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let mut alpha = GameConfig::sample("alpha");
+        alpha.title = "Alpha Adventure".to_string();
+        alpha.description = Some("a cozy puzzle game".to_string());
+        save_game(&paths.games_dir(), &alpha).unwrap();
+        let mut beta = GameConfig::sample("beta");
+        beta.title = "Beta Blaster".to_string();
+        save_game(&paths.games_dir(), &beta).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        let all = state.filtered_games();
+        assert_eq!(all.len(), 2);
+
+        state.search = "ALP".to_string();
+        let found = state.filtered_games();
+        assert_eq!(found.len(), 1);
+        assert_eq!(state.games[found[0]].id, "alpha");
+
+        state.search = "puzzle".to_string();
+        let found = state.filtered_games();
+        assert_eq!(found.len(), 1);
+        assert_eq!(state.games[found[0]].id, "alpha");
+
+        state.search = "zzz".to_string();
+        assert!(state.filtered_games().is_empty());
+    }
+
+    #[test]
+    fn clone_container_drive_map_and_windows_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "src", WineArch::Win64).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        state.selected_container = state
+            .containers
+            .iter()
+            .position(|container| container.name == "src")
+            .unwrap();
+        state.clone_selected_container("dst");
+        let clone = state
+            .containers
+            .iter()
+            .find(|container| container.name == "dst")
+            .expect("container cloned");
+        assert!(clone.path.is_dir());
+        assert!(state.status.contains("cloned"));
+
+        let target = tmp.path().join("games");
+        std::fs::create_dir_all(&target).unwrap();
+        state.add_drive_map("dst", "e", &target.display().to_string());
+        let clone = state
+            .containers
+            .iter()
+            .find(|container| container.name == "dst")
+            .unwrap();
+        assert!(clone
+            .drive_maps
+            .iter()
+            .any(|map| map.letter == "e" && map.target == target.display().to_string()));
+        assert!(clone.path.join("dosdevices/e:").symlink_metadata().is_ok());
+
+        state.set_container_windows_version("dst", "Windows 11");
+        let clone = state
+            .containers
+            .iter()
+            .find(|container| container.name == "dst")
+            .unwrap();
+        assert_eq!(clone.windows_version.as_deref(), Some("Windows 11"));
+
+        state.set_container_services("dst", true);
+        let clone = state
+            .containers
+            .iter()
+            .find(|container| container.name == "dst")
+            .unwrap();
+        assert_eq!(clone.services_mode.as_deref(), Some("essential"));
+
+        state.remove_drive_map("dst", "e");
+        let clone = state
+            .containers
+            .iter()
+            .find(|container| container.name == "dst")
+            .unwrap();
+        assert!(!clone.drive_maps.iter().any(|map| map.letter == "e"));
+    }
+
+    #[test]
+    fn telemetry_refresh_does_not_panic() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        let before = state.telemetry.timestamp_unix;
+        state.refresh_telemetry();
+        assert!(state.telemetry.memory_used_percent() <= 100);
+        assert!(state.telemetry.timestamp_unix > 0);
+        assert!(state.telemetry.timestamp_unix >= before);
+        assert!(state.last_telemetry.elapsed() < Duration::from_secs(5));
     }
 }

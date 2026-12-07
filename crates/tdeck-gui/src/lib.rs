@@ -12,12 +12,20 @@
 #![cfg_attr(not(feature = "sdl2"), forbid(unsafe_code))]
 
 mod state;
+mod theme;
+mod topbar;
 mod ui;
+mod win_hangar;
+mod win_library;
+mod win_modmenu;
+mod win_telemetry;
 
 #[cfg(feature = "sdl2")]
 mod backend_sdl2;
 
-pub use state::{FormKind, FormState, GuiState, GuiTab};
+pub use state::{
+    FormKind, FormState, GuiState, GuiTab, LayoutPreset, LogFilter, WindowKind, WindowVisibility,
+};
 pub use ui::draw;
 
 use tdeck_core::{DeckPaths, Error as CoreError};
@@ -71,6 +79,12 @@ mod tests {
         (tmp, state)
     }
 
+    /// imgui keeps one active context per process; tests run in parallel.
+    fn imgui_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn loads_games_and_selects_the_first() {
         let (_tmp, state) = state_with_games(&["b", "a"]);
@@ -81,18 +95,23 @@ mod tests {
 
     #[test]
     fn ui_frame_renders_without_a_window() {
+        let _guard = imgui_guard();
         let (_tmp, mut state) = state_with_games(&["demo"]);
         let mut context = imgui::Context::create();
         context.fonts().build_rgba32_texture();
+        context.io_mut().display_size = [1600.0, 900.0];
 
-        for tab in [
-            GuiTab::Library,
-            GuiTab::Containers,
-            GuiTab::Drivers,
-            GuiTab::Hub,
-        ] {
-            state.set_tab(tab);
-            context.io_mut().display_size = [1200.0, 800.0];
+        // Every cockpit window at once.
+        state.windows = WindowVisibility::default();
+        {
+            let ui = context.frame();
+            draw(&ui, &mut state);
+        }
+        let _draw_data = context.render();
+
+        // Every named arrangement.
+        for preset in LayoutPreset::ALL {
+            state.apply_layout(preset);
             {
                 let ui = context.frame();
                 draw(&ui, &mut state);
@@ -100,9 +119,37 @@ mod tests {
             let _draw_data = context.render();
         }
 
-        state.set_tab(GuiTab::Library);
+        // Default cockpit with the Add Game form open.
+        state.apply_layout(LayoutPreset::DefaultCockpit);
         state.open_modal(FormKind::AddGame);
-        context.io_mut().display_size = [1200.0, 800.0];
+        {
+            let ui = context.frame();
+            draw(&ui, &mut state);
+        }
+        let _draw_data = context.render();
+    }
+
+    #[test]
+    fn ui_frame_toggles_windows_without_panicking() {
+        let _guard = imgui_guard();
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let mut context = imgui::Context::create();
+        context.fonts().build_rgba32_texture();
+        context.io_mut().display_size = [1280.0, 720.0];
+
+        for kind in WindowKind::ALL {
+            state.toggle_window(kind);
+            {
+                let ui = context.frame();
+                draw(&ui, &mut state);
+            }
+            let _draw_data = context.render();
+        }
+
+        // Toggle each one back on.
+        for kind in WindowKind::ALL {
+            state.toggle_window(kind);
+        }
         {
             let ui = context.frame();
             draw(&ui, &mut state);

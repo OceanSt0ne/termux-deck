@@ -1,0 +1,168 @@
+//! Flight Deck library and quick-launch window.
+
+use imgui::{Condition, Key, StyleColor, Ui, WindowFlags};
+
+use crate::state::{FormKind, GuiState};
+use crate::theme;
+use tdeck_core::PerfPreset;
+
+const ACCENT: [f32; 4] = [0.34, 0.86, 1.0, 1.0];
+const DIM: [f32; 4] = [0.55, 0.60, 0.66, 1.0];
+const TEXT: [f32; 4] = [0.90, 0.93, 0.96, 1.0];
+
+/// Draw the movable library window.
+pub fn draw(ui: &Ui, state: &mut GuiState) {
+    ui.window("Flight Deck — Library & Quick Launch")
+        .position([16.0, 70.0], Condition::FirstUseEver)
+        .size([560.0, 430.0], Condition::FirstUseEver)
+        .flags(WindowFlags::NO_SAVED_SETTINGS)
+        .build(|| {
+            draw_search(ui, state);
+            draw_details(ui, state);
+            draw_performance(ui, state);
+            draw_actions(ui, state);
+            draw_status(ui, state);
+        });
+}
+
+fn draw_search(ui: &Ui, state: &mut GuiState) {
+    theme::heading(ui, "LIBRARY");
+    ui.set_next_item_width(-1.0);
+    ui.input_text("##search", &mut state.search)
+        .hint("Search games...")
+        .build();
+    ui.separator();
+
+    let matches = state.filtered_games();
+    if matches.is_empty() {
+        ui.text_disabled("No games match");
+        return;
+    }
+
+    for idx in matches {
+        let (title, id, container, driver) = {
+            let Some(game) = state.games.get(idx) else {
+                continue;
+            };
+            (
+                game.title.clone(),
+                game.id.clone(),
+                game.container.clone(),
+                game.driver.clone(),
+            )
+        };
+        if ui
+            .selectable_config(format!("{}##{}", title, idx))
+            .selected(idx == state.selected)
+            .build()
+        {
+            state.select_game(idx);
+        }
+        if ui.is_item_hovered() {
+            ui.tooltip_text(format!("{id} · {container} · {driver}"));
+        }
+    }
+}
+
+fn draw_details(ui: &Ui, state: &mut GuiState) {
+    theme::section(ui, "DETAILS");
+    let Some(game) = state.selected_game().cloned() else {
+        ui.text_disabled("No game selected");
+        return;
+    };
+
+    ui.text_colored(TEXT, &game.title);
+    field(ui, "Executable", &game.executable);
+    field(ui, "Container", &game.container);
+    field(ui, "Driver", &game.driver);
+    field(ui, "DXVK", game.dxvk.as_deref().unwrap_or("-"));
+    field(ui, "Runner", &game.runner);
+    field(ui, "Resolution", &game.resolution);
+    field(ui, "Perf preset", state.tweaks.perf_preset.label());
+}
+
+fn draw_performance(ui: &Ui, state: &mut GuiState) {
+    theme::section(ui, "PERFORMANCE");
+    let presets = [
+        PerfPreset::Battery,
+        PerfPreset::Balanced,
+        PerfPreset::Overdrive,
+        PerfPreset::MoboxExtreme,
+        PerfPreset::UnityFix,
+        PerfPreset::Custom,
+    ];
+    let labels = presets.map(PerfPreset::label);
+    let mut current = presets
+        .iter()
+        .position(|preset| *preset == state.tweaks.perf_preset)
+        .unwrap_or(1);
+
+    ui.set_next_item_width(220.0);
+    if ui.combo_simple_string("##perf-preset", &mut current, &labels) {
+        state.apply_perf_preset(presets[current]);
+    }
+    ui.same_line();
+    ui.text_disabled("writes to the selected profile");
+}
+
+fn draw_actions(ui: &Ui, state: &mut GuiState) {
+    let has_game = state.selected_game().is_some();
+    ui.separator();
+
+    {
+        let _launch_disabled = ui.begin_disabled(state.launching);
+        let _accent = ui.push_style_color(StyleColor::Button, ACCENT);
+        let clicked = ui.button_with_size("Launch", [140.0, 32.0]);
+        if clicked || ui.is_key_pressed(Key::F5) {
+            state.request_launch();
+        }
+    }
+
+    ui.same_line();
+    if ui.button("Add Game") {
+        state.open_modal(FormKind::AddGame);
+    }
+    ui.same_line();
+    {
+        let _edit_disabled = ui.begin_disabled(!has_game);
+        if ui.button("Edit") {
+            state.open_modal(FormKind::EditGame);
+        }
+    }
+    ui.same_line();
+    {
+        let _delete_disabled = ui.begin_disabled(!has_game);
+        if ui.button("Delete") {
+            let id = state.selected_game().map(|game| game.id.clone());
+            if id.is_some() {
+                state.delete_selected_game();
+            }
+        }
+    }
+
+    ui.separator();
+    if ui.button("Import / Scan") {
+        state.open_modal(FormKind::Import);
+    }
+    ui.same_line();
+    if ui.button("Remote Hub") {
+        state.open_modal(FormKind::Hub);
+    }
+}
+
+fn draw_status(ui: &Ui, state: &GuiState) {
+    ui.separator();
+    if state.task_busy || state.launching {
+        ui.text_colored(ACCENT, &state.status);
+    } else {
+        ui.text_disabled(&state.status);
+    }
+    ui.same_line();
+    ui.text_disabled("· F5 launch · Enter in TUI");
+}
+
+fn field(ui: &Ui, label: &str, value: &str) {
+    ui.text_colored(DIM, format!("{label:<12}"));
+    ui.same_line();
+    ui.text(value);
+}

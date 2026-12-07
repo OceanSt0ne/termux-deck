@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use glow::HasContext;
-use imgui::{ConfigFlags, Context, StyleColor};
+use imgui::{ConfigFlags, Context};
 use imgui_sdl2_support::SdlPlatform;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::video::{GLProfile, SwapInterval};
@@ -55,20 +55,7 @@ pub fn run(paths: DeckPaths) -> Result<()> {
         .io_mut()
         .config_flags
         .insert(ConfigFlags::NAV_ENABLE_KEYBOARD);
-    {
-        let style = imgui.style_mut();
-        style[StyleColor::WindowBg] = [0.025, 0.030, 0.040, 1.0];
-        style[StyleColor::ChildBg] = [0.035, 0.042, 0.055, 1.0];
-        style[StyleColor::Border] = [0.14, 0.18, 0.22, 1.0];
-        style[StyleColor::Text] = [0.90, 0.93, 0.96, 1.0];
-        style[StyleColor::TextDisabled] = [0.55, 0.60, 0.66, 1.0];
-        style[StyleColor::Button] = [0.08, 0.30, 0.38, 1.0];
-        style[StyleColor::ButtonHovered] = [0.12, 0.46, 0.56, 1.0];
-        style[StyleColor::ButtonActive] = [0.16, 0.58, 0.68, 1.0];
-        style[StyleColor::Header] = [0.08, 0.30, 0.38, 1.0];
-        style[StyleColor::HeaderHovered] = [0.12, 0.46, 0.56, 1.0];
-        style[StyleColor::HeaderActive] = [0.16, 0.58, 0.68, 1.0];
-    }
+    crate::theme::apply(&mut imgui);
 
     let mut platform = SdlPlatform::new(&mut imgui);
     let mut renderer =
@@ -106,7 +93,8 @@ pub fn run(paths: DeckPaths) -> Result<()> {
         let gl = renderer.gl_context();
         unsafe {
             gl.viewport(0, 0, width as i32, height as i32);
-            gl.clear_color(0.02, 0.024, 0.032, 1.0);
+            let [r, g, b, a] = crate::theme::BG;
+            gl.clear_color(r, g, b, a);
             gl.clear(glow::COLOR_BUFFER_BIT);
         }
         renderer
