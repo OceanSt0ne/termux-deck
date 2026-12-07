@@ -66,6 +66,25 @@ pub struct InstalledComponent {
     pub path: PathBuf,
 }
 
+/// One downloadable asset from a GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// One GitHub release and its suitable assets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseVersion {
+    pub tag: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
 /// How a repository's release assets should be filtered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceProfile {
@@ -279,6 +298,28 @@ impl HubClient {
         download_source(&self.paths, source, log)
     }
 
+    pub fn install_from_hub(
+        &self,
+        source: &HubSource,
+        version: Option<&str>,
+        asset_name: Option<&str>,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<InstalledComponent> {
+        install_from_hub(&self.paths, source, version, asset_name, log)
+    }
+
+    pub fn fetch_source_releases(
+        &self,
+        source: &HubSource,
+        limit: usize,
+    ) -> Result<Vec<ReleaseVersion>> {
+        fetch_source_releases(source, limit)
+    }
+
+    pub fn fetch_repo_releases(&self, repo: &str, limit: usize) -> Result<Vec<ReleaseVersion>> {
+        fetch_repo_releases(repo, limit)
+    }
+
     pub fn download_url(
         &self,
         url: &str,
@@ -290,13 +331,30 @@ impl HubClient {
     }
 }
 
-/// Resolve and install one catalogue entry.
+/// Resolve and install one catalogue entry (latest release).
 pub fn download_source(
     paths: &DeckPaths,
     source: &HubSource,
     log: &mut dyn FnMut(&str),
 ) -> Result<InstalledComponent> {
+    install_from_hub(paths, source, None, None, log)
+}
+
+/// Resolve and install one catalogue entry, optionally pinned to a release
+/// tag or an exact asset name.
+pub fn install_from_hub(
+    paths: &DeckPaths,
+    source: &HubSource,
+    version: Option<&str>,
+    asset_name: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<InstalledComponent> {
     if let Some(url) = &source.url {
+        if version.is_some() || asset_name.is_some() {
+            return Err(Error::Hub(
+                "version selection requires a GitHub repository source".to_string(),
+            ));
+        }
         return download_url(paths, url, Some(&source.name), Some(source.kind), log);
     }
 
@@ -307,34 +365,82 @@ pub fn download_source(
         ))
     })?;
 
-    if source_profile(repo) == SourceProfile::Box64 {
-        return download_box64(paths, source, repo, log);
+    let profile = source_profile(repo);
+    let release = fetch_release_json_for(repo, version, log)?;
+    let tag = release_tag(&release)?;
+
+    if profile == SourceProfile::Box64 {
+        if let Some(asset_name) = asset_name {
+            let (tag, url, asset) = select_asset_by_name(&release, asset_name)?;
+            log(&format!("selected {asset} ({tag})"));
+            return install_box64_archive(paths, &url, &asset, &tag, log);
+        }
+        return download_box64(paths, source, &release, &tag, log);
     }
 
-    let release = fetch_release_json(repo, log)?;
-    let (tag, url, asset) = select_source_asset(source, &release)?
+    let selected = match asset_name {
+        Some(asset_name) => Some(select_asset_by_name(&release, asset_name)?),
+        None => select_source_asset(source, &release)?,
+    };
+    let (tag, url, asset) = selected
         .ok_or_else(|| Error::Hub(format!("no release asset for hub source '{}'", source.name)))?;
     log(&format!("selected {asset} ({tag})"));
-    download_url(paths, &url, Some(&source.name), Some(source.kind), log)
+    let name = versioned_component_name(&source.name, &tag);
+    download_url(paths, &url, Some(&name), Some(source.kind), log)
+}
+
+/// Lowercased source name plus sanitized release tag, e.g.
+/// `wine-builds-11.23`.
+fn versioned_component_name(source_name: &str, tag: &str) -> String {
+    const MAX: usize = 64;
+    let base = sanitize_name(&source_name.to_ascii_lowercase());
+    let version = sanitize_name(tag);
+    if base.len() + 1 + version.len() <= MAX {
+        return format!("{base}-{version}");
+    }
+
+    // Keep the tag prefix intact and shorten the source name instead.
+    let version_budget = version.len().min(MAX.saturating_sub(2));
+    let base_budget = MAX.saturating_sub(version_budget + 1);
+    let base_part = base
+        .chars()
+        .take(base_budget)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string();
+    let version_part = version.chars().take(version_budget).collect::<String>();
+    let mut name = if base_part.is_empty() {
+        version_part
+    } else {
+        format!("{base_part}-{version_part}")
+    };
+    if name.len() > MAX {
+        name.truncate(MAX);
+    }
+    let name = name.trim_end_matches('-').to_string();
+    if name.is_empty() {
+        "component".to_string()
+    } else {
+        name
+    }
 }
 
 /// Box64: use a prebuilt ARM64 binary when one is published, else build from
-/// the release tarball.
+/// the selected release tarball.
 fn download_box64(
     paths: &DeckPaths,
     source: &HubSource,
-    repo: &str,
+    release_json: &str,
+    tag: &str,
     log: &mut dyn FnMut(&str),
 ) -> Result<InstalledComponent> {
-    let release = fetch_release_json(repo, log)?;
-    if let Some((tag, url, asset)) = select_source_asset(source, &release)? {
+    if let Some((tag, url, asset)) = select_source_asset(source, release_json)? {
         log(&format!("selected {asset} ({tag})"));
         return install_box64_archive(paths, &url, &asset, &tag, log);
     }
 
-    let tag = release_tag(&release)?;
     log("no ARM64 box64 asset published; building from source");
-    build_box64(paths, &release, &tag, log)
+    build_box64(paths, release_json, tag, log)
 }
 
 fn install_box64_archive(
@@ -693,6 +799,35 @@ fn select_source_asset(
     }
 }
 
+/// Match an asset by exact name (case-insensitive), ignoring profile filters.
+fn select_asset_by_name(release_json: &str, asset_name: &str) -> Result<(String, String, String)> {
+    let value: serde_json::Value = serde_json::from_str(release_json)
+        .map_err(|e| Error::Hub(format!("invalid GitHub release JSON: {e}")))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::Hub("release JSON has no tag_name".to_string()))?
+        .to_string();
+    let target = asset_name.to_ascii_lowercase();
+    let assets = value
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| Error::Hub("release JSON has no assets".to_string()))?;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name.to_ascii_lowercase() != target {
+            continue;
+        }
+        let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        return Ok((tag, url.to_string(), name.to_string()));
+    }
+    Err(Error::Hub(format!("no release asset named '{asset_name}'")))
+}
+
 fn parse_release(release_json: &str) -> Result<(String, Vec<(String, String)>)> {
     let value: serde_json::Value = serde_json::from_str(release_json)
         .map_err(|e| Error::Hub(format!("invalid GitHub release JSON: {e}")))?;
@@ -906,8 +1041,144 @@ fn is_tar_archive(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
-fn fetch_release_json(repo: &str, log: &mut dyn FnMut(&str)) -> Result<String> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+/// Parse a GitHub `/releases` array into versions with suitable assets.
+///
+/// Releases with no suitable asset stay in the list with an empty asset list;
+/// Box64 can then fall back to building from source.
+fn parse_repo_releases(repo: &str, json: &str) -> Result<Vec<ReleaseVersion>> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| Error::Hub(format!("invalid GitHub releases JSON: {e}")))?;
+    let releases = value
+        .as_array()
+        .ok_or_else(|| Error::Hub("GitHub releases response is not an array".to_string()))?;
+    let profile = source_profile(repo);
+
+    let mut versions = Vec::new();
+    for release in releases {
+        let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let published_at = release
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let mut assets = Vec::new();
+        if let Some(items) = release.get("assets").and_then(|v| v.as_array()) {
+            for asset in items {
+                let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                let suitable = if profile == SourceProfile::Generic {
+                    archive_suffix(name).is_some()
+                } else {
+                    profile_asset_score(profile, &lower).is_some()
+                };
+                if !suitable {
+                    continue;
+                }
+                assets.push(ReleaseAsset {
+                    name: name.to_string(),
+                    url: url.to_string(),
+                    size: asset.get("size").and_then(|v| v.as_u64()),
+                });
+            }
+        }
+        versions.push(ReleaseVersion {
+            tag: tag.to_string(),
+            published_at,
+            assets,
+        });
+    }
+    Ok(versions)
+}
+
+/// List GitHub releases for a repository, limited to `1..=30` entries.
+pub fn fetch_repo_releases(repo: &str, limit: usize) -> Result<Vec<ReleaseVersion>> {
+    let limit = limit.clamp(1, 30);
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page={limit}");
+    if which("curl").is_none() {
+        return Err(Error::Hub("curl not found on PATH".to_string()));
+    }
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: tdeck",
+            &url,
+        ])
+        .output()
+        .map_err(|e| Error::Hub(format!("failed to run curl: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Hub(format!(
+            "GitHub releases lookup failed for {repo}: {}",
+            stderr.trim()
+        )));
+    }
+    let body = String::from_utf8(output.stdout)
+        .map_err(|e| Error::Hub(format!("GitHub releases response is not UTF-8: {e}")))?;
+    parse_repo_releases(repo, &body)
+}
+
+/// List releases for a hub source, applying its asset-name filter.
+pub fn fetch_source_releases(source: &HubSource, limit: usize) -> Result<Vec<ReleaseVersion>> {
+    if source.url.is_some() {
+        return Err(Error::Hub(
+            "release listing requires a GitHub repository source".to_string(),
+        ));
+    }
+    let repo = source.repo.as_deref().ok_or_else(|| {
+        Error::Hub(format!(
+            "release listing requires a GitHub repository source for '{}'",
+            source.name
+        ))
+    })?;
+    let mut versions = fetch_repo_releases(repo, limit)?;
+    if let Some(filter) = source.asset.as_deref().filter(|f| !f.is_empty()) {
+        let filter = filter.to_ascii_lowercase();
+        for version in &mut versions {
+            version
+                .assets
+                .retain(|asset| asset.name.to_ascii_lowercase().contains(&filter));
+        }
+    }
+    Ok(versions)
+}
+
+/// Minimal percent encoding for a release tag used in a URL path.
+fn encode_tag(tag: &str) -> String {
+    let mut encoded = String::new();
+    for ch in tag.chars() {
+        match ch {
+            '/' => encoded.push_str("%2F"),
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            '%' => encoded.push_str("%25"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
+}
+
+fn fetch_release_json_for(
+    repo: &str,
+    version: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let url = match version {
+        Some(tag) => format!(
+            "https://api.github.com/repos/{repo}/releases/tags/{}",
+            encode_tag(tag)
+        ),
+        None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+    };
     log(&format!("querying {url}"));
     if which("curl").is_none() {
         return Err(Error::Hub("curl not found on PATH".to_string()));
@@ -1312,6 +1583,191 @@ mod tests {
         let paths = DeckPaths::new(tmp.join("deck"));
         paths.ensure_layout().unwrap();
         paths
+    }
+
+    #[test]
+    fn parses_release_list_and_filters_profile_assets() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "11.23",
+                "published_at": "2026-01-02T03:04:05Z",
+                "assets": [
+                    {
+                        "name": "wine-11.23-amd64.tar.xz",
+                        "browser_download_url": "https://e/wine.tar.xz",
+                        "size": 1234
+                    },
+                    {
+                        "name": "wine-11.23-amd64-wow64.tar.xz",
+                        "browser_download_url": "https://e/wow64.tar.xz",
+                        "size": 2345
+                    },
+                    {
+                        "name": "wine-11.23-arm64.tar.xz",
+                        "browser_download_url": "https://e/arm.tar.xz"
+                    },
+                    {
+                        "name": "checksums.txt",
+                        "browser_download_url": "https://e/checksums.txt"
+                    }
+                ]
+            },
+            {
+                "tag_name": "11.22",
+                "published_at": null,
+                "assets": [
+                    {
+                        "name": "release-notes.txt",
+                        "browser_download_url": "https://e/notes.txt"
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let versions = parse_repo_releases("Kron4ek/Wine-Builds", &json).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].tag, "11.23");
+        assert_eq!(
+            versions[0].published_at.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
+        assert_eq!(versions[0].assets.len(), 2);
+        assert_eq!(versions[0].assets[0].size, Some(1234));
+        assert!(versions[0]
+            .assets
+            .iter()
+            .all(|asset| asset.name.contains("amd64")));
+        assert_eq!(versions[1].tag, "11.22");
+        assert!(versions[1].published_at.is_none());
+        assert!(versions[1].assets.is_empty());
+    }
+
+    #[test]
+    fn generic_repo_keeps_archive_assets_and_empty_releases() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "2.5.3",
+                "assets": [
+                    {
+                        "name": "dxvk-2.5.3.tar.gz",
+                        "browser_download_url": "https://e/dxvk.tar.gz",
+                        "size": 10
+                    },
+                    {
+                        "name": "checksums.txt",
+                        "browser_download_url": "https://e/checksums.txt"
+                    }
+                ]
+            },
+            {
+                "tag_name": "2.5.2",
+                "assets": [
+                    {
+                        "name": "readme.md",
+                        "browser_download_url": "https://e/readme.md"
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let versions = parse_repo_releases("doitsujin/dxvk", &json).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].assets.len(), 1);
+        assert_eq!(versions[0].assets[0].name, "dxvk-2.5.3.tar.gz");
+        assert!(versions[1].assets.is_empty());
+    }
+
+    #[test]
+    fn box64_release_without_arm_asset_is_kept_for_source_build() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "v0.3.6",
+                "assets": [
+                    {
+                        "name": "box64-x86_64.tar.gz",
+                        "browser_download_url": "https://e/x86.tar.gz"
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let versions = parse_repo_releases("ptitSeb/box64", &json).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].tag, "v0.3.6");
+        assert!(versions[0].assets.is_empty());
+    }
+
+    #[test]
+    fn exact_asset_selection_is_case_insensitive() {
+        let json = release(
+            "v26.1.0",
+            &[
+                ("checksums.txt", "https://e/checksums.txt"),
+                ("turnip-android-aarch64.zip", "https://e/arm.zip"),
+            ],
+        );
+        let (tag, url, name) = select_asset_by_name(&json, "TURNIP-ANDROID-AARCH64.ZIP").unwrap();
+        assert_eq!(tag, "v26.1.0");
+        assert_eq!(url, "https://e/arm.zip");
+        assert_eq!(name, "turnip-android-aarch64.zip");
+        assert!(matches!(
+            select_asset_by_name(&json, "missing.zip").unwrap_err(),
+            Error::Hub(_)
+        ));
+    }
+
+    #[test]
+    fn versioned_component_names_include_the_tag() {
+        assert_eq!(
+            versioned_component_name("Wine-Builds", "11.23"),
+            "wine-builds-11.23"
+        );
+        assert_eq!(
+            versioned_component_name("purple-turnip", "v26.1.0"),
+            "purple-turnip-v26.1.0"
+        );
+        assert_eq!(versioned_component_name("DXVK", "2.5.3"), "dxvk-2.5.3");
+
+        let long = versioned_component_name(&"x".repeat(80), &"y".repeat(80));
+        assert!(long.len() <= 64);
+        assert!(!long.is_empty());
+        assert!(!long.ends_with('-'));
+    }
+
+    #[test]
+    fn release_tag_fetch_encodes_url_characters() {
+        assert_eq!(
+            encode_tag("v1.0/foo bar#tag?x%y"),
+            "v1.0%2Ffoo%20bar%23tag%3Fx%25y"
+        );
+        assert_eq!(encode_tag("v11.23"), "v11.23");
+    }
+
+    #[test]
+    fn direct_url_source_rejects_a_requested_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = install(tmp.path());
+        let direct = HubSource {
+            name: "direct".to_string(),
+            kind: HubKind::Runner,
+            repo: None,
+            url: Some("https://e/wine.tar.xz".to_string()),
+            asset: None,
+            description: None,
+        };
+
+        for (version, asset_name) in [(Some("v1"), None), (None, Some("wine.tar.xz"))] {
+            match install_from_hub(&paths, &direct, version, asset_name, &mut |_| {}).unwrap_err() {
+                Error::Hub(message) => assert_eq!(
+                    message,
+                    "version selection requires a GitHub repository source"
+                ),
+                other => panic!("unexpected error: {other}"),
+            }
+        }
     }
 
     #[test]

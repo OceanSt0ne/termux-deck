@@ -211,6 +211,7 @@ fn build_container_plan_for(
         display,
         virtual_desktop,
         wineserver: runtime.wineserver.clone(),
+        wineserver_wrapper: runtime.wineserver_wrapper.clone(),
     })
 }
 
@@ -387,17 +388,17 @@ pub fn launch_container_tool_with(
 /// Best-effort `wineserver -k` scoped to this prefix only.
 pub fn kill_container(paths: &DeckPaths, name: &str) -> Result<()> {
     let container = load_container(paths, name)?;
-    let wineserver = runners::which("wineserver").or_else(|| {
-        runners::resolve(paths, "wine")
-            .ok()
-            .and_then(|runtime| runtime.wineserver)
-    });
-    let Some(program) = wineserver else {
+    let runner_name = trimmed(container.default_runner.as_deref()).unwrap_or("wine");
+    let Ok(runtime) = runners::resolve(paths, runner_name) else {
         return Ok(());
     };
+    let Some(mut command) = runtime.wineserver_command() else {
+        return Ok(());
+    };
+    let program = command.remove(0);
 
     let _status = Command::new(&program)
-        .arg("-k")
+        .args(&command)
         .env_clear()
         .env("WINEPREFIX", &container.path)
         .env("WINEDEBUG", "-all")
@@ -405,7 +406,7 @@ pub fn kill_container(paths: &DeckPaths, name: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|err| Error::Launch(format!("failed to start {}: {err}", program.display())))?;
+        .map_err(|err| Error::Launch(format!("failed to start {}: {err}", program)))?;
     Ok(())
 }
 

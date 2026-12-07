@@ -14,7 +14,9 @@ use tdeck_core::containers::{create_container, scan_containers};
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
-use tdeck_core::hub::{available_sources, builtin_sources, HubClient, HubKind, HubSource};
+use tdeck_core::hub::{
+    available_sources, builtin_sources, HubClient, HubKind, HubSource, ReleaseVersion,
+};
 use tdeck_core::launch::launch_game;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, WineArch};
@@ -124,6 +126,37 @@ enum HubChoice {
     Url(String),
 }
 
+/// Messages from the background release-list worker.
+#[derive(Debug)]
+enum VersionEvent {
+    Log(String),
+    Loaded(std::result::Result<Vec<ReleaseVersion>, String>),
+}
+
+/// One open release picker for a hub source.
+#[derive(Debug, Clone)]
+pub struct VersionPicker {
+    pub source: HubSource,
+    pub versions: Vec<ReleaseVersion>,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Test seam for release listing, injected instead of hitting GitHub.
+#[cfg(test)]
+type ReleaseHook = std::sync::Arc<
+    dyn Fn(&HubSource, usize) -> std::result::Result<Vec<ReleaseVersion>, String> + Send + Sync,
+>;
+
+/// Test seam for installs, injected instead of downloading a release.
+#[cfg(test)]
+type InstallHook = std::sync::Arc<
+    dyn Fn(&HubSource, Option<&str>, &mut dyn FnMut(&str)) -> std::result::Result<String, String>
+        + Send
+        + Sync,
+>;
+
 pub struct App {
     pub paths: DeckPaths,
     pub session: SessionInfo,
@@ -136,6 +169,7 @@ pub struct App {
     pub dxvk: Vec<DxvkProfile>,
     pub hub_sources: Vec<HubSource>,
     pub selected_hub: usize,
+    pub version_picker: Option<VersionPicker>,
     pub tab: Tab,
     pub should_quit: bool,
     pub log: Vec<String>,
@@ -147,6 +181,11 @@ pub struct App {
     pub task_busy: bool,
     pub task_label: Option<String>,
     task_rx: Option<Receiver<TaskEvent>>,
+    version_rx: Option<Receiver<VersionEvent>>,
+    #[cfg(test)]
+    pub release_hook: Option<ReleaseHook>,
+    #[cfg(test)]
+    pub install_hook: Option<InstallHook>,
 }
 
 impl App {
@@ -190,6 +229,7 @@ impl App {
             dxvk,
             hub_sources,
             selected_hub: 0,
+            version_picker: None,
             tab: Tab::Library,
             should_quit: false,
             log,
@@ -204,6 +244,11 @@ impl App {
             task_busy: false,
             task_label: None,
             task_rx: None,
+            version_rx: None,
+            #[cfg(test)]
+            release_hook: None,
+            #[cfg(test)]
+            install_hook: None,
         };
         app.clamp_selection();
         Ok(app)
@@ -333,6 +378,7 @@ impl App {
     /// Drain worker messages. Call once per UI tick.
     pub fn poll_launch(&mut self) {
         self.poll_tasks();
+        self.poll_version_fetch();
 
         let mut events = Vec::new();
         let mut disconnected = false;
@@ -384,12 +430,12 @@ impl App {
     }
 
     /// Enter for the active tab: launch a game, open a container desktop, or
-    /// install the highlighted hub source.
+    /// open the release picker for the highlighted hub source.
     pub fn enter_active_tab(&mut self) {
         match self.tab {
             Tab::Library => self.request_launch(),
             Tab::Containers => self.launch_selected_container_desktop(),
-            Tab::Hub => self.install_selected_hub_source(),
+            Tab::Hub => self.open_version_picker(),
             Tab::Logs => {}
         }
     }
@@ -472,10 +518,11 @@ impl App {
         self.refresh_components();
     }
 
-    /// Download the highlighted hub source on a worker thread.
-    pub fn install_selected_hub_source(&mut self) {
-        if self.task_busy {
-            self.status = "a background task is already running".to_string();
+    /// Fetch the selected source's releases and open the picker on a worker
+    /// thread; the TUI keeps drawing while the lookup runs.
+    pub fn open_version_picker(&mut self) {
+        if self.version_rx.is_some() {
+            self.status = "releases are already loading".to_string();
             return;
         }
         let Some(source) = self.selected_hub_source().cloned() else {
@@ -483,16 +530,158 @@ impl App {
             return;
         };
         let paths = self.paths.clone();
+        let name = source.name.clone();
+        let (tx, rx) = mpsc::channel();
+
+        self.version_picker = Some(VersionPicker {
+            source: source.clone(),
+            versions: Vec::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+        });
+        self.version_rx = Some(rx);
+        self.status = format!("fetching releases for {name}");
+        self.push_log(format!("── hub: fetching releases for '{name}' ──"));
+
+        #[cfg(test)]
+        let release_hook = self.release_hook.clone();
+
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let log = move |line: &str| {
+                let _ = log_tx.send(VersionEvent::Log(line.to_string()));
+            };
+            log("querying GitHub releases");
+            let result = {
+                #[cfg(test)]
+                {
+                    if let Some(hook) = release_hook {
+                        hook(&source, 15)
+                    } else {
+                        let client = HubClient::new(&paths);
+                        client
+                            .fetch_source_releases(&source, 15)
+                            .map_err(|err| err.to_string())
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    let client = HubClient::new(&paths);
+                    client
+                        .fetch_source_releases(&source, 15)
+                        .map_err(|err| err.to_string())
+                }
+            };
+            let _ = tx.send(VersionEvent::Loaded(result));
+        });
+    }
+
+    pub fn version_picker_open(&self) -> bool {
+        self.version_picker.is_some()
+    }
+
+    /// Select the next release in the open picker.
+    pub fn select_version_next(&mut self) {
+        if let Some(picker) = self.version_picker.as_mut() {
+            if !picker.versions.is_empty() {
+                picker.selected = (picker.selected + 1).min(picker.versions.len() - 1);
+            }
+        }
+    }
+
+    /// Select the previous release in the open picker.
+    pub fn select_version_previous(&mut self) {
+        if let Some(picker) = self.version_picker.as_mut() {
+            picker.selected = picker.selected.saturating_sub(1);
+        }
+    }
+
+    /// Route one key press while the release picker is open.
+    pub fn handle_version_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.version_picker = None;
+                self.status = "release picker closed".to_string();
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.select_version_previous(),
+            KeyCode::Down | KeyCode::Char('j') => self.select_version_next(),
+            KeyCode::Enter => self.install_selected_version(),
+            KeyCode::Char('i') => {
+                self.version_picker = None;
+                self.install_selected_hub_source();
+            }
+            _ => {}
+        }
+    }
+
+    /// Install the highlighted release tag, pinned exactly.
+    pub fn install_selected_version(&mut self) {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(picker) = self.version_picker.take() else {
+            return;
+        };
+        if picker.loading {
+            self.version_picker = Some(picker);
+            self.status = "releases are still loading".to_string();
+            return;
+        }
+        let Some(version) = picker.versions.get(picker.selected) else {
+            self.status = picker
+                .error
+                .clone()
+                .unwrap_or_else(|| "no release selected".to_string());
+            self.version_picker = Some(picker);
+            return;
+        };
+        let tag = version.tag.clone();
+        let source = picker.source.clone();
+        self.install_hub_release(source, Some(tag));
+    }
+
+    /// Download the highlighted hub source's latest release on a worker thread.
+    pub fn install_selected_hub_source(&mut self) {
+        let Some(source) = self.selected_hub_source().cloned() else {
+            self.status = "no hub source selected".to_string();
+            return;
+        };
+        self.install_hub_release(source, None);
+    }
+
+    /// Download one hub release (latest when `version` is `None`) and install
+    /// it under the core-provided versioned name.
+    fn install_hub_release(&mut self, source: HubSource, version: Option<String>) {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let paths = self.paths.clone();
         let kind = hub_kind_label(source.kind);
         let name = source.name.clone();
-        let label = format!("hub {kind}: {name}");
+        let version_label = version.as_deref().unwrap_or("latest");
+        let label = format!("hub {kind}: {name} {version_label}");
 
         self.tab = Tab::Logs;
-        self.push_log(format!("── hub: installing {kind} '{name}' ──"));
+        self.push_log(format!(
+            "── hub: installing {kind} '{name}' ({version_label}) ──"
+        ));
+
+        #[cfg(test)]
+        let install_hook = self.install_hook.clone();
+
         self.spawn_task(label, move |log| {
+            #[cfg(test)]
+            {
+                if let Some(hook) = install_hook {
+                    return hook(&source, version.as_deref(), log);
+                }
+            }
             let client = HubClient::new(&paths);
             let installed = client
-                .download_source(&source, log)
+                .install_from_hub(&source, version.as_deref(), None, log)
                 .map_err(|err| err.to_string())?;
             let message = format!(
                 "hub: installed {} '{}'",
@@ -958,6 +1147,87 @@ impl App {
         }
     }
 
+    /// Drain the background release-list worker.
+    fn poll_version_fetch(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.version_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut loaded = false;
+        for event in events {
+            match event {
+                VersionEvent::Log(line) => self.push_log(line),
+                VersionEvent::Loaded(result) => {
+                    loaded = true;
+                    self.version_rx = None;
+                    self.apply_version_result(result);
+                }
+            }
+        }
+
+        if disconnected && !loaded {
+            self.version_rx = None;
+            if let Some(picker) = self.version_picker.as_mut() {
+                picker.loading = false;
+                picker.error = Some("release worker stopped unexpectedly".to_string());
+            }
+            self.status = "release lookup failed — see Logs".to_string();
+            self.push_log("release worker stopped unexpectedly".to_string());
+        }
+    }
+
+    fn apply_version_result(&mut self, result: std::result::Result<Vec<ReleaseVersion>, String>) {
+        match result {
+            Ok(versions) => {
+                let count = versions.len();
+                let mut message = None;
+                if let Some(picker) = self.version_picker.as_mut() {
+                    picker.versions = versions;
+                    picker.selected = 0;
+                    picker.loading = false;
+                    picker.error = None;
+                    let name = picker.source.name.clone();
+                    message = Some(if count == 0 {
+                        format!("no releases for {name}")
+                    } else {
+                        format!("{count} releases for {name}")
+                    });
+                }
+                match message {
+                    Some(message) => {
+                        self.status = message.clone();
+                        self.push_log(format!("hub: {message}"));
+                    }
+                    None => self.push_log(format!(
+                        "hub: fetched {count} releases after the picker closed"
+                    )),
+                }
+            }
+            Err(err) => {
+                let open = self.version_picker.is_some();
+                if let Some(picker) = self.version_picker.as_mut() {
+                    picker.loading = false;
+                    picker.error = Some(err.clone());
+                }
+                if open {
+                    self.status = "release lookup failed — see Logs".to_string();
+                }
+                self.push_log(format!("release lookup failed: {err}"));
+            }
+        }
+    }
+
     fn refresh_components(&mut self) {
         self.drivers = scan_drivers(&self.paths.drivers_dir());
         self.containers = scan_containers(&self.paths, &self.games);
@@ -1186,6 +1456,46 @@ mod tests {
         field.value = value.to_string();
     }
 
+    fn release(tag: &str, published_at: Option<&str>) -> ReleaseVersion {
+        ReleaseVersion {
+            tag: tag.to_string(),
+            published_at: published_at.map(str::to_string),
+            assets: Vec::new(),
+        }
+    }
+
+    fn open_picker_with(app: &mut App, tags: &[&str]) {
+        let source = app.selected_hub_source().cloned().expect("hub source");
+        app.version_picker = Some(VersionPicker {
+            source,
+            versions: tags
+                .iter()
+                .enumerate()
+                .map(|(index, tag)| {
+                    let published = if index == 0 {
+                        Some("2026-02-03T00:00:00Z")
+                    } else {
+                        None
+                    };
+                    release(tag, published)
+                })
+                .collect(),
+            selected: 0,
+            loading: false,
+            error: None,
+        });
+    }
+
+    fn wait_for_idle(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.task_busy || app.version_picker.as_ref().is_some_and(|p| p.loading))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_launch();
+        }
+    }
+
     #[test]
     fn selection_clamps_at_both_ends() {
         let (_tmp, mut app) = app_with_games(&["a", "b"]);
@@ -1285,6 +1595,125 @@ mod tests {
             app.select_hub_next();
         }
         assert_eq!(app.selected_hub, app.hub_sources.len() - 1);
+    }
+
+    #[test]
+    fn opening_version_picker_fetches_releases_in_background() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let expected = vec![
+            release("v2.0.0", Some("2026-02-03T00:00:00Z")),
+            release("v1.0.0", None),
+        ];
+        let hook_versions = expected.clone();
+        app.release_hook = Some(std::sync::Arc::new(
+            move |_source: &HubSource, limit: usize| {
+                assert_eq!(limit, 15);
+                Ok(hook_versions.clone())
+            },
+        ));
+
+        let selected_name = app.selected_hub_source().unwrap().name.clone();
+        app.select_tab(Tab::Hub);
+        app.open_version_picker();
+
+        assert!(app.version_picker_open());
+        let picker = app.version_picker.as_ref().unwrap();
+        assert!(picker.loading);
+        assert_eq!(picker.source.name, selected_name);
+
+        wait_for_idle(&mut app);
+
+        let picker = app.version_picker.as_ref().unwrap();
+        assert!(!picker.loading);
+        assert!(picker.error.is_none());
+        assert_eq!(picker.versions, expected);
+        assert_eq!(picker.selected, 0);
+        assert!(app.log.iter().any(|line| line.contains("2 releases for")));
+    }
+
+    #[test]
+    fn version_picker_selection_clamps_at_both_ends() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        open_picker_with(&mut app, &["v1", "v2", "v3"]);
+
+        assert_eq!(app.version_picker.as_ref().unwrap().selected, 0);
+        app.select_version_previous();
+        assert_eq!(app.version_picker.as_ref().unwrap().selected, 0);
+        for _ in 0..10 {
+            app.select_version_next();
+        }
+        assert_eq!(app.version_picker.as_ref().unwrap().selected, 2);
+
+        app.handle_version_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.version_picker.as_ref().unwrap().selected, 1);
+        app.handle_version_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.version_picker.as_ref().unwrap().selected, 2);
+    }
+
+    #[test]
+    fn installing_selected_version_requests_the_exact_tag() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        open_picker_with(&mut app, &["v1.0.0", "v2.1.3"]);
+        let source_name = app.version_picker.as_ref().unwrap().source.name.clone();
+        app.version_picker.as_mut().unwrap().selected = 1;
+
+        let recorded: std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorder = recorded.clone();
+        app.install_hook = Some(std::sync::Arc::new(
+            move |source: &HubSource, version: Option<&str>, log: &mut dyn FnMut(&str)| {
+                log("hook install");
+                *recorder.lock().unwrap() =
+                    Some((source.name.clone(), version.map(str::to_string)));
+                Ok("installed".to_string())
+            },
+        ));
+
+        app.handle_version_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(!app.version_picker_open());
+        assert!(app.task_busy);
+        wait_for_idle(&mut app);
+        assert!(!app.task_busy);
+        assert_eq!(app.tab, Tab::Logs);
+
+        let request = recorded.lock().unwrap().clone();
+        assert_eq!(request, Some((source_name, Some("v2.1.3".to_string()))));
+        assert!(app.log.iter().any(|line| line.contains("hook install")));
+    }
+
+    #[test]
+    fn latest_install_request_has_no_version() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let source_name = app.selected_hub_source().unwrap().name.clone();
+        let recorded: std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorder = recorded.clone();
+        app.install_hook = Some(std::sync::Arc::new(
+            move |source: &HubSource, version: Option<&str>, _log: &mut dyn FnMut(&str)| {
+                *recorder.lock().unwrap() =
+                    Some((source.name.clone(), version.map(str::to_string)));
+                Ok("latest installed".to_string())
+            },
+        ));
+
+        app.install_selected_hub_source();
+        wait_for_idle(&mut app);
+
+        assert_eq!(recorded.lock().unwrap().clone(), Some((source_name, None)));
+    }
+
+    #[test]
+    fn escape_closes_version_picker_without_quitting() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        open_picker_with(&mut app, &["v1"]);
+        assert!(app.version_picker_open());
+
+        app.handle_version_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(!app.version_picker_open());
+        assert!(!app.should_quit);
+        assert!(app.status.contains("closed"));
     }
 
     #[test]

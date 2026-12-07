@@ -11,6 +11,7 @@
 
 #![cfg_attr(not(feature = "sdl2"), forbid(unsafe_code))]
 
+mod launch_selectors;
 mod state;
 mod theme;
 mod topbar;
@@ -136,6 +137,24 @@ mod tests {
             .iter()
             .any(|source| source.name.eq_ignore_ascii_case("purple-turnip")));
 
+        state.select_hub_source("wine-builds");
+        state.hub_versions = vec![
+            tdeck_core::ReleaseVersion {
+                tag: "11.23".to_string(),
+                published_at: None,
+                assets: vec![tdeck_core::hub::ReleaseAsset {
+                    name: "wine-builds-11.23.tar.zst".to_string(),
+                    url: "https://example.invalid/wine-builds-11.23.tar.zst".to_string(),
+                    size: None,
+                }],
+            },
+            tdeck_core::ReleaseVersion {
+                tag: "11.22".to_string(),
+                published_at: None,
+                assets: Vec::new(),
+            },
+        ];
+
         let mut context = imgui::Context::create();
         context.fonts().build_rgba32_texture();
         context.io_mut().display_size = [1280.0, 720.0];
@@ -147,6 +166,7 @@ mod tests {
         }
         let _draw_data = context.render();
         assert!(state.modal.is_some(), "hub modal stays open without a click");
+        assert_eq!(state.hub_versions.len(), 2, "version list survives a frame");
     }
 
     #[test]

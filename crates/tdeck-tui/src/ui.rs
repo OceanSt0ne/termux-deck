@@ -6,7 +6,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
-use crate::app::{hub_kind_label, App, Form, Tab};
+use crate::app::{hub_kind_label, App, Form, Tab, VersionPicker};
+use tdeck_core::hub::{HubSource, ReleaseVersion};
 
 const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
@@ -40,6 +41,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if let Some(form) = &app.modal {
         draw_modal(frame, area, form);
+    }
+    if let Some(picker) = &app.version_picker {
+        draw_version_picker(frame, area, picker);
     }
 }
 
@@ -448,7 +452,10 @@ fn draw_hub(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(DIM))
-        .title(format!(" Remote Hub - {} sources ", app.hub_sources.len()));
+        .title(format!(
+            " Remote Hub - {} sources · v pick version · i latest ",
+            app.hub_sources.len()
+        ));
 
     if app.hub_sources.is_empty() {
         frame.render_widget(
@@ -601,7 +608,9 @@ fn footer_hints(tab: Tab) -> Line<'static> {
         ],
         Tab::Hub => &[
             ("Up/Down", "select"),
-            ("Enter", "install"),
+            ("Enter", "versions"),
+            ("v", "versions"),
+            ("i", "latest"),
             ("/", "custom"),
             ("1-4/Tab", "tabs"),
             ("q", "quit"),
@@ -617,6 +626,168 @@ fn footer_hints(tab: Tab) -> Line<'static> {
         spans.push(Span::raw(format!(" {label}")));
     }
     Line::from(spans)
+}
+
+fn draw_version_picker(frame: &mut Frame, area: Rect, picker: &VersionPicker) {
+    let width = ((area.width as u32 * 72) / 100)
+        .max(40)
+        .min(area.width as u32) as u16;
+    let height = ((area.height as u32 * 70) / 100)
+        .max(9)
+        .min(area.height as u32) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            format!(" Releases · {} ", picker.source.name),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if picker.loading {
+        let lines = vec![
+            Line::from(Span::styled(
+                "Loading releases…",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "The lookup runs in the background; Esc closes.",
+                Style::default().fg(DIM),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+
+    if let Some(error) = &picker.error {
+        let lines = vec![
+            Line::from(Span::styled(
+                format!("error: {error}"),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Esc close · i latest release",
+                Style::default().fg(DIM),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+
+    if picker.versions.is_empty() {
+        let lines = vec![
+            Line::from("No releases found."),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Esc close · i latest release",
+                Style::default().fg(DIM),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
+
+    let items: Vec<ListItem> = picker
+        .versions
+        .iter()
+        .map(|version| {
+            let mut title = vec![Span::styled(
+                version.tag.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if let Some(published) = version.published_at.as_deref() {
+                title.push(Span::raw("  "));
+                title.push(Span::styled(
+                    published_label(published),
+                    Style::default().fg(DIM),
+                ));
+            }
+            ListItem::new(vec![
+                Line::from(title),
+                Line::from(Span::styled(
+                    version_assets(picker, version),
+                    Style::default().fg(DIM),
+                )),
+            ])
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(20, 55, 70))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default().with_selected(Some(picker.selected));
+    frame.render_stateful_widget(list, chunks[0], &mut state);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Up/Down select · Enter install exact tag · i latest · Esc close",
+            Style::default().fg(DIM),
+        )))
+        .wrap(Wrap { trim: true }),
+        chunks[1],
+    );
+}
+
+fn published_label(value: &str) -> String {
+    value
+        .split('T')
+        .next()
+        .filter(|date| !date.is_empty())
+        .unwrap_or(value)
+        .to_string()
+}
+
+fn version_assets(picker: &VersionPicker, version: &ReleaseVersion) -> String {
+    if version.assets.is_empty() {
+        return if is_box64_source(&picker.source) {
+            "(source build)".to_string()
+        } else {
+            "(no suitable asset)".to_string()
+        };
+    }
+    version
+        .assets
+        .iter()
+        .map(|asset| asset.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn is_box64_source(source: &HubSource) -> bool {
+    source.name.eq_ignore_ascii_case("box64")
+        || source
+            .repo
+            .as_deref()
+            .map(|repo| {
+                repo.rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case("box64")
+            })
+            .unwrap_or(false)
 }
 
 fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {

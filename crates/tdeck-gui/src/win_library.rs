@@ -2,6 +2,7 @@
 
 use imgui::{Condition, Key, StyleColor, Ui, WindowFlags};
 
+use crate::launch_selectors;
 use crate::state::{FormKind, GuiState};
 use crate::theme;
 use tdeck_core::PerfPreset;
@@ -14,12 +15,13 @@ const TEXT: [f32; 4] = [0.90, 0.93, 0.96, 1.0];
 pub fn draw(ui: &Ui, state: &mut GuiState) {
     ui.window("Flight Deck - Library & Quick Launch")
         .position([16.0, 70.0], Condition::FirstUseEver)
-        .size([600.0, 470.0], Condition::FirstUseEver)
+        .size([600.0, 590.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
         .build(|| {
             draw_header(ui, state);
             draw_search(ui, state);
             draw_details(ui, state);
+            launch_selectors::draw(ui, state, "LAUNCH OPTIONS");
             draw_performance(ui, state);
             draw_actions(ui, state);
             draw_status(ui, state);

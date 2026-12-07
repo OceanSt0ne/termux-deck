@@ -8,7 +8,10 @@ use clap::{Args, Parser, Subcommand};
 use tdeck_core::config::{load_games_report, save_game};
 use tdeck_core::containers::{create_container, load_container, scan_containers};
 use tdeck_core::drivers::{import_driver, scan_drivers};
-use tdeck_core::hub::{available_sources, HubClient, HubKind, HubSource};
+use tdeck_core::hub::{
+    available_sources, download_url, fetch_repo_releases, fetch_source_releases, install_from_hub,
+    HubKind, HubSource,
+};
 use tdeck_core::runners::{resolve, scan_runners, which};
 use tdeck_core::session::detect;
 use tdeck_core::{
@@ -26,8 +29,9 @@ use tdeck_core::{
     long_about = "TermuxDeck runs Windows games through Wine/Proton with isolated \
                   graphics drivers and per-game Wine containers. Without a subcommand it \
                   opens the TUI outside a display session and the native imgui window inside \
-                  Wayland or X11. `tdeck hub` lists and installs drivers, Wine runners and \
-                  DXVK builds from the remote catalogue."
+                  Wayland or X11. `tdeck hub` lists the catalogue, shows release tags for a \
+                  source and installs drivers, Wine runners and DXVK builds; pin one with \
+                  `--version <tag>` or `--asset <name>`."
 )]
 struct Cli {
     /// Override the data root (default: ~/.local/share/termux-deck)
@@ -88,7 +92,7 @@ enum Command {
     },
     /// List available Wine/Proton runners
     Runners,
-    /// List and install drivers, Wine runners and DXVK builds
+    /// List, inspect and install drivers, Wine runners and DXVK builds
     Hub {
         #[command(subcommand)]
         action: HubCommand,
@@ -99,6 +103,11 @@ enum Command {
 enum HubCommand {
     /// Print every available hub source
     List,
+    /// Print release tags and assets for a hub source or owner/repo
+    Versions {
+        /// Source name or owner/repo
+        id_or_repo: String,
+    },
     /// Download and install one hub source
     Install {
         /// Source name, owner/repo, or direct archive URL
@@ -106,6 +115,12 @@ enum HubCommand {
         /// Component kind; required for direct URLs and uncatalogued owner/repo sources
         #[arg(long, value_parser = ["driver","runner","dxvk"])]
         kind: Option<String>,
+        /// Release tag to install, e.g. 11.23 or v26.1.0
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+        /// Exact release asset name to download
+        #[arg(long, value_name = "NAME")]
+        asset: Option<String>,
     },
 }
 
@@ -235,9 +250,19 @@ fn run() -> Result<u8> {
         Some(Command::Runners) => runners_command(&paths),
         Some(Command::Hub { action }) => match action {
             HubCommand::List => hub_list(&paths),
-            HubCommand::Install { id_or_repo, kind } => {
-                hub_install(&paths, &id_or_repo, kind.as_deref())
-            }
+            HubCommand::Versions { id_or_repo } => hub_versions(&paths, &id_or_repo),
+            HubCommand::Install {
+                id_or_repo,
+                kind,
+                version,
+                asset,
+            } => hub_install(
+                &paths,
+                &id_or_repo,
+                kind.as_deref(),
+                version.as_deref(),
+                asset.as_deref(),
+            ),
         },
         None => frontend(paths, cli.tui, cli.gui),
     }
@@ -454,14 +479,65 @@ fn hub_list(paths: &DeckPaths) -> Result<u8> {
     Ok(0)
 }
 
-fn hub_install(paths: &DeckPaths, query: &str, kind_override: Option<&str>) -> Result<u8> {
+fn hub_versions(paths: &DeckPaths, query: &str) -> Result<u8> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("hub source is empty; run `tdeck hub list` to see available sources");
+    }
+    let sources = available_sources(paths);
+
+    let (label, versions) = if let Some(source) = find_hub_source(&sources, query) {
+        let versions = fetch_source_releases(source, 15)
+            .with_context(|| format!("list hub releases for '{}'", source.name))?;
+        (source.name.clone(), versions)
+    } else if is_hub_repo(query) {
+        let repo = query.trim_end_matches('/');
+        let versions = fetch_repo_releases(repo, 15)
+            .with_context(|| format!("list GitHub releases for '{repo}'"))?;
+        (repo.to_string(), versions)
+    } else {
+        bail!("unknown hub source '{query}'; run `tdeck hub list` to see available sources");
+    };
+
+    if versions.is_empty() {
+        println!("no releases found for {label}");
+        return Ok(0);
+    }
+
+    println!("{label}: {} release(s)", versions.len());
+    for version in &versions {
+        match version.published_at.as_deref() {
+            Some(published) => println!(
+                "{}  {}",
+                version.tag,
+                published.split('T').next().unwrap_or(published)
+            ),
+            None => println!("{}", version.tag),
+        }
+        if version.assets.is_empty() {
+            println!("  (source build)");
+        } else {
+            for asset in &version.assets {
+                println!("  {}", asset.name);
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn hub_install(
+    paths: &DeckPaths,
+    query: &str,
+    kind_override: Option<&str>,
+    version: Option<&str>,
+    asset: Option<&str>,
+) -> Result<u8> {
     let query = query.trim();
     if query.is_empty() {
         bail!("hub source is empty; run `tdeck hub list` to see available sources");
     }
     let kind_override = kind_override.map(parse_hub_kind).transpose()?;
     let sources = available_sources(paths);
-    let client = HubClient::new(paths);
     let mut log = |line: &str| println!("{line}");
 
     let installed = if let Some(source) = find_hub_source(&sources, query) {
@@ -469,14 +545,15 @@ fn hub_install(paths: &DeckPaths, query: &str, kind_override: Option<&str>) -> R
         if let Some(kind) = kind_override {
             source.kind = kind;
         }
-        client
-            .download_source(&source, &mut log)
+        install_from_hub(paths, &source, version, asset, &mut log)
             .with_context(|| format!("install hub source '{}'", source.name))?
     } else if is_hub_url(query) {
+        if version.is_some() || asset.is_some() {
+            bail!("version selection requires a GitHub repository source");
+        }
         let kind = kind_override
             .ok_or_else(|| anyhow::anyhow!("direct URLs need --kind driver|runner|dxvk"))?;
-        client
-            .download_url(query, None, Some(kind), &mut log)
+        download_url(paths, query, None, Some(kind), &mut log)
             .with_context(|| format!("install hub URL {query}"))?
     } else if query.contains('/') {
         let kind = kind_override.ok_or_else(|| {
@@ -493,8 +570,7 @@ fn hub_install(paths: &DeckPaths, query: &str, kind_override: Option<&str>) -> R
             asset: None,
             description: None,
         };
-        client
-            .download_source(&source, &mut log)
+        install_from_hub(paths, &source, version, asset, &mut log)
             .with_context(|| format!("install hub repo '{query}'"))?
     } else {
         bail!("unknown hub source '{query}'; run `tdeck hub list` to see available sources");
@@ -510,14 +586,26 @@ fn hub_install(paths: &DeckPaths, query: &str, kind_override: Option<&str>) -> R
 }
 
 fn find_hub_source<'a>(sources: &'a [HubSource], query: &str) -> Option<&'a HubSource> {
-    sources.iter().find(|source| {
-        source.name.eq_ignore_ascii_case(query)
-            || source
-                .repo
-                .as_deref()
-                .map(|repo| repo.eq_ignore_ascii_case(query))
-                .unwrap_or(false)
-    })
+    sources
+        .iter()
+        .find(|source| source.name.eq_ignore_ascii_case(query))
+        .or_else(|| {
+            sources.iter().find(|source| {
+                source
+                    .repo
+                    .as_deref()
+                    .map(|repo| repo.eq_ignore_ascii_case(query))
+                    .unwrap_or(false)
+            })
+        })
+}
+
+fn is_hub_repo(query: &str) -> bool {
+    let trimmed = query.trim_end_matches('/');
+    !trimmed.is_empty()
+        && !trimmed.contains("://")
+        && !trimmed.starts_with('/')
+        && trimmed.matches('/').count() == 1
 }
 
 fn is_hub_url(query: &str) -> bool {
@@ -909,11 +997,64 @@ mod tests {
             Cli::try_parse_from(["tdeck", "hub", "install", "turnip", "--kind", "driver"]).unwrap();
         match cli.command {
             Some(Command::Hub {
-                action: HubCommand::Install { id_or_repo, kind },
+                action:
+                    HubCommand::Install {
+                        id_or_repo,
+                        kind,
+                        version,
+                        asset,
+                    },
             }) => {
                 assert_eq!(id_or_repo, "turnip");
                 assert_eq!(kind.as_deref(), Some("driver"));
+                assert!(version.is_none());
+                assert!(asset.is_none());
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tdeck",
+            "hub",
+            "install",
+            "wine-builds",
+            "--version",
+            "11.23",
+            "--asset",
+            "wine-11.23-amd64.tar.xz",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Hub {
+                action:
+                    HubCommand::Install {
+                        id_or_repo,
+                        kind,
+                        version,
+                        asset,
+                    },
+            }) => {
+                assert_eq!(id_or_repo, "wine-builds");
+                assert!(kind.is_none());
+                assert_eq!(version.as_deref(), Some("11.23"));
+                assert_eq!(asset.as_deref(), Some("wine-11.23-amd64.tar.xz"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "hub", "versions", "purple-turnip"]).unwrap();
+        match cli.command {
+            Some(Command::Hub {
+                action: HubCommand::Versions { id_or_repo },
+            }) => assert_eq!(id_or_repo, "purple-turnip"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "hub", "versions", "owner/repo"]).unwrap();
+        match cli.command {
+            Some(Command::Hub {
+                action: HubCommand::Versions { id_or_repo },
+            }) => assert_eq!(id_or_repo, "owner/repo"),
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -942,14 +1083,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
 
-        let err = hub_install(&paths, "definitely-not-a-source", None).unwrap_err();
+        let err = hub_install(&paths, "definitely-not-a-source", None, None, None).unwrap_err();
         assert!(err.to_string().contains("tdeck hub list"));
 
-        let err = hub_install(&paths, "owner/repo", None).unwrap_err();
+        let err = hub_install(&paths, "owner/repo", None, None, None).unwrap_err();
         assert!(err.to_string().contains("--kind"));
 
-        let err = hub_install(&paths, "https://example.test/turnip.zip", None).unwrap_err();
+        let err =
+            hub_install(&paths, "https://example.test/turnip.zip", None, None, None).unwrap_err();
         assert!(err.to_string().contains("--kind"));
+
+        let err = hub_install(
+            &paths,
+            "https://example.test/turnip.zip",
+            Some("driver"),
+            Some("v1"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires a GitHub repository source"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn hub_versions_rejects_unknown_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+
+        let err = hub_versions(&paths, "definitely-not-a-source").unwrap_err();
+        assert!(err.to_string().contains("tdeck hub list"));
+
+        let err = hub_versions(&paths, "   ").unwrap_err();
+        assert!(err.to_string().contains("hub source is empty"));
+
+        assert!(hub_versions(&paths, "owner/repo/extra").is_err());
     }
 
     #[test]

@@ -18,16 +18,18 @@ use tdeck_core::containers::{
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
-use tdeck_core::hub::{available_sources, builtin_sources, HubClient, HubKind, HubSource};
+use tdeck_core::hub::{
+    available_sources, builtin_sources, HubClient, HubKind, HubSource, ReleaseVersion,
+};
 use tdeck_core::launch::launch_game;
-use tdeck_core::runners::scan_runners;
+use tdeck_core::runners::scan_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
     container_status, kill_container, launch_container_desktop_with, launch_container_tool_with,
     set_container_defaults, set_container_runner, ContainerDefaults, ContainerLaunchOptions,
     ContainerStatus, ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile,
-    GameConfig, PerfPreset, Result, RunnerKind, Tweaks, WineArch, X11Backend,
+    GameConfig, PerfPreset, Result, RunnerInfo, RunnerKind, Tweaks, WineArch, X11Backend,
 };
 
 /// Tabs of the native launcher.
@@ -288,6 +290,7 @@ enum LaunchEvent {
 #[derive(Debug)]
 enum TaskEvent {
     Log(String),
+    Releases(Vec<ReleaseVersion>),
     Done(std::result::Result<String, String>),
 }
 
@@ -305,8 +308,18 @@ pub struct GuiState {
     pub driver_search: String,
     pub task_label: String,
     pub dxvk_profiles: Vec<DxvkProfile>,
-    pub runners: Vec<(String, RunnerKind, Option<PathBuf>)>,
+    pub runners: Vec<RunnerInfo>,
     pub hub_sources: Vec<HubSource>,
+    /// Source selected for release browsing in the Remote Hub modal.
+    pub hub_selected_source: Option<String>,
+    /// Releases fetched for the selected source, newest first.
+    pub hub_versions: Vec<ReleaseVersion>,
+    /// Index into [`GuiState::hub_versions`].
+    pub hub_version_index: usize,
+    /// Last status reported under the Hub action buttons.
+    pub hub_status: String,
+    /// Last fetch/install error shown under the Hub action buttons.
+    pub hub_error: Option<String>,
     pub hub_input: String,
     /// Index into the hub kind combo (`driver`, `runner`, `dxvk`).
     pub hub_kind: usize,
@@ -350,7 +363,7 @@ impl GuiState {
         let drivers = scan_drivers(&paths.drivers_dir());
         let containers = scan_containers(&paths, &games);
         let dxvk_profiles = scan_dxvk(&paths.dxvk_dir());
-        let runners = scan_runners(&paths);
+        let runners = scan_runner_info(&paths);
         let hub_sources = available_sources(&paths);
 
         let mut log = vec![format!(
@@ -379,6 +392,11 @@ impl GuiState {
             dxvk_profiles,
             runners,
             hub_sources,
+            hub_selected_source: None,
+            hub_versions: Vec::new(),
+            hub_version_index: 0,
+            hub_status: String::new(),
+            hub_error: None,
             hub_input: String::new(),
             hub_kind: 0,
             launch_options: ContainerLaunchOptions::default(),
@@ -436,8 +454,19 @@ impl GuiState {
         self.drivers = scan_drivers(&self.paths.drivers_dir());
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk_profiles = scan_dxvk(&self.paths.dxvk_dir());
-        self.runners = scan_runners(&self.paths);
+        self.runners = scan_runner_info(&self.paths);
         self.hub_sources = available_sources(&self.paths);
+        if let Some(name) = self.hub_selected_source.as_deref() {
+            if !self
+                .hub_sources
+                .iter()
+                .any(|source| source.name.eq_ignore_ascii_case(name))
+            {
+                self.hub_selected_source = None;
+                self.hub_versions.clear();
+                self.hub_version_index = 0;
+            }
+        }
 
         if let Some(id) = selected_id {
             if let Some(index) = self.games.iter().position(|game| game.id == id) {
@@ -810,6 +839,50 @@ impl GuiState {
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// Runner dropdown choices as `(display label, raw runner name)`.
+    ///
+    /// The label carries the detected architecture and Box64 wrapper, while
+    /// the raw name is what gets stored in the launch options.
+    pub fn runner_choices(&self) -> Vec<(String, String)> {
+        let mut choices = vec![("system".to_string(), "system".to_string())];
+        for info in &self.runners {
+            if choices.iter().any(|(_, value)| value == &info.name) {
+                continue;
+            }
+            choices.push((info.display_label(), info.name.clone()));
+        }
+        if tdeck_core::runners::which("proton").is_some()
+            && !choices
+                .iter()
+                .any(|(_, value)| value.eq_ignore_ascii_case("proton"))
+        {
+            choices.push(("proton".to_string(), "proton".to_string()));
+        }
+        choices
+    }
+
+    /// Driver dropdown choices. Installed directory names are kept verbatim.
+    pub fn driver_choices(&self) -> Vec<String> {
+        let mut names = vec!["system".to_string()];
+        for driver in &self.drivers {
+            if !names.iter().any(|existing| existing == &driver.name) {
+                names.push(driver.name.clone());
+            }
+        }
+        names
+    }
+
+    /// DXVK dropdown choices: `none` plus every installed release directory.
+    pub fn dxvk_choices(&self) -> Vec<String> {
+        let mut names = vec!["none".to_string()];
+        for profile in &self.dxvk_profiles {
+            if !names.iter().any(|existing| existing == &profile.name) {
+                names.push(profile.name.clone());
+            }
+        }
+        names
     }
 
     /// Highlight a container by index, clamped to the available range.
@@ -1432,7 +1505,10 @@ impl GuiState {
         let (tx, rx) = mpsc::channel();
         self.task_busy = true;
         self.task_failed = false;
+        self.task_label = format!("hub: {query}");
         self.task_rx = Some(rx);
+        self.hub_error = None;
+        self.hub_status = format!("installing {query} (latest)...");
         self.log(format!("-- hub: {query} --"));
         self.status = format!("resolving {query}...");
 
@@ -1455,7 +1531,7 @@ impl GuiState {
                     });
                 let installed = if let Some(source) = source {
                     client
-                        .download_source(&source, &mut log)
+                        .install_from_hub(&source, None, None, &mut log)
                         .map_err(|err| err.to_string())?
                 } else if query.starts_with("http://") || query.starts_with("https://") {
                     client
@@ -1477,7 +1553,7 @@ impl GuiState {
                         description: None,
                     };
                     client
-                        .download_source(&source, &mut log)
+                        .install_from_hub(&source, None, None, &mut log)
                         .map_err(|err| err.to_string())?
                 } else {
                     return Err(format!(
@@ -1490,6 +1566,164 @@ impl GuiState {
                     installed.name
                 ))
             })();
+            let _ = tx.send(TaskEvent::Done(result));
+        });
+    }
+
+    /// Select the source whose releases are browsed in the Remote Hub modal.
+    pub fn select_hub_source(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let changed = self.hub_selected_source.as_deref() != Some(name);
+        self.hub_selected_source = Some(name.to_string());
+        if changed {
+            self.hub_versions.clear();
+            self.hub_version_index = 0;
+            self.hub_error = None;
+            self.hub_status = format!("selected {name}; fetch versions to browse releases");
+        }
+    }
+
+    /// The hub source currently selected for release browsing.
+    pub fn selected_hub_source(&self) -> Option<&HubSource> {
+        let name = self.hub_selected_source.as_deref()?;
+        self.hub_sources
+            .iter()
+            .find(|source| source.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Highlight a fetched release, clamped to the available range.
+    pub fn select_hub_version(&mut self, index: usize) {
+        if self.hub_versions.is_empty() {
+            self.hub_version_index = 0;
+            return;
+        }
+        self.hub_version_index = index.min(self.hub_versions.len() - 1);
+    }
+
+    pub fn selected_hub_release(&self) -> Option<&ReleaseVersion> {
+        self.hub_versions.get(self.hub_version_index)
+    }
+
+    pub fn selected_hub_tag(&self) -> Option<&str> {
+        self.selected_hub_release()
+            .map(|release| release.tag.as_str())
+    }
+
+    /// Source and tag used by the next pinned install.
+    ///
+    /// Pure so the GUI tests can verify the selected tag without a network.
+    pub fn selected_hub_install_request(
+        &self,
+    ) -> std::result::Result<(HubSource, String), String> {
+        let source = self
+            .selected_hub_source()
+            .cloned()
+            .ok_or_else(|| "select a hub source first".to_string())?;
+        let tag = self
+            .selected_hub_tag()
+            .map(str::to_string)
+            .ok_or_else(|| format!("fetch versions for '{}' and choose a release first", source.name))?;
+        Ok((source, tag))
+    }
+
+    /// Fetch up to 15 releases for the selected source on a worker thread.
+    pub fn fetch_hub_versions(&mut self) {
+        if self.task_busy {
+            self.hub_error = Some("a background task is already running".to_string());
+            return;
+        }
+        let Some(source) = self.selected_hub_source().cloned() else {
+            self.hub_error = Some("select a hub source first".to_string());
+            return;
+        };
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        self.task_busy = true;
+        self.task_failed = false;
+        self.task_label = format!("hub versions: {}", source.name);
+        self.task_rx = Some(rx);
+        self.hub_error = None;
+        self.hub_status = format!("fetching releases for {}...", source.name);
+        self.log(format!("-- hub versions: {} --", source.name));
+
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let log = move |line: &str| {
+                let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            let client = HubClient::new(&paths);
+            let result = client.fetch_source_releases(&source, 15);
+            let message = match result {
+                Ok(releases) => {
+                    log(&format!("{} release(s) for {}", releases.len(), source.name));
+                    for release in &releases {
+                        log(&release_label(release));
+                    }
+                    let count = releases.len();
+                    let _ = tx.send(TaskEvent::Releases(releases));
+                    Ok(format!("fetched {count} release(s) for {}", source.name))
+                }
+                Err(err) => {
+                    let message = format!("could not fetch versions for {}: {err}", source.name);
+                    log(&message);
+                    Err(message)
+                }
+            };
+            let _ = tx.send(TaskEvent::Done(message));
+        });
+    }
+
+    /// Install the highlighted release of the selected source.
+    pub fn install_selected_hub_version(&mut self) {
+        if self.task_busy {
+            self.hub_error = Some("a background task is already running".to_string());
+            return;
+        }
+        match self.selected_hub_install_request() {
+            Ok((source, tag)) => self.start_hub_install(source, Some(tag)),
+            Err(err) => {
+                self.hub_error = Some(err.clone());
+                self.status = err;
+            }
+        }
+    }
+
+    /// Shared background worker for pinned and latest hub installs.
+    fn start_hub_install(&mut self, source: HubSource, version: Option<String>) {
+        if self.task_busy {
+            self.hub_error = Some("a background task is already running".to_string());
+            return;
+        }
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        self.task_busy = true;
+        self.task_failed = false;
+        self.task_label = format!("hub: {}", source.name);
+        self.task_rx = Some(rx);
+        self.hub_error = None;
+        let version_label = version.as_deref().unwrap_or("latest");
+        self.hub_status = format!("installing {} ({version_label})...", source.name);
+        self.log(format!("-- hub: {} ({version_label}) --", source.name));
+
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let mut log = move |line: &str| {
+                let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            let client = HubClient::new(&paths);
+            let result = client
+                .install_from_hub(&source, version.as_deref(), None, &mut log)
+                .map(|installed| {
+                    format!(
+                        "installed {} '{}'",
+                        hub_kind_label(installed.kind),
+                        installed.name
+                    )
+                })
+                .map_err(|err| err.to_string());
             let _ = tx.send(TaskEvent::Done(result));
         });
     }
@@ -1607,19 +1841,32 @@ impl GuiState {
         for event in events {
             match event {
                 TaskEvent::Log(line) => self.log.push(line),
+                TaskEvent::Releases(releases) => {
+                    self.hub_version_index = 0;
+                    self.hub_status = format!("{} release(s) loaded", releases.len());
+                    self.hub_versions = releases;
+                }
                 TaskEvent::Done(result) => {
                     done = true;
                     self.task_busy = false;
+                    let hub_task = self.task_label.starts_with("hub");
                     match result {
                         Ok(message) => {
                             self.task_failed = false;
                             self.log(message.clone());
-                            self.status = message;
+                            self.status = message.clone();
+                            if hub_task {
+                                self.hub_status = message;
+                                self.hub_error = None;
+                            }
                         }
                         Err(err) => {
                             self.task_failed = true;
                             self.status = format!("task failed: {err}");
                             self.log.push(format!("task failed: {err}"));
+                            if hub_task {
+                                self.hub_error = Some(err);
+                            }
                         }
                     }
                 }
@@ -1628,11 +1875,15 @@ impl GuiState {
 
         if done || disconnected {
             self.task_rx = None;
+            let hub_task = self.task_label.starts_with("hub");
             self.task_label.clear();
             if disconnected && !done {
                 self.task_busy = false;
                 self.task_failed = true;
                 self.log("background worker stopped unexpectedly");
+                if hub_task {
+                    self.hub_error = Some("hub worker stopped unexpectedly".to_string());
+                }
             }
         }
         if done {
@@ -1781,6 +2032,23 @@ fn unique_id(games_dir: &Path, base: &str) -> String {
     base.to_string()
 }
 
+/// Combo label for one release: tag plus its suitable asset names.
+///
+/// Box64 releases without a published asset fall back to a source build, so
+/// they are shown as `(source build)`.
+pub fn release_label(release: &ReleaseVersion) -> String {
+    if release.assets.is_empty() {
+        return format!("{} (source build)", release.tag);
+    }
+    let assets = release
+        .assets
+        .iter()
+        .map(|asset| asset.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{} | {assets}", release.tag)
+}
+
 pub fn hub_kind_label(kind: HubKind) -> &'static str {
     match kind {
         HubKind::Driver => "driver",
@@ -1822,6 +2090,39 @@ mod tests {
         let dir = state.paths.drivers_dir().join(name);
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(dir.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
+    }
+
+    fn write_elf(path: &Path, machine: u16) {
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[18..20].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(path, header).unwrap();
+    }
+
+    fn add_runner(state: &GuiState, name: &str, machine: u16, with_box64: bool) {
+        let dir = state.paths.runners_dir().join(name);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        write_elf(&dir.join("bin/wine"), machine);
+        if with_box64 {
+            let box64 = state.paths.runners_dir().join("box64-v0.3.6/bin");
+            std::fs::create_dir_all(&box64).unwrap();
+            write_elf(&box64.join("box64"), 0xB7);
+        }
+    }
+
+    fn release(tag: &str, assets: &[&str]) -> ReleaseVersion {
+        ReleaseVersion {
+            tag: tag.to_string(),
+            published_at: None,
+            assets: assets
+                .iter()
+                .map(|name| tdeck_core::hub::ReleaseAsset {
+                    name: (*name).to_string(),
+                    url: format!("https://example.invalid/{name}"),
+                    size: None,
+                })
+                .collect(),
+        }
     }
 
     #[test]
@@ -2703,5 +3004,108 @@ mod tests {
         }
         assert!(!state.task_busy, "container launch worker did not finish");
         assert!(state.task_label.is_empty());
+    }
+
+    #[test]
+    fn runner_choices_show_label_but_keep_raw_name() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        add_runner(&state, "wine-builds-11.23", 0x3E, true);
+        state.refresh();
+
+        let choices = state.runner_choices();
+        let (label, value) = choices
+            .iter()
+            .find(|(_, value)| value == "wine-builds-11.23")
+            .expect("installed runner is listed");
+        assert_eq!(value, "wine-builds-11.23");
+        assert_eq!(label, "wine-builds-11.23 [x86_64 -> box64]");
+
+        // Selecting by raw name keeps that raw name in the launch options.
+        state.launch_options.runner = Some(value.clone());
+        let index = choices
+            .iter()
+            .position(|(_, candidate)| candidate == value)
+            .unwrap();
+        assert_eq!(choices[index].1, "wine-builds-11.23");
+        assert_eq!(
+            state.launch_options.runner.as_deref(),
+            Some("wine-builds-11.23")
+        );
+        assert!(choices[index].0.contains("x86_64 -> box64"));
+    }
+
+    #[test]
+    fn driver_choices_keep_full_versioned_names() {
+        let (_tmp, state) = state_with_games(&[]);
+        add_driver(&state, "purple-turnip-v26.1.0");
+        let mut state = state;
+        state.refresh();
+        let names = state.driver_choices();
+        assert!(names.iter().any(|name| name == "system"));
+        assert!(names
+            .iter()
+            .any(|name| name == "purple-turnip-v26.1.0"));
+    }
+
+    #[test]
+    fn hub_version_selection_drives_the_install_request() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.select_hub_source("wine-builds");
+        state.hub_versions = vec![
+            release("11.23", &["wine-builds-11.23.tar.zst"]),
+            release("11.22", &["wine-builds-11.22.tar.zst"]),
+        ];
+
+        state.select_hub_version(1);
+        assert_eq!(state.selected_hub_tag(), Some("11.22"));
+        let (source, tag) = state.selected_hub_install_request().unwrap();
+        assert_eq!(source.name, "wine-builds");
+        assert_eq!(tag, "11.22");
+
+        // Out-of-range indices clamp to the last release.
+        state.select_hub_version(99);
+        assert_eq!(state.selected_hub_tag(), Some("11.22"));
+    }
+
+    #[test]
+    fn release_label_reports_assets_or_a_source_build() {
+        let with_asset = release("11.23", &["wine-builds-11.23.tar.zst"]);
+        assert_eq!(
+            release_label(&with_asset),
+            "11.23 | wine-builds-11.23.tar.zst"
+        );
+        let box64 = release("v0.3.6", &[]);
+        assert_eq!(release_label(&box64), "v0.3.6 (source build)");
+    }
+
+    #[test]
+    fn hub_modal_keeps_unsaved_launch_options() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.launch_options.runner = Some("wine-builds-11.23".to_string());
+        state.launch_options.driver = Some("purple-turnip-v26.1.0".to_string());
+        state.launch_options.dxvk = Some("2.5.3".to_string());
+        state.launch_options.resolution = Some("1600x720".to_string());
+        state.launch_options.x11_backend = Some(X11Backend::TermuxX11);
+
+        state.open_modal(FormKind::Hub);
+        state.close_modal();
+
+        assert_eq!(
+            state.launch_options.runner.as_deref(),
+            Some("wine-builds-11.23")
+        );
+        assert_eq!(
+            state.launch_options.driver.as_deref(),
+            Some("purple-turnip-v26.1.0")
+        );
+        assert_eq!(state.launch_options.dxvk.as_deref(), Some("2.5.3"));
+        assert_eq!(
+            state.launch_options.resolution.as_deref(),
+            Some("1600x720")
+        );
+        assert_eq!(
+            state.launch_options.x11_backend,
+            Some(X11Backend::TermuxX11)
+        );
     }
 }

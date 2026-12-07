@@ -37,15 +37,16 @@ pub use discover::{
 };
 pub use error::{Error, Result};
 pub use hub::{
-    available_sources, builtin_sources, load_hub, save_hub, HubConfig, HubKind, HubSource,
-    InstalledComponent,
+    available_sources, builtin_sources, fetch_repo_releases, fetch_source_releases,
+    install_from_hub, load_hub, save_hub, HubConfig, HubKind, HubSource, InstalledComponent,
+    ReleaseAsset, ReleaseVersion,
 };
 pub use launch::{launch_game, launch_game_with_x11_backend, LaunchPlan};
 pub use models::{
-    ContainerInfo, DriverKind, DriverProfile, DxvkProfile, GameConfig, RunnerInfo, RunnerKind,
-    WineArch,
+    ContainerInfo, DriverKind, DriverProfile, DxvkProfile, GameConfig, RunnerKind, WineArch,
 };
 pub use paths::DeckPaths;
+pub use runners::{detect_binary_arch, scan_runner_info, BinaryArch, RunnerInfo};
 pub use session::{SessionInfo, SessionMode};
 pub use telemetry::{collect as collect_telemetry, TelemetrySnapshot};
 pub use tweaks::{

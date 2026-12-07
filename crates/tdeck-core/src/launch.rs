@@ -48,6 +48,8 @@ pub struct LaunchPlan {
     pub display: Option<String>,
     pub virtual_desktop: bool,
     pub wineserver: Option<PathBuf>,
+    /// Box64 wrapper for an x86/x86_64 `wineserver`, if needed.
+    pub wineserver_wrapper: Option<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -149,6 +151,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         display,
         virtual_desktop,
         wineserver: spec.runtime.wineserver.clone(),
+        wineserver_wrapper: spec.runtime.wineserver_wrapper.clone(),
     })
 }
 
@@ -198,14 +201,22 @@ pub fn execute(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) -> Result<ExitStatu
 
 /// Kill the wineserver of this prefix after the game exits. Best effort.
 pub fn shutdown_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
-    let program = plan
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(wrapper) = &plan.wineserver_wrapper {
+        parts.push(wrapper.to_string_lossy().to_string());
+    }
+    let wineserver = plan
         .wineserver
         .clone()
         .or_else(|| runners::which("wineserver"))
         .unwrap_or_else(|| PathBuf::from("wineserver"));
-    log(&format!("wineserver -k ({})", program.display()));
+    parts.push(wineserver.to_string_lossy().to_string());
+    parts.push("-k".to_string());
+
+    log(&format!("wineserver -k ({})", parts.join(" ")));
+    let program = parts.remove(0);
     let status = Command::new(&program)
-        .arg("-k")
+        .args(&parts)
         .env_clear()
         .envs(&plan.env)
         .stdin(Stdio::null())
@@ -369,6 +380,8 @@ mod tests {
             wine: PathBuf::from("/usr/bin/wine"),
             wineserver: Some(PathBuf::from("/usr/bin/wineserver")),
             wrapper: None,
+            arch: Some(crate::runners::BinaryArch::Aarch64),
+            wineserver_wrapper: None,
             label: "test wine".into(),
         };
         (game, container, driver, runtime)
@@ -552,6 +565,49 @@ mod tests {
         assert_eq!(plan.program, PathBuf::from("/usr/bin/box64"));
         assert_eq!(plan.args[0], "/usr/bin/wine");
         assert!(plan.args[1].ends_with("witcher3.exe"));
+    }
+
+    #[test]
+    fn plan_carries_the_wineserver_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, mut runtime) = fixture(tmp.path());
+        runtime.wineserver_wrapper = Some(PathBuf::from("/usr/bin/box64"));
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(
+            plan.wineserver_wrapper,
+            Some(PathBuf::from("/usr/bin/box64"))
+        );
+    }
+
+    #[test]
+    fn shutdown_logs_the_wrapped_wineserver_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        plan.wineserver = Some(PathBuf::from("/nonexistent/wineserver"));
+        plan.wineserver_wrapper = Some(PathBuf::from("/usr/bin/box64"));
+        let mut lines = Vec::new();
+        shutdown_wineserver(&plan, &mut |line| lines.push(line.to_string()));
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("wineserver -k (/usr/bin/box64 /nonexistent/wineserver -k)")
+        );
     }
 
     #[test]

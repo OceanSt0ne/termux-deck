@@ -8,7 +8,9 @@
 
 use imgui::{Condition, Key, Ui, WindowFlags};
 
-use crate::state::{hub_kind_label, runner_kind_label, FormKind, FormState, GuiState, GuiTab};
+use crate::state::{
+    hub_kind_label, release_label, runner_kind_label, FormKind, FormState, GuiState, GuiTab,
+};
 
 const ACCENT: [f32; 4] = [0.34, 0.86, 1.0, 1.0];
 const DIM: [f32; 4] = [0.55, 0.60, 0.66, 1.0];
@@ -328,11 +330,11 @@ fn draw_drivers(ui: &Ui, state: &mut GuiState) {
         ui.text_disabled("No runners imported; system wine is used.");
         return;
     }
-    for (name, kind, wineserver) in &state.runners {
-        ui.text_colored(TEXT, name);
+    for info in &state.runners {
+        ui.text_colored(TEXT, info.display_label());
         ui.same_line();
-        ui.text_disabled(runner_kind_label(*kind));
-        if let Some(wineserver) = wineserver {
+        ui.text_disabled(runner_kind_label(info.kind));
+        if let Some(wineserver) = &info.wineserver {
             ui.text_disabled(format!("    wineserver: {}", wineserver.display()));
         }
     }
@@ -469,6 +471,14 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
             )
         })
         .collect();
+    let selected_source = state.hub_selected_source.clone();
+    let versions = state.hub_versions.clone();
+    let release_labels: Vec<String> = versions.iter().map(release_label).collect();
+    let mut version_index = state.hub_version_index;
+    let hub_status = state.hub_status.clone();
+    let hub_error = state.hub_error.clone();
+    let task_busy = state.task_busy;
+    let task_label = state.task_label.clone();
 
     let [width, height] = ui.io().display_size;
     let window_size = [
@@ -480,6 +490,9 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
         ((height - window_size[1]) * 0.5).max(0.0),
     ];
 
+    let mut select_source: Option<String> = None;
+    let mut fetch_versions = false;
+    let mut install_selected = false;
     let mut install: Option<(String, tdeck_core::HubKind)> = None;
     let mut download_custom = false;
     let mut close = false;
@@ -499,7 +512,7 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
                 "Install a built-in source, or enter a custom name, owner/repo or URL.",
             );
             ui.child_window("##hub-source-list")
-                .size([0.0, 260.0])
+                .size([0.0, 220.0])
                 .border(true)
                 .build(|| {
                     if sources.is_empty() {
@@ -508,7 +521,17 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
                     for (index, (name, kind, repo, url, description)) in
                         sources.iter().enumerate()
                     {
-                        ui.text_colored(TEXT, name);
+                        let selected = selected_source.as_deref() == Some(name.as_str());
+                        let marker = if selected { ">" } else { " " };
+                        if ui
+                            .selectable_config(format!(
+                                "{marker} {name}##hub-source{index}"
+                            ))
+                            .selected(selected)
+                            .build()
+                        {
+                            select_source = Some(name.clone());
+                        }
                         ui.same_line();
                         ui.text_disabled(hub_category(*kind));
                         ui.same_line();
@@ -524,6 +547,72 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
                         ui.separator();
                     }
                 });
+
+            ui.separator();
+            ui.text_colored(DIM, "VERSION / RELEASE");
+            if let Some(name) = selected_source.as_deref() {
+                ui.text_disabled(format!("Source: {name}"));
+            } else {
+                ui.text_disabled("Select a source above to browse versions.");
+            }
+            let no_source = selected_source.is_none();
+            {
+                let _disabled = ui.begin_disabled(no_source || task_busy);
+                if ui.button("Fetch Versions") {
+                    fetch_versions = true;
+                }
+            }
+
+            if !release_labels.is_empty() {
+                if version_index >= release_labels.len() {
+                    version_index = 0;
+                }
+                ui.text_disabled("Version / Release");
+                ui.same_line();
+                ui.set_next_item_width(420.0);
+                ui.combo_simple_string(
+                    "##hub-version",
+                    &mut version_index,
+                    &release_labels,
+                );
+                if let Some(release) = versions.get(version_index) {
+                    ui.text_disabled(format!("Tag: {}", release.tag));
+                    if release.assets.is_empty() {
+                        ui.text_disabled("Assets: (source build)");
+                    } else {
+                        let names = release
+                            .assets
+                            .iter()
+                            .map(|asset| asset.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.text_disabled(format!("Assets: {names}"));
+                    }
+                }
+                {
+                    let _disabled = ui.begin_disabled(no_source || task_busy);
+                    if ui.button("Install Selected Version") {
+                        install_selected = true;
+                    }
+                }
+            } else if !no_source {
+                ui.text_disabled("No versions fetched yet.");
+            }
+
+            if task_busy {
+                ui.text_colored(
+                    WARN,
+                    if task_label.is_empty() {
+                        "busy"
+                    } else {
+                        task_label.as_str()
+                    },
+                );
+            } else if let Some(error) = &hub_error {
+                ui.text_colored(BAD, error);
+            } else if !hub_status.is_empty() {
+                ui.text_disabled(&hub_status);
+            }
 
             ui.separator();
             ui.text_colored(DIM, "CUSTOM SOURCE");
@@ -554,10 +643,24 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
             ui.text_disabled("Esc closes");
         });
 
+    if let Some(name) = select_source {
+        state.select_hub_source(&name);
+    }
+    if !versions.is_empty() && version_index != state.hub_version_index {
+        state.select_hub_version(version_index);
+    }
     if let Some((name, kind)) = install {
         state.close_modal();
         state.start_download(name, kind);
-    } else if download_custom {
+        return;
+    }
+    if fetch_versions {
+        state.fetch_hub_versions();
+    }
+    if install_selected {
+        state.install_selected_hub_version();
+    }
+    if download_custom {
         state.modal = Some(modal);
         state.submit_modal();
     } else if close {

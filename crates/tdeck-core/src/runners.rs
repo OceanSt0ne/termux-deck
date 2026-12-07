@@ -10,6 +10,51 @@ use crate::models::{validate_id, RunnerKind};
 use crate::paths::DeckPaths;
 use crate::util::copy_dir_all;
 
+/// Architecture of an ELF executable, as recorded in its header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryArch {
+    X86,
+    X86_64,
+    Aarch64,
+    Other(u16),
+}
+
+impl BinaryArch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Other(_) => "other",
+        }
+    }
+
+    pub fn is_x86(self) -> bool {
+        matches!(self, Self::X86 | Self::X86_64)
+    }
+}
+
+/// Read the `e_machine` field of an ELF header.
+///
+/// Returns `None` for non-ELF files and unreadable paths.
+pub fn detect_binary_arch(path: &Path) -> Option<BinaryArch> {
+    use std::io::Read;
+
+    let mut header = [0u8; 20];
+    let mut file = fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if !header.starts_with(b"\x7fELF") {
+        return None;
+    }
+    let machine = u16::from_le_bytes([header[18], header[19]]);
+    Some(match machine {
+        0x03 => BinaryArch::X86,
+        0x3E => BinaryArch::X86_64,
+        0xB7 => BinaryArch::Aarch64,
+        other => BinaryArch::Other(other),
+    })
+}
+
 /// Everything needed to start Wine for a game.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WineRuntime {
@@ -19,6 +64,10 @@ pub struct WineRuntime {
     pub wineserver: Option<PathBuf>,
     /// Optional CPU translator that wraps Wine (Box64, FEXInterpreter).
     pub wrapper: Option<PathBuf>,
+    /// Architecture of the Wine binary, when it is an ELF executable.
+    pub arch: Option<BinaryArch>,
+    /// Optional translator needed to run an x86/x86_64 `wineserver`.
+    pub wineserver_wrapper: Option<PathBuf>,
     pub label: String,
 }
 
@@ -31,6 +80,17 @@ impl WineRuntime {
         }
         parts.push(self.wine.to_string_lossy().to_string());
         parts
+    }
+
+    /// Full `wineserver` command, wrapped when the binary needs Box64.
+    pub fn wineserver_command(&self) -> Option<Vec<String>> {
+        let wineserver = self.wineserver.as_ref()?;
+        let mut parts = Vec::new();
+        if let Some(wrapper) = &self.wineserver_wrapper {
+            parts.push(wrapper.to_string_lossy().to_string());
+        }
+        parts.push(wineserver.to_string_lossy().to_string());
+        Some(parts)
     }
 }
 
@@ -52,6 +112,55 @@ pub fn which(program: &str) -> Option<PathBuf> {
 
 fn first_file(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+const BOX64_REQUIRED: &str =
+    "x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first";
+
+/// Find Box64 in a dedicated `runners/box64*` directory, then on `PATH`.
+///
+/// The scan is sorted so the same installation wins on every launch. A Box64
+/// bundled inside an unrelated Wine runner is deliberately ignored.
+fn find_box64(paths: &DeckPaths) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(paths.runners_dir())
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.to_ascii_lowercase().starts_with("box64") {
+                return None;
+            }
+            entry.path().is_dir().then_some(entry.path())
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let candidate = dir.join("bin/box64");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    which("box64")
+}
+
+/// Pick Box64 wrappers for Wine and `wineserver` based on their ELF headers.
+fn box64_wrappers(
+    paths: &DeckPaths,
+    wine_arch: Option<BinaryArch>,
+    wineserver_arch: Option<BinaryArch>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let wine_needs_box64 = wine_arch.is_some_and(BinaryArch::is_x86);
+    let wineserver_needs_box64 = wineserver_arch.is_some_and(BinaryArch::is_x86);
+    if !wine_needs_box64 && !wineserver_needs_box64 {
+        return Ok((None, None));
+    }
+    let box64 = find_box64(paths).ok_or_else(|| Error::Launch(BOX64_REQUIRED.to_string()))?;
+    Ok((
+        wine_needs_box64.then(|| box64.clone()),
+        wineserver_needs_box64.then_some(box64),
+    ))
 }
 
 fn detect_kind(name: &str) -> RunnerKind {
@@ -85,7 +194,7 @@ pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
             kind: "runner",
             name: name.to_string(),
         })?;
-        return proton_runtime(&proton);
+        return proton_runtime(paths, &proton);
     }
 
     resolve_named(paths, name)
@@ -98,10 +207,15 @@ fn resolve_system(
     wineserver: Option<PathBuf>,
 ) -> Result<WineRuntime> {
     if let Some(wine) = wine {
+        let wine_arch = detect_binary_arch(&wine);
+        let wineserver_arch = wineserver.as_deref().and_then(detect_binary_arch);
+        let (wrapper, wineserver_wrapper) = box64_wrappers(paths, wine_arch, wineserver_arch)?;
         return Ok(WineRuntime {
             wine,
             wineserver,
-            wrapper: None,
+            wrapper,
+            arch: wine_arch,
+            wineserver_wrapper,
             label: "system wine".to_string(),
         });
     }
@@ -163,18 +277,15 @@ fn resolve_named(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
         dir.join("wineserver"),
     ]);
 
-    let mut kind = detect_kind(name);
-    let mut wrapper = None;
-    let box64 = first_file(&[
-        dir.join("bin/box64"),
-        dir.join("box64"),
-        dir.join("files/bin/box64"),
-    ])
-    .or_else(|| which("box64"));
-    if let Some(box64) = box64 {
-        kind = RunnerKind::Box64;
-        wrapper = Some(box64);
-    } else if kind == RunnerKind::Fex {
+    let kind = detect_kind(name);
+    let wine_arch = detect_binary_arch(&wine);
+    let wineserver_arch = wineserver.as_deref().and_then(detect_binary_arch);
+    let (mut wrapper, wineserver_wrapper) = box64_wrappers(paths, wine_arch, wineserver_arch)?;
+    if wrapper.is_none()
+        && wineserver_wrapper.is_none()
+        && kind == RunnerKind::Fex
+        && matches!(wine_arch, Some(BinaryArch::Other(_)))
+    {
         wrapper = first_file(&[
             dir.join("bin/FEXInterpreter"),
             dir.join("FEXInterpreter"),
@@ -187,12 +298,14 @@ fn resolve_named(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
         wine,
         wineserver,
         wrapper,
+        arch: wine_arch,
+        wineserver_wrapper,
         label: format!("{name} ({})", kind_label(kind)),
     })
 }
 
 /// Derive the Wine runtime from a Proton installation's `proton` script.
-pub(crate) fn proton_runtime(proton: &Path) -> Result<WineRuntime> {
+pub(crate) fn proton_runtime(paths: &DeckPaths, proton: &Path) -> Result<WineRuntime> {
     let install = proton.parent().unwrap_or_else(|| Path::new("."));
     let wine = first_file(&[
         install.join("files/bin/wine"),
@@ -212,10 +325,15 @@ pub(crate) fn proton_runtime(proton: &Path) -> Result<WineRuntime> {
         install.join("dist/bin/wineserver"),
         install.join("wineserver"),
     ]);
+    let wine_arch = detect_binary_arch(&wine);
+    let wineserver_arch = wineserver.as_deref().and_then(detect_binary_arch);
+    let (wrapper, wineserver_wrapper) = box64_wrappers(paths, wine_arch, wineserver_arch)?;
     Ok(WineRuntime {
         wine,
         wineserver,
-        wrapper: None,
+        wrapper,
+        arch: wine_arch,
+        wineserver_wrapper,
         label: "system proton".to_string(),
     })
 }
@@ -230,8 +348,32 @@ fn kind_label(kind: RunnerKind) -> &'static str {
     }
 }
 
-/// Scan `runners/` for directories with a Wine binary (used by the UIs).
-pub fn scan_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<PathBuf>)> {
+/// One runner shown in the UIs, with the architecture details that matter
+/// for Box64 wrapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerInfo {
+    pub name: String,
+    pub kind: RunnerKind,
+    pub wineserver: Option<PathBuf>,
+    pub arch: Option<BinaryArch>,
+    pub box64: Option<PathBuf>,
+}
+
+impl RunnerInfo {
+    /// Human-readable label, e.g. `wine-builds-11.23 [x86_64 -> box64]`.
+    pub fn display_label(&self) -> String {
+        match self.arch {
+            Some(arch) if arch.is_x86() && self.box64.is_some() => {
+                format!("{} [{} -> box64]", self.name, arch.as_str())
+            }
+            Some(arch) => format!("{} [{}]", self.name, arch.as_str()),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Scan `runners/` for every resolvable runner with detailed architecture info.
+pub fn scan_runner_info(paths: &DeckPaths) -> Vec<RunnerInfo> {
     let mut runners = Vec::new();
     let Ok(entries) = fs::read_dir(paths.runners_dir()) else {
         return runners;
@@ -243,11 +385,38 @@ pub fn scan_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<PathBu
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if let Ok(runtime) = resolve(paths, &name) {
-            runners.push((name.clone(), detect_kind(&name), runtime.wineserver));
+            let arch = runtime.arch;
+            let box64 = runtime
+                .wrapper
+                .clone()
+                .or_else(|| runtime.wineserver_wrapper.clone())
+                .or_else(|| {
+                    if arch.is_some_and(BinaryArch::is_x86) {
+                        find_box64(paths)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("box64"));
+            runners.push(RunnerInfo {
+                name: name.clone(),
+                kind: detect_kind(&name),
+                wineserver: runtime.wineserver,
+                arch,
+                box64,
+            });
         }
     }
-    runners.sort_by(|a, b| a.0.cmp(&b.0));
+    runners.sort_by(|a, b| a.name.cmp(&b.name));
     runners
+}
+
+/// Scan `runners/` for directories with a Wine binary (used by the UIs).
+pub fn scan_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<PathBuf>)> {
+    scan_runner_info(paths)
+        .into_iter()
+        .map(|info| (info.name, info.kind, info.wineserver))
+        .collect()
 }
 
 /// Build the `wineserver` environment from a prepared game environment.
@@ -299,17 +468,82 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn fake_runner(root: &Path, name: &str, with_box64: bool) -> DeckPaths {
+    fn write_elf(path: &Path, machine: u16) {
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[18..20].copy_from_slice(&machine.to_le_bytes());
+        fs::write(path, header).unwrap();
+    }
+
+    fn write_script(path: &Path) {
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+    }
+
+    fn fake_runner_arch(
+        root: &Path,
+        name: &str,
+        wine_machine: Option<u16>,
+        wineserver_machine: Option<u16>,
+        with_box64: bool,
+    ) -> DeckPaths {
         let paths = DeckPaths::new(root.join("deck"));
         paths.ensure_layout().unwrap();
         let dir = paths.runners_dir().join(name);
         fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::write(dir.join("bin/wine"), b"#!/bin/sh\n").unwrap();
-        fs::write(dir.join("bin/wineserver"), b"#!/bin/sh\n").unwrap();
+        match wine_machine {
+            Some(machine) => write_elf(&dir.join("bin/wine"), machine),
+            None => write_script(&dir.join("bin/wine")),
+        }
+        match wineserver_machine {
+            Some(machine) => write_elf(&dir.join("bin/wineserver"), machine),
+            None => write_script(&dir.join("bin/wineserver")),
+        }
         if with_box64 {
-            fs::write(dir.join("bin/box64"), b"#!/bin/sh\n").unwrap();
+            let box64 = paths.runners_dir().join("box64-v0.3.6/bin");
+            fs::create_dir_all(&box64).unwrap();
+            write_elf(&box64.join("box64"), 0xB7);
         }
         paths
+    }
+
+    fn fake_runner(root: &Path, name: &str, with_box64: bool) -> DeckPaths {
+        fake_runner_arch(root, name, None, None, with_box64)
+    }
+
+    #[test]
+    fn detect_binary_arch_reads_elf_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cases = [
+            (0x03, BinaryArch::X86),
+            (0x3E, BinaryArch::X86_64),
+            (0xB7, BinaryArch::Aarch64),
+            (0x28, BinaryArch::Other(0x28)),
+        ];
+        for (machine, expected) in cases {
+            let path = tmp.path().join(format!("elf-{machine}"));
+            write_elf(&path, machine);
+            assert_eq!(detect_binary_arch(&path), Some(expected));
+        }
+
+        let script = tmp.path().join("script");
+        write_script(&script);
+        assert_eq!(detect_binary_arch(&script), None);
+        let short = tmp.path().join("short");
+        fs::write(&short, b"\x7fELF").unwrap();
+        assert_eq!(detect_binary_arch(&short), None);
+        assert_eq!(detect_binary_arch(&tmp.path().join("missing")), None);
+    }
+
+    #[test]
+    fn arch_strings_and_x86_check() {
+        assert_eq!(BinaryArch::X86.as_str(), "x86");
+        assert_eq!(BinaryArch::X86_64.as_str(), "x86_64");
+        assert_eq!(BinaryArch::Aarch64.as_str(), "aarch64");
+        assert_eq!(BinaryArch::Other(0x28).as_str(), "other");
+        assert!(BinaryArch::X86.is_x86());
+        assert!(BinaryArch::X86_64.is_x86());
+        assert!(!BinaryArch::Aarch64.is_x86());
+        assert!(!BinaryArch::Other(0x28).is_x86());
     }
 
     #[test]
@@ -326,12 +560,110 @@ mod tests {
     #[test]
     fn box64_binary_becomes_the_wrapper() {
         let tmp = tempfile::tempdir().unwrap();
-        let paths = fake_runner(tmp.path(), "wine-box64", true);
+        let paths = fake_runner_arch(tmp.path(), "wine-box64", Some(0x3E), Some(0x3E), true);
         let runtime = resolve(&paths, "wine-box64").unwrap();
+        assert_eq!(runtime.arch, Some(BinaryArch::X86_64));
         let prefix = runtime.command_prefix();
         assert_eq!(prefix.len(), 2);
         assert!(prefix[0].ends_with("box64"));
         assert!(prefix[1].ends_with("wine"));
+
+        let wineserver = runtime.wineserver_command().unwrap();
+        assert_eq!(wineserver.len(), 2);
+        assert!(wineserver[0].ends_with("box64"));
+        assert!(wineserver[1].ends_with("wineserver"));
+    }
+
+    #[test]
+    fn native_aarch64_runner_stays_direct_even_with_box64() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner_arch(tmp.path(), "purple-turnip", Some(0xB7), Some(0xB7), true);
+        let runtime = resolve(&paths, "purple-turnip").unwrap();
+        assert_eq!(runtime.arch, Some(BinaryArch::Aarch64));
+        assert!(runtime.wrapper.is_none());
+        assert!(runtime.wineserver_wrapper.is_none());
+        assert_eq!(runtime.command_prefix().len(), 1);
+        assert_eq!(runtime.wineserver_command().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn x86_runner_without_box64_reports_the_install_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner_arch(tmp.path(), "wine-builds", Some(0x3E), Some(0x3E), false);
+        if find_box64(&paths).is_some() {
+            // A Box64 on the host PATH satisfies the requirement already.
+            return;
+        }
+        match resolve(&paths, "wine-builds").unwrap_err() {
+            Error::Launch(message) => assert_eq!(
+                message,
+                "x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn x86_wineserver_is_wrapped_even_when_wine_is_native() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner_arch(tmp.path(), "mixed", Some(0xB7), Some(0x3E), true);
+        let runtime = resolve(&paths, "mixed").unwrap();
+        assert!(runtime.wrapper.is_none());
+        assert!(runtime.wineserver_wrapper.is_some());
+        let wineserver = runtime.wineserver_command().unwrap();
+        assert_eq!(wineserver.len(), 2);
+        assert!(wineserver[0].ends_with("box64"));
+    }
+
+    #[test]
+    fn runner_local_box64_is_not_used_for_native_runners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner_arch(tmp.path(), "native", Some(0xB7), Some(0xB7), false);
+        let local = paths.runners_dir().join("native/bin");
+        write_elf(&local.join("box64"), 0xB7);
+        let runtime = resolve(&paths, "native").unwrap();
+        assert!(runtime.wrapper.is_none());
+        assert!(runtime.wineserver_wrapper.is_none());
+    }
+
+    #[test]
+    fn scan_runner_info_labels_arches_and_sorts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner_arch(
+            tmp.path(),
+            "wine-builds-11.23",
+            Some(0x3E),
+            Some(0x3E),
+            true,
+        );
+        let info = scan_runner_info(&paths);
+        assert_eq!(info.len(), 1);
+        assert_eq!(
+            info[0].display_label(),
+            "wine-builds-11.23 [x86_64 -> box64]"
+        );
+        assert_eq!(
+            info[0].box64.as_ref().map(|p| p.ends_with("box64")),
+            Some(true)
+        );
+
+        // Add a native runner to the same deck and confirm stable sorting.
+        let native_dir = paths.runners_dir().join("purple-turnip-v26.1.0");
+        fs::create_dir_all(native_dir.join("bin")).unwrap();
+        write_elf(&native_dir.join("bin/wine"), 0xB7);
+        write_elf(&native_dir.join("bin/wineserver"), 0xB7);
+        let info = scan_runner_info(&paths);
+        assert_eq!(info.len(), 2);
+        assert_eq!(info[0].name, "purple-turnip-v26.1.0");
+        assert_eq!(info[0].display_label(), "purple-turnip-v26.1.0 [aarch64]");
+        assert_eq!(info[1].name, "wine-builds-11.23");
+        assert_eq!(
+            scan_runners(&paths)
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["purple-turnip-v26.1.0", "wine-builds-11.23"]
+        );
     }
 
     #[test]
@@ -416,13 +748,14 @@ mod tests {
     #[test]
     fn proton_runtime_finds_wine_and_wineserver() {
         let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
         let proton = tmp.path().join("proton");
         fs::create_dir_all(tmp.path().join("files/bin")).unwrap();
         fs::write(&proton, b"#!/bin/sh\n").unwrap();
         fs::write(tmp.path().join("files/bin/wine"), b"#!/bin/sh\n").unwrap();
         fs::write(tmp.path().join("files/bin/wineserver"), b"#!/bin/sh\n").unwrap();
 
-        let runtime = proton_runtime(&proton).unwrap();
+        let runtime = proton_runtime(&paths, &proton).unwrap();
         assert!(runtime.wine.ends_with("files/bin/wine"));
         assert!(runtime
             .wineserver
@@ -433,12 +766,34 @@ mod tests {
     }
 
     #[test]
+    fn proton_runtime_wraps_x86_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let box64 = paths.runners_dir().join("box64-v0.3.6/bin");
+        fs::create_dir_all(&box64).unwrap();
+        write_elf(&box64.join("box64"), 0xB7);
+
+        let proton = tmp.path().join("proton");
+        fs::create_dir_all(tmp.path().join("files/bin")).unwrap();
+        fs::write(&proton, b"#!/bin/sh\n").unwrap();
+        write_elf(&tmp.path().join("files/bin/wine"), 0x3E);
+        write_elf(&tmp.path().join("files/bin/wineserver"), 0x3E);
+
+        let runtime = proton_runtime(&paths, &proton).unwrap();
+        assert_eq!(runtime.arch, Some(BinaryArch::X86_64));
+        assert!(runtime.wrapper.is_some());
+        assert!(runtime.wineserver_wrapper.is_some());
+    }
+
+    #[test]
     fn proton_runtime_without_wine_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
         let proton = tmp.path().join("proton");
         fs::write(&proton, b"#!/bin/sh\n").unwrap();
         assert!(matches!(
-            proton_runtime(&proton).unwrap_err(),
+            proton_runtime(&paths, &proton).unwrap_err(),
             Error::Launch(_)
         ));
     }

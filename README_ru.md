@@ -18,9 +18,9 @@ Wine-префикс на игру.
 
 ## Что это
 
-TermuxDeck запускает Windows-игры через Wine или Proton-GE поверх Box64 или
-FEX-Emu. У каждой игры собственный стек графических драйверов, собственный
-Wine-контейнер и собственное окружение. В `$PREFIX/lib` ничего не
+TermuxDeck запускает Windows-игры через Wine или Proton-GE, при необходимости
+поверх Box64 или FEX-Emu. У каждой игры собственный стек графических драйверов,
+собственный Wine-контейнер и собственное окружение. В `$PREFIX/lib` ничего не
 устанавливается: Vulkan-загрузчик, ICD-манифест и переопределения DLL получает
 только процесс игры.
 
@@ -114,8 +114,10 @@ pkg install curl tar unzip zstd xz binutils   # discovery / Remote Hub helpers
 `tdeck doctor` печатает статус `x11 extra` и `x11 standard` (`found: <path>` или
 `not found`).
 
-Box64 и FEX-Emu — необязательные трансляторы CPU. Установите их сами и
-положите сборку в `runners/` (см. раздел «Раннеры»).
+Box64 и FEX-Emu — трансляторы CPU. Для x86/x86_64 Wine Box64 обязателен,
+native aarch64 Wine работает без него. `box64` ставится из Remote Hub, FEX-Emu
+устанавливается отдельно; сборку можно положить в `runners/` (см. раздел
+«Раннеры»).
 
 Новых пакетов для кокпита и телеметрии не требуется. Телеметрия работает по
 лучшему усилию: она читает `/proc` и `/sys` без root, а на части ядер нужных
@@ -195,30 +197,42 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 `GloriousEggroll/wine-ge-custom` и `AndreRH/hangover`. К ним добавлены:
 
 * `MrPurple666/purple-turnip` — драйвер; `.zip`, `.adpkg` и `.tar.*`;
-  распаковывает `libvulkan_freedreno.so` в `drivers/<name>/lib/` и генерирует
-  `icd.json`.
+  распаковывает `libvulkan_freedreno.so` в `drivers/purple-turnip-<tag>/lib/` и
+  генерирует `icd.json`.
 * `sabamdarif/termux-desktop` — драйвер; ассеты `mesa-freedreno` и `turnip`
   для `arm64` и `aarch64`.
 * `GameNative/proton-wine` — раннер; `arm64ec`; `.wcp`, `.wcp.xz` и `.tar.xz`
-  в `runners/`.
+  в `runners/proton-wine-<tag>/`.
 * `alexvorxx/hangover-termux` — native Termux Bionic Wine без proot.
 * `Kron4ek/Wine-Builds` — Wine Staging/Proton `amd64`/`amd64-wow64` для Box64.
 * `pythonlover02/DXVK-Sarek` — DXVK для Vulkan 1.1/1.2.
 
 Источник задаётся именем из каталога, строкой `owner/repo` или прямой ссылкой
-на архив. Для `owner/repo` берётся последний релиз через GitHub API. Выбор
-ассета зависит от источника. Файлы только с контрольными суммами или
-исходниками отклоняются. Для Termux Desktop нужен ассет `arm64`/`aarch64`,
-Purple Turnip предпочитает
+на архив. Для `owner/repo` по умолчанию берётся последний релиз через GitHub
+API, но релиз можно закрепить: `tdeck hub versions <id_or_repo>` печатает до
+15 тегов, дату публикации, если она есть, подходящие имена ассетов и
+`(source build)`, когда подходящего бинарника в релизе нет (в частности, у
+сборок Box64 из исходников). Выбор ассета зависит от источника. Файлы только с
+контрольными суммами или исходниками отклоняются. Для Termux Desktop нужен
+ассет `arm64`/`aarch64`, Purple Turnip предпочитает
 ARM-сборки, `proton-wine` требует `arm64ec`, Hangover принимает Termux-сборку
 `bionic`, Box64 требует `aarch64`/`arm64`, Kron4ek требует `amd64` с
 предпочтением `amd64-wow64`, DXVK-Sarek требует `sarek`. Официальный DXVK
 берётся из своего `.tar.gz` с DLL x64/x32.
 
+`tdeck hub install <id_or_repo> [--kind driver|runner|dxvk] [--version <tag>]
+[--asset <name>]` без флагов по-прежнему ставит последний релиз; `--version`
+берёт конкретный тег, а `--asset` — точное имя ассета из этого релиза.
+Установленный каталог получает тег: строчное имя источника плюс тег, например
+`runners/wine-builds-11.23`, `drivers/purple-turnip-v26.1.0` или
+`dxvk/dxvk-2.5.3`. Так несколько версий одного раннера, драйвера или DXVK живут
+рядом. Box64 остаётся в `runners/box64-<tag>/bin/box64`.
+
 `.adpkg`, `.wcp`, `.wcp.xz`, `.tar.bz2` и обычный `.tar` определяются по
 расширению или по magic и распаковываются. Загрузка идёт через `curl`, затем
-архивы драйверов ставятся в `drivers/<name>/lib/` со сгенерированным
-`icd.json`, а архивы раннеров — в `runners/<name>/`.
+архивы драйверов ставятся в `drivers/<source>-<tag>/lib/` со сгенерированным
+`icd.json`, архивы раннеров — в `runners/<source>-<tag>/`, а DXVK — в
+`dxvk/<source>-<tag>/`.
 
 Если в релизе Box64 есть бинарник `aarch64`/`arm64`, он ставится в
 `runners/box64-<tag>/bin/box64`; иначе скачивается `tarball_url` релиза и
@@ -250,12 +264,19 @@ url = "https://example.com/wine-build.tar.zst"
 
 Сеть используется только при явном запуске загрузки. Точки входа: модальное
 окно **Remote Hub** в кокпите со списком встроенных репозиториев (описание,
-категория `Driver`/`Runner`/`DXVK` и кнопка `Install`) и полями для своего
-`owner/repo` или URL; вкладка `[3] Remote Hub` в TUI, где `Enter` ставит
-выбранный источник, а `/` открывает форму своего источника (`m` в Library
-по-прежнему открывает Remote Hub); CLI `tdeck hub list` печатает каталог, а
-`tdeck hub install <id_or_repo> [--kind driver|runner|dxvk]` скачивает и
-устанавливает запись.
+категория `Driver`/`Runner`/`DXVK`, кнопка `Install` и поля для своего
+`owner/repo` или URL). `Fetch Versions` загружает список релизов выбранного
+источника в фоне, селектор `Version / Release` показывает тег и подходящие
+ассеты, а `Install Selected Version` ставит закреплённый тег; установка
+последнего релиза остаётся, а статус и ошибки идут в Avionics Telemetry →
+`LIVE LOG`. В TUI на вкладке `[3] Remote Hub` клавиша `v` или `Enter` на
+выбранном источнике открывает выбор версии, `Up`/`Down` (`j`/`k`) листают теги,
+`Enter` ставит ровно этот тег, `Esc` закрывает. `i` по-прежнему ставит
+последний релиз, а `/` открывает форму своего источника (`m` в Library
+открывает Remote Hub). CLI `tdeck hub list` печатает каталог,
+`tdeck hub versions <id_or_repo>` — релизы, а
+`tdeck hub install <id_or_repo> [--kind driver|runner|dxvk] [--version <tag>]
+[--asset <name>]` скачивает и устанавливает запись.
 
 ## Cockpit GUI
 
@@ -293,10 +314,14 @@ Remote Hub и Edit. Тема: глубокая тактическая подло
 
 Блок `LAUNCH DEFAULTS` содержит выпадающий список `Runner` (из `runners/` и
 системного `PATH`) и список `X11 Client` (`Auto`, `termux-x11-extra`,
-`termux-x11`); выбор сохраняется вместе с параметрами контейнера. `Launch
-Desktop`, `File Manager`, `WineCfg` и `Regedit` берут текущие несохранённые
-значения `driver`, `runner`, `DXVK`, `resolution` и `X11 Client` прямо из
-интерфейса. Каждый контейнер хранит параметры запуска по умолчанию в
+`termux-x11`); выбор сохраняется вместе с параметрами контейнера. В списке
+`Runner` установленные версии подписаны архитектурой и подсказкой Box64,
+например `wine-builds-11.23 [x86_64 -> box64]`, но сохраняется сырое имя
+раннера. Выпадающие списки драйверов в кокпите показывают полные
+версионированные имена, например `purple-turnip-v26.1.0`. `Launch Desktop`,
+`File Manager`, `WineCfg` и `Regedit` берут текущие несохранённые значения
+`driver`, `runner`, `DXVK`, `resolution` и `X11 Client` прямо из интерфейса.
+Каждый контейнер хранит параметры запуска по умолчанию в
 `.tdeck-container.toml`: драйвер, раннер, сборку DXVK, разрешение, пресет Box64
 и `default_x11_backend`; они используются для прямого запуска без профиля игры.
 Флаги CLI перекрывают эти значения, но не перезаписывают сохранённые по
@@ -304,7 +329,11 @@ Desktop`, `File Manager`, `WineCfg` и `Regedit` берут текущие не�
 
 Модальное окно **Remote Hub** перечисляет все встроенные репозитории с
 описанием, категорией `Driver`/`Runner`/`DXVK` и кнопкой `Install`, сохраняя
-поля для своего `owner/repo` или URL.
+поля для своего `owner/repo` или URL. `Fetch Versions` загружает список релизов
+выбранного источника в фоне, селектор `Version / Release` показывает тег и
+подходящие ассеты, а `Install Selected Version` ставит закреплённый тег;
+установка последнего релиза остаётся. Статус и ошибки идут в Avionics Telemetry
+→ `LIVE LOG`.
 
 Настоящему окну нужны Wayland или X11; `--gui` в headless-сессии намеренно
 отклоняется. Сборка по умолчанию включает SDL2, запасной вариант только с
@@ -450,7 +479,8 @@ WINEDEBUG = "-all"
 | `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | создаёт контейнер и записывает его значения по умолчанию |
 | `tdeck runners` | печатает системные `wine`/`proton` и установленные записи `runners/<name>`, пригодные для `--runner` |
 | `tdeck hub list` | печатает все источники Remote Hub |
-| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk]` | скачивает и устанавливает источник; `--kind` нужен для прямого URL и источника вне каталога |
+| `tdeck hub versions <id_or_repo>` | печатает до 15 тегов релизов, дату публикации, подходящие ассеты и `(source build)`, если подходящего бинарника нет |
+| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | скачивает и устанавливает источник; без флагов берёт последний релиз, `--version` закрепляет тег, `--asset` выбирает точное имя ассета, а `--kind` нужен для прямого URL и источника вне каталога |
 | `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, пути инструментов и `/dev/shm` |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
@@ -472,19 +502,20 @@ TUI доступен всегда. В живой сессии Wayland или X11
 |---|---|
 | `1`–`4` | выбрать вкладку `[1] Library`, `[2] Containers`, `[3] Remote Hub` или `[4] Logs` |
 | `Tab` / `Shift+Tab` | переключение вкладок по кругу |
-| `Up` / `k` | вверх по активному списку (в `Containers` клавиша `k` завершает префикс) |
-| `Down` / `j` | вниз по активному списку |
-| `Enter` | запустить игру, открыть рабочий стол контейнера или установить источник Remote Hub |
+| `Up` / `k` | вверх по активному списку (в `Containers` клавиша `k` завершает префикс, в выборе версии Remote Hub — листает теги) |
+| `Down` / `j` | вниз по активному списку (в выборе версии Remote Hub листает теги) |
+| `Enter` | запустить игру, открыть рабочий стол контейнера, открыть выбор версии Remote Hub или установить выбранный тег в нём |
 | `a` | добавить игру (Library) |
 | `e` | редактировать выбранную игру (Library) |
-| `i` | импорт и авто-обнаружение (Library) |
+| `i` | импорт и авто-обнаружение (Library) или установка последнего релиза (Remote Hub) |
+| `v` | выбор версии источника (Remote Hub) |
 | `m` | Remote Hub (Library) |
 | `d` / `D` | следующий / предыдущий драйвер (Library) |
 | `c` / `C` | следующий / предыдущий контейнер (Library) |
 | `n` | новый контейнер (Library или Containers) |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
 | `/` | форма своего источника (Remote Hub) |
-| `q` / `Esc` | выход |
+| `q` / `Esc` | выход; `Esc` также закрывает выбор версии Remote Hub |
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
@@ -598,9 +629,17 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
 DXVK. Значения по умолчанию: драйвер `system`, раннер `wine`, DXVK выключен,
 разрешение `1280x720`.
 
-Бинарник Box64 или FEX-Emu внутри каталога раннера используется как обёртка,
-поэтому `runner = "proton-ge-9-20"` превращается в `box64 wine ...`, когда эта
-сборка этого требует.
+TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смотрит поле
+`e_machine`: `0x3E` — x86_64, `0x03` — x86, `0xB7` — aarch64. Если хотя бы
+один из этих бинарников собран под x86 или x86_64, нужен Box64. Поиск идёт по
+`runners/box64*/bin/box64` (каталоги сортируются, поэтому выбор стабилен), затем
+по `$PREFIX/bin/box64`. Если Box64 нет, запуск останавливается до спавна с
+ошибкой:
+`x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first`.
+Когда Box64 нужен, через него запускаются оба бинарника: `box64 wine ...` и
+`box64 wineserver -k`. Native aarch64 Wine (например, Hangover и arm64ec
+proton-wine) запускается напрямую и не оборачивается в Box64, даже если тот
+установлен.
 
 ## DXVK и VKD3D
 
@@ -663,6 +702,11 @@ DXVK. Значения по умолчанию: драйвер `system`, ран�
 * **Загрузка из Remote Hub не работает** — установите `curl`, `tar`, `unzip`,
   `zstd`, `xz` и `binutils`, проверьте сеть и синтаксис `hub.toml`;
   `tdeck doctor` покажет, какие инструменты видны.
+* **amd64/amd64-wow64 Wine падает с `Syntax error: word unexpected (expecting ")")`** —
+  это значит, что нет Box64. Установите `box64` из Remote Hub или убедитесь, что
+  существует `runners/box64*/bin/box64` либо `$PREFIX/bin/box64`. TermuxDeck
+  останавливает такой запуск до спавна с подсказкой
+  `x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first`.
 * **Авто-обнаружение ничего не находит** — проверьте корни сканирования,
   положите распакованный драйвер с `lib/libvulkan_*.so` в один из них или
   импортируйте его по пути через кокпит.
