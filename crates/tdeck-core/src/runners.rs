@@ -71,8 +71,9 @@ fn detect_kind(name: &str) -> RunnerKind {
 
 /// Resolve a game's `runner` field to a concrete Wine invocation.
 ///
-/// `wine` / `system` use the Wine binary from `$PATH`; any other name must
-/// exist under `runners/<name>`.
+/// `wine` / `system` use the Wine binary from `$PATH`; `proton` /
+/// `system-proton` use the `proton` on `$PATH`; any other name must exist
+/// under `runners/<name>`.
 pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
     if name == "wine" || name == "system" {
         let wine = which("wine").unwrap_or_else(|| PathBuf::from("wine"));
@@ -83,6 +84,14 @@ pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
             wrapper: None,
             label: "system wine".to_string(),
         });
+    }
+
+    if name == "proton" || name == "system-proton" {
+        let proton = which("proton").ok_or_else(|| Error::NotFound {
+            kind: "runner",
+            name: name.to_string(),
+        })?;
+        return proton_runtime(&proton);
     }
 
     let dir = paths.runners_dir().join(name);
@@ -139,6 +148,35 @@ pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
         wineserver,
         wrapper,
         label: format!("{name} ({})", kind_label(kind)),
+    })
+}
+
+/// Derive the Wine runtime from a Proton installation's `proton` script.
+pub(crate) fn proton_runtime(proton: &Path) -> Result<WineRuntime> {
+    let install = proton.parent().unwrap_or_else(|| Path::new("."));
+    let wine = first_file(&[
+        install.join("files/bin/wine"),
+        install.join("files/bin/wine64"),
+        install.join("dist/bin/wine"),
+        install.join("dist/bin/wine64"),
+        install.join("wine"),
+    ])
+    .ok_or_else(|| {
+        Error::Launch(format!(
+            "proton at {} has no Wine binary (looked in files/bin and dist/bin)",
+            proton.display()
+        ))
+    })?;
+    let wineserver = first_file(&[
+        install.join("files/bin/wineserver"),
+        install.join("dist/bin/wineserver"),
+        install.join("wineserver"),
+    ]);
+    Ok(WineRuntime {
+        wine,
+        wineserver,
+        wrapper: None,
+        label: "system proton".to_string(),
     })
 }
 
@@ -313,5 +351,35 @@ mod tests {
 
         assert!(import_runner(&paths, "broken", &source, false).is_err());
         assert!(!paths.runners_dir().join("broken").exists());
+    }
+
+    #[test]
+    fn proton_runtime_finds_wine_and_wineserver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proton = tmp.path().join("proton");
+        fs::create_dir_all(tmp.path().join("files/bin")).unwrap();
+        fs::write(&proton, b"#!/bin/sh\n").unwrap();
+        fs::write(tmp.path().join("files/bin/wine"), b"#!/bin/sh\n").unwrap();
+        fs::write(tmp.path().join("files/bin/wineserver"), b"#!/bin/sh\n").unwrap();
+
+        let runtime = proton_runtime(&proton).unwrap();
+        assert!(runtime.wine.ends_with("files/bin/wine"));
+        assert!(runtime
+            .wineserver
+            .unwrap()
+            .ends_with("files/bin/wineserver"));
+        assert!(runtime.wrapper.is_none());
+        assert_eq!(runtime.label, "system proton");
+    }
+
+    #[test]
+    fn proton_runtime_without_wine_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proton = tmp.path().join("proton");
+        fs::write(&proton, b"#!/bin/sh\n").unwrap();
+        assert!(matches!(
+            proton_runtime(&proton).unwrap_err(),
+            Error::Launch(_)
+        ));
     }
 }

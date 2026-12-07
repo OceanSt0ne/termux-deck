@@ -13,7 +13,7 @@ use crate::dxvk::{load_dxvk, sync_dxvk};
 use crate::env::{self, EnvironmentSpec};
 use crate::error::{Error, Result};
 use crate::launch::{self, LaunchPlan};
-use crate::models::WineArch;
+use crate::models::{validate_resolution, WineArch};
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners;
 use crate::session::{SessionInfo, SessionMode};
@@ -26,6 +26,7 @@ pub enum ContainerTool {
     FileManager,
     WineCfg,
     Regedit,
+    Cmd,
 }
 
 impl ContainerTool {
@@ -35,6 +36,7 @@ impl ContainerTool {
             Self::FileManager => "winefile",
             Self::WineCfg => "winecfg",
             Self::Regedit => "regedit",
+            Self::Cmd => "cmd",
         }
     }
 
@@ -44,8 +46,23 @@ impl ContainerTool {
             Self::FileManager => "File Manager",
             Self::WineCfg => "WineCfg",
             Self::Regedit => "Regedit",
+            Self::Cmd => "Command Prompt",
         }
     }
+}
+
+/// Per-launch overrides for direct container launches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerLaunchOptions {
+    /// Runner name; `None` uses the container default / `wine`.
+    pub runner: Option<String>,
+    /// Isolated driver name; `None` uses the container default / `system`.
+    pub driver: Option<String>,
+    /// DXVK build name; `None` uses the container default, `none` disables it.
+    pub dxvk: Option<String>,
+    /// Virtual-desktop resolution (`WIDTHxHEIGHT`); `None` uses the container
+    /// default / `1280x720`.
+    pub resolution: Option<String>,
 }
 
 /// Whether a prefix currently has live Wine processes.
@@ -77,39 +94,44 @@ fn wayland_display(session: &SessionInfo) -> Option<String> {
     })
 }
 
+fn trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 fn build_container_plan(
     paths: &DeckPaths,
     name: &str,
     tool: Option<ContainerTool>,
     session: &SessionInfo,
     explicit_display: Option<&str>,
+    options: &ContainerLaunchOptions,
 ) -> Result<LaunchPlan> {
     let container = ensure_container(paths, name, WineArch::Win64)?;
 
-    let driver_name = container
-        .default_driver
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let runner_name = trimmed(options.runner.as_deref())
+        .or_else(|| trimmed(container.default_runner.as_deref()))
+        .unwrap_or("wine");
+    let driver_name = trimmed(options.driver.as_deref())
+        .or_else(|| trimmed(container.default_driver.as_deref()))
         .unwrap_or("system");
-    let resolution = container
-        .default_resolution
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("1280x720")
-        .to_string();
+    let resolution = trimmed(options.resolution.as_deref())
+        .or_else(|| trimmed(container.default_resolution.as_deref()))
+        .unwrap_or("1280x720");
+    validate_resolution(resolution)?;
+    let resolution = resolution.to_string();
     let preset = container
         .default_perf_preset
         .unwrap_or(PerfPreset::Balanced);
 
     let driver = prepare_driver(paths, driver_name)?;
-    let dxvk_profile = match container
-        .default_dxvk
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    let dxvk_name = match trimmed(options.dxvk.as_deref()) {
+        Some(value) if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("off") => {
+            None
+        }
+        Some(value) => Some(value),
+        None => trimmed(container.default_dxvk.as_deref()),
+    };
+    let dxvk_profile = match dxvk_name {
         Some(dxvk) => {
             let profile = load_dxvk(&paths.dxvk_dir(), dxvk)?;
             sync_dxvk(&container, &profile, false)?;
@@ -118,7 +140,7 @@ fn build_container_plan(
         None => None,
     };
 
-    let runtime = runners::resolve(paths, "wine")?;
+    let runtime = runners::resolve(paths, runner_name)?;
 
     let mut tweaks = Tweaks::preset(preset);
     if let Some(mode) = &container.services_mode {
@@ -183,7 +205,24 @@ pub fn plan_container_launch(
     tool: Option<ContainerTool>,
     session: &SessionInfo,
 ) -> Result<LaunchPlan> {
-    build_container_plan(paths, name, tool, session, None)
+    plan_container_launch_with(
+        paths,
+        name,
+        tool,
+        session,
+        &ContainerLaunchOptions::default(),
+    )
+}
+
+/// Build the command for a direct container launch with per-launch overrides.
+pub fn plan_container_launch_with(
+    paths: &DeckPaths,
+    name: &str,
+    tool: Option<ContainerTool>,
+    session: &SessionInfo,
+    options: &ContainerLaunchOptions,
+) -> Result<LaunchPlan> {
+    build_container_plan(paths, name, tool, session, None, options)
 }
 
 fn launch_container(
@@ -191,21 +230,25 @@ fn launch_container(
     name: &str,
     tool: Option<ContainerTool>,
     session: &SessionInfo,
+    options: &ContainerLaunchOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
-    let mut x11 = None;
     let display = match session.mode {
-        SessionMode::HeadlessTermux => {
-            let guard = X11Session::ensure(&session.runtime_dir, ":0", log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
+        SessionMode::HeadlessTermux => Some(":0".to_string()),
         SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
         SessionMode::Wayland => session.display.clone(),
     };
 
-    let plan = build_container_plan(paths, name, tool, session, display.as_deref())?;
+    // Validate the runner, driver, DXVK and resolution before touching X11.
+    let plan = build_container_plan(paths, name, tool, session, display.as_deref(), options)?;
+
+    // Keep the guard until the launch finishes so a started server is killed on
+    // every path out of this function.
+    let mut x11 = None;
+    if session.mode == SessionMode::HeadlessTermux {
+        x11 = Some(X11Session::ensure(&session.runtime_dir, ":0", log)?);
+    }
+
     log(&format!("container: {name}"));
     log(&format!(
         "mode: {} ({})",
@@ -233,7 +276,24 @@ pub fn launch_container_desktop(
     session: &SessionInfo,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
-    launch_container(paths, name, None, session, log)
+    launch_container_desktop_with(
+        paths,
+        name,
+        session,
+        &ContainerLaunchOptions::default(),
+        log,
+    )
+}
+
+/// Open the container's virtual desktop with per-launch overrides.
+pub fn launch_container_desktop_with(
+    paths: &DeckPaths,
+    name: &str,
+    session: &SessionInfo,
+    options: &ContainerLaunchOptions,
+    log: &mut dyn FnMut(&str),
+) -> Result<ExitStatus> {
+    launch_container(paths, name, None, session, options, log)
 }
 
 /// Run one Wine built-in program inside the container.
@@ -244,7 +304,26 @@ pub fn launch_container_tool(
     session: &SessionInfo,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
-    launch_container(paths, name, Some(tool), session, log)
+    launch_container_tool_with(
+        paths,
+        name,
+        tool,
+        session,
+        &ContainerLaunchOptions::default(),
+        log,
+    )
+}
+
+/// Run one Wine built-in program with per-launch overrides.
+pub fn launch_container_tool_with(
+    paths: &DeckPaths,
+    name: &str,
+    tool: ContainerTool,
+    session: &SessionInfo,
+    options: &ContainerLaunchOptions,
+    log: &mut dyn FnMut(&str),
+) -> Result<ExitStatus> {
+    launch_container(paths, name, Some(tool), session, options, log)
 }
 
 /// Best-effort `wineserver -k` scoped to this prefix only.
@@ -290,7 +369,8 @@ pub fn container_status(paths: &DeckPaths, name: &str) -> Result<ContainerStatus
 mod tests {
     use super::*;
     use crate::containers::{
-        create_container, load_container, set_container_defaults, ContainerDefaults,
+        create_container, load_container, set_container_defaults, set_container_runner,
+        ContainerDefaults,
     };
     use std::fs;
 
@@ -308,6 +388,21 @@ mod tests {
         let lib = paths.drivers_dir().join("turnip/lib");
         fs::create_dir_all(&lib).unwrap();
         fs::write(lib.join("libvulkan_freedreno.so"), b"ELF").unwrap();
+    }
+
+    fn fake_runner(paths: &DeckPaths, name: &str) {
+        let dir = paths.runners_dir().join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("bin/wineserver"), b"#!/bin/sh\n").unwrap();
+    }
+
+    fn fake_dxvk(paths: &DeckPaths, name: &str) {
+        let release = paths.dxvk_dir().join(name);
+        fs::create_dir_all(release.join("x64")).unwrap();
+        fs::create_dir_all(release.join("x32")).unwrap();
+        fs::write(release.join("x64/d3d11.dll"), b"dll").unwrap();
+        fs::write(release.join("x32/d3d11.dll"), b"dll").unwrap();
     }
 
     #[test]
@@ -424,5 +519,209 @@ mod tests {
 
         let result = kill_container(&paths, "direct");
         assert!(result.is_ok() || result.is_err());
+    }
+
+    #[test]
+    fn runner_override_uses_the_selected_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        fake_runner(&paths, "fast");
+
+        let options = ContainerLaunchOptions {
+            runner: Some("fast".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::Wayland),
+            &options,
+        )
+        .unwrap();
+        assert!(plan.program.ends_with("runners/fast/bin/wine"));
+        assert!(plan
+            .wineserver
+            .as_ref()
+            .is_some_and(|path| path.ends_with("runners/fast/bin/wineserver")));
+    }
+
+    #[test]
+    fn missing_named_runner_errors_from_the_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let options = ContainerLaunchOptions {
+            runner: Some("missing".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let err = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::HeadlessTermux),
+            &options,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::NotFound { kind: "runner", .. }));
+    }
+
+    #[test]
+    fn container_default_runner_is_used_without_an_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        fake_runner(&paths, "fast");
+
+        // `set_container_runner` / `ContainerInfo::default_runner` are added by
+        // the container-core change; this compiles once both land.
+        set_container_runner(&paths, "direct", Some("fast")).unwrap();
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::Wayland),
+            &ContainerLaunchOptions::default(),
+        )
+        .unwrap();
+        assert!(plan.program.ends_with("runners/fast/bin/wine"));
+    }
+
+    #[test]
+    fn driver_override_isolates_vulkan_even_over_system_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        fake_turnip(&paths);
+
+        let options = ContainerLaunchOptions {
+            driver: Some("turnip".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::Wayland),
+            &options,
+        )
+        .unwrap();
+        assert!(plan.env["VK_ICD_FILENAMES"].ends_with("icd.json"));
+        assert!(plan.env["LD_LIBRARY_PATH"].contains("turnip/lib"));
+    }
+
+    #[test]
+    fn dxvk_override_installs_and_none_disables_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        fake_dxvk(&paths, "2.5.3");
+
+        let options = ContainerLaunchOptions {
+            dxvk: Some("2.5.3".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::Wayland),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(plan.env["WINEDLLOVERRIDES"], crate::env::DXVK_DLL_OVERRIDES);
+        assert!(load_container(&paths, "direct")
+            .unwrap()
+            .system32()
+            .join("d3d11.dll")
+            .exists());
+
+        set_container_defaults(
+            &paths,
+            "direct",
+            &ContainerDefaults {
+                dxvk: Some("2.5.3".into()),
+                ..ContainerDefaults::default()
+            },
+        )
+        .unwrap();
+        let disabled = ContainerLaunchOptions {
+            dxvk: Some("none".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::Wayland),
+            &disabled,
+        )
+        .unwrap();
+        assert!(!plan.env.contains_key("WINEDLLOVERRIDES"));
+    }
+
+    #[test]
+    fn resolution_override_reaches_the_virtual_desktop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let options = ContainerLaunchOptions {
+            resolution: Some("800x600".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::HeadlessTermux),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(plan.args[1], "/desktop=TermuxDeck,800x600");
+
+        let invalid = ContainerLaunchOptions {
+            resolution: Some("nope".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let err = plan_container_launch_with(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::HeadlessTermux),
+            &invalid,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn command_prompt_is_a_tool_not_a_desktop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let plan = plan_container_launch_with(
+            &paths,
+            "direct",
+            Some(ContainerTool::Cmd),
+            &session(tmp.path(), SessionMode::X11),
+            &ContainerLaunchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(ContainerTool::Cmd.command(), "cmd");
+        assert_eq!(ContainerTool::Cmd.label(), "Command Prompt");
+        assert_eq!(plan.args.last().map(String::as_str), Some("cmd"));
+        assert!(!plan.args.iter().any(|arg| arg == "explorer"));
+        assert!(!plan.virtual_desktop);
     }
 }

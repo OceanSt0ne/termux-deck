@@ -27,10 +27,11 @@ pub mod x11;
 
 pub use bootstrap::{auto_bootstrap, BootstrapReport};
 pub use container_runner::{
-    container_status, kill_container, launch_container_desktop, launch_container_tool,
-    plan_container_launch, ContainerStatus, ContainerTool,
+    container_status, kill_container, launch_container_desktop, launch_container_desktop_with,
+    launch_container_tool, launch_container_tool_with, plan_container_launch,
+    plan_container_launch_with, ContainerLaunchOptions, ContainerStatus, ContainerTool,
 };
-pub use containers::{set_container_defaults, ContainerDefaults};
+pub use containers::{set_container_defaults, set_container_runner, ContainerDefaults};
 pub use discover::{
     auto_discover, auto_discover_in, import_path, ComponentKind, DiscoverReport, Discovered,
 };

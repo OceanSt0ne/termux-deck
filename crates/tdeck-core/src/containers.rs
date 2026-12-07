@@ -44,6 +44,8 @@ struct ContainerMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_runner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_dxvk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_resolution: Option<String>,
@@ -87,6 +89,7 @@ pub fn create_container(
         services_mode: None,
         drive_maps: Vec::new(),
         default_driver: None,
+        default_runner: None,
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
@@ -174,6 +177,7 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         services_mode: None,
         drive_maps: Vec::new(),
         default_driver: None,
+        default_runner: None,
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
@@ -188,6 +192,7 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         services_mode: meta.services_mode,
         drive_maps: meta.drive_maps,
         default_driver: meta.default_driver,
+        default_runner: meta.default_runner,
         default_dxvk: meta.default_dxvk,
         default_resolution: meta.default_resolution,
         default_perf_preset: meta.default_perf_preset,
@@ -234,6 +239,7 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
         services_mode: None,
         drive_maps: Vec::new(),
         default_driver: None,
+        default_runner: None,
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
@@ -307,6 +313,27 @@ pub fn set_container_defaults(
     meta.default_dxvk = normalized_optional(&defaults.dxvk);
     meta.default_resolution = resolution;
     meta.default_perf_preset = defaults.perf_preset;
+    write_meta(&info.path, &meta)
+}
+
+/// Store the runner used for direct container launches.
+///
+/// `wine`/`system` are normalized to None (implicit system Wine); an empty
+/// value clears the recorded runner. All other metadata is preserved.
+pub fn set_container_runner(paths: &DeckPaths, name: &str, runner: Option<&str>) -> Result<()> {
+    let runner = runner
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.eq_ignore_ascii_case("wine") && !value.eq_ignore_ascii_case("system")
+        })
+        .map(str::to_string);
+    if let Some(runner) = &runner {
+        validate_id(runner, "runner")?;
+    }
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.default_runner = runner;
     write_meta(&info.path, &meta)
 }
 
@@ -427,6 +454,7 @@ fn read_or_new_meta(info: &ContainerInfo) -> ContainerMeta {
         services_mode: info.services_mode.clone(),
         drive_maps: info.drive_maps.clone(),
         default_driver: info.default_driver.clone(),
+        default_runner: info.default_runner.clone(),
         default_dxvk: info.default_dxvk.clone(),
         default_resolution: info.default_resolution.clone(),
         default_perf_preset: info.default_perf_preset,
@@ -702,6 +730,7 @@ mod tests {
         assert_eq!(info.services_mode, None);
         assert!(info.drive_maps.is_empty());
         assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_runner, None);
         assert_eq!(info.default_dxvk, None);
         assert_eq!(info.default_resolution, None);
         assert_eq!(info.default_perf_preset, None);
@@ -726,6 +755,7 @@ mod tests {
             },
         )
         .unwrap();
+        set_container_runner(&paths, "src", Some("proton-ge-9-20")).unwrap();
 
         let clone = clone_container(&paths, "src", "dst").unwrap();
         assert_eq!(
@@ -743,6 +773,7 @@ mod tests {
         assert_eq!(clone.windows_version.as_deref(), Some("Windows 11"));
         assert_eq!(clone.services_mode.as_deref(), Some("full"));
         assert_eq!(clone.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(clone.default_runner.as_deref(), Some("proton-ge-9-20"));
         assert_eq!(clone.default_dxvk.as_deref(), Some("2.5.3"));
         assert_eq!(clone.default_resolution.as_deref(), Some("1600x720"));
         assert_eq!(
@@ -987,6 +1018,88 @@ mod tests {
         assert!(matches!(err, Error::InvalidConfig(_)));
         assert_eq!(
             load_container(&paths, "direct").unwrap().default_resolution,
+            None
+        );
+    }
+
+    #[test]
+    fn container_runner_round_trips_and_preserves_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        set_container_defaults(
+            &paths,
+            "direct",
+            &ContainerDefaults {
+                driver: Some("turnip".into()),
+                dxvk: Some("2.5.3".into()),
+                resolution: Some("1600x900".into()),
+                perf_preset: Some(crate::tweaks::PerfPreset::Battery),
+            },
+        )
+        .unwrap();
+
+        set_container_runner(&paths, "direct", Some("proton-ge-9-20")).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(info.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(info.default_dxvk.as_deref(), Some("2.5.3"));
+        assert_eq!(info.default_resolution.as_deref(), Some("1600x900"));
+        assert_eq!(
+            info.default_perf_preset,
+            Some(crate::tweaks::PerfPreset::Battery)
+        );
+
+        // Updating launch defaults keeps the recorded runner.
+        set_container_defaults(&paths, "direct", &ContainerDefaults::default()).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct")
+                .unwrap()
+                .default_runner
+                .as_deref(),
+            Some("proton-ge-9-20")
+        );
+    }
+
+    #[test]
+    fn container_runner_normalizes_system_wine_and_clears_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        set_container_runner(&paths, "direct", Some("proton")).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct")
+                .unwrap()
+                .default_runner
+                .as_deref(),
+            Some("proton")
+        );
+
+        set_container_runner(&paths, "direct", Some(" Wine ")).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct").unwrap().default_runner,
+            None
+        );
+
+        set_container_runner(&paths, "direct", Some("proton")).unwrap();
+        set_container_runner(&paths, "direct", Some("system")).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct").unwrap().default_runner,
+            None
+        );
+
+        set_container_runner(&paths, "direct", Some("proton")).unwrap();
+        set_container_runner(&paths, "direct", Some("   ")).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct").unwrap().default_runner,
+            None
+        );
+
+        set_container_runner(&paths, "direct", Some("proton")).unwrap();
+        set_container_runner(&paths, "direct", None).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct").unwrap().default_runner,
             None
         );
     }

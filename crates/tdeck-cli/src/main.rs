@@ -3,14 +3,18 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use tdeck_core::config::{load_games_report, save_game};
-use tdeck_core::containers::{create_container, scan_containers};
+use tdeck_core::containers::{create_container, load_container, scan_containers};
 use tdeck_core::drivers::{import_driver, scan_drivers};
-use tdeck_core::runners::which;
+use tdeck_core::runners::{resolve, scan_runners, which};
 use tdeck_core::session::detect;
-use tdeck_core::{DeckPaths, GameConfig, SessionMode, WineArch, VERSION};
+use tdeck_core::{
+    kill_container, launch_container_desktop_with, launch_container_tool_with,
+    set_container_defaults, set_container_runner, ContainerDefaults, ContainerLaunchOptions,
+    ContainerTool, DeckPaths, GameConfig, SessionMode, WineArch, VERSION,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +71,68 @@ enum Command {
     List,
     /// Show detected session, components and environment
     Doctor,
+    /// Manage isolated Wine containers
+    Container {
+        #[command(subcommand)]
+        action: ContainerCommand,
+    },
+    /// List available Wine/Proton runners
+    Runners,
+}
+
+#[derive(Debug, Args)]
+struct LaunchFlags {
+    #[arg(long, value_name = "NAME")]
+    runner: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    driver: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    dxvk: Option<String>,
+    #[arg(long, value_name = "WxH")]
+    resolution: Option<String>,
+}
+
+impl LaunchFlags {
+    fn options(&self) -> ContainerLaunchOptions {
+        ContainerLaunchOptions {
+            runner: self.runner.clone(),
+            driver: self.driver.clone(),
+            dxvk: self.dxvk.clone(),
+            resolution: self.resolution.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ContainerCommand {
+    /// List containers with their defaults and game counts
+    List,
+    /// Open a container's virtual desktop
+    Desktop {
+        name: String,
+        #[command(flatten)]
+        launch: LaunchFlags,
+    },
+    /// Run one Wine built-in program in a container
+    Tool {
+        name: String,
+        #[arg(value_name = "TOOL", value_parser = ["winefile","winecfg","regedit","cmd"])]
+        tool: String,
+        #[command(flatten)]
+        launch: LaunchFlags,
+    },
+    /// Stop a container's Wine processes
+    Kill { name: String },
+    /// Create a container
+    Create {
+        name: String,
+        #[arg(long, default_value = "win64", value_parser = ["win64","win32"])]
+        arch: String,
+        #[arg(long, value_name = "NAME")]
+        runner: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        driver: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -97,6 +163,21 @@ fn run() -> Result<u8> {
         }) => import(&paths, &name, &source, force),
         Some(Command::List) => list(&paths),
         Some(Command::Doctor) => doctor(&paths),
+        Some(Command::Container { action }) => match action {
+            ContainerCommand::List => container_list(&paths),
+            ContainerCommand::Desktop { name, launch } => container_desktop(&paths, &name, &launch),
+            ContainerCommand::Tool { name, tool, launch } => {
+                container_tool(&paths, &name, &tool, &launch)
+            }
+            ContainerCommand::Kill { name } => container_kill(&paths, &name),
+            ContainerCommand::Create {
+                name,
+                arch,
+                runner,
+                driver,
+            } => container_create(&paths, &name, &arch, runner.as_deref(), driver.as_deref()),
+        },
+        Some(Command::Runners) => runners_command(&paths),
         None => frontend(paths, cli.tui, cli.gui),
     }
 }
@@ -174,6 +255,142 @@ fn list(paths: &DeckPaths) -> Result<u8> {
         );
     }
     Ok(if errors.is_empty() { 0 } else { 2 })
+}
+
+fn container_list(paths: &DeckPaths) -> Result<u8> {
+    let (games, errors) = load_games_report(&paths.games_dir());
+    for (path, err) in &errors {
+        eprintln!("warning: {}: {err}", path.display());
+    }
+    let containers = scan_containers(paths, &games);
+    if containers.is_empty() {
+        println!("no containers in {}", paths.containers_dir().display());
+    } else {
+        println!(
+            "{:<20} {:<6} {:<10} {:<10} {:<12} GAMES",
+            "NAME", "ARCH", "DRIVER", "RUNNER", "RESOLUTION"
+        );
+        for container in &containers {
+            println!(
+                "{:<20} {:<6} {:<10} {:<10} {:<12} {}",
+                container.name,
+                container.arch.as_str(),
+                container.default_driver.as_deref().unwrap_or("system"),
+                container.default_runner.as_deref().unwrap_or("wine"),
+                container
+                    .default_resolution
+                    .as_deref()
+                    .unwrap_or("1280x720"),
+                container.game_count
+            );
+        }
+    }
+    Ok(if errors.is_empty() { 0 } else { 2 })
+}
+
+fn container_desktop(paths: &DeckPaths, name: &str, flags: &LaunchFlags) -> Result<u8> {
+    let session = detect();
+    eprintln!(
+        "tdeck: session {} — container '{name}' desktop",
+        session.mode.label()
+    );
+    let options = flags.options();
+    let mut log = |line: &str| println!("{line}");
+    let status = launch_container_desktop_with(paths, name, &session, &options, &mut log)?;
+    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+fn container_tool(paths: &DeckPaths, name: &str, tool: &str, flags: &LaunchFlags) -> Result<u8> {
+    let tool: ContainerTool = match tool {
+        "winefile" => ContainerTool::FileManager,
+        "winecfg" => ContainerTool::WineCfg,
+        "regedit" => ContainerTool::Regedit,
+        "cmd" => ContainerTool::Cmd,
+        other => bail!("unknown tool '{other}'"),
+    };
+    let session = detect();
+    eprintln!(
+        "tdeck: session {} — container '{name}' tool {}",
+        session.mode.label(),
+        tool.command()
+    );
+    let options = flags.options();
+    let mut log = |line: &str| println!("{line}");
+    let status = launch_container_tool_with(paths, name, tool, &session, &options, &mut log)?;
+    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+fn container_kill(paths: &DeckPaths, name: &str) -> Result<u8> {
+    kill_container(paths, name)?;
+    println!("container '{name}': wineserver -k sent");
+    Ok(0)
+}
+
+fn container_create(
+    paths: &DeckPaths,
+    name: &str,
+    arch: &str,
+    runner: Option<&str>,
+    driver: Option<&str>,
+) -> Result<u8> {
+    let arch = match arch {
+        "win64" => WineArch::Win64,
+        "win32" => WineArch::Win32,
+        other => bail!("unknown arch '{other}'"),
+    };
+    if paths.containers_dir().join(name).exists() {
+        bail!("container '{name}' already exists");
+    }
+    if let Some(runner) = runner {
+        resolve(paths, runner).with_context(|| format!("runner '{runner}' is not available"))?;
+    }
+    create_container(paths, name, arch)?;
+    if let Some(runner) = runner {
+        set_container_runner(paths, name, Some(runner))?;
+    }
+    if let Some(driver) = driver {
+        let info = load_container(paths, name)?;
+        let mut defaults = ContainerDefaults::from_info(&info);
+        defaults.driver = Some(driver.to_string());
+        set_container_defaults(paths, name, &defaults)?;
+    }
+    let info = load_container(paths, name)?;
+    println!(
+        "created container '{name}' (arch={}, runner={}, driver={})",
+        info.arch.as_str(),
+        info.default_runner.as_deref().unwrap_or("wine"),
+        info.default_driver.as_deref().unwrap_or("system")
+    );
+    println!("path: {}", info.path.display());
+    Ok(0)
+}
+
+fn runners_command(paths: &DeckPaths) -> Result<u8> {
+    for alias in ["wine", "proton"] {
+        println!(
+            "{alias:<10} {}",
+            which(alias)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "not found".to_string())
+        );
+    }
+
+    let runners = scan_runners(paths);
+    println!("{:<24} {:<8} WINESERVER", "NAME", "KIND");
+    for (name, kind, wineserver) in &runners {
+        println!(
+            "{:<24} {:<8} {}",
+            name,
+            kind.as_str(),
+            wineserver
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+    }
+    println!("{} runner(s)", runners.len());
+    println!("hint: use --runner <name> with tdeck container desktop/tool");
+    Ok(0)
 }
 
 fn run_game(paths: &DeckPaths, game_id: &str) -> Result<u8> {
@@ -333,6 +550,121 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_container_commands_and_runners() {
+        let cli = Cli::try_parse_from(["tdeck", "container", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Container {
+                action: ContainerCommand::List
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "tdeck",
+            "container",
+            "desktop",
+            "default",
+            "--runner",
+            "proton",
+            "--driver",
+            "turnip",
+            "--dxvk",
+            "2.5",
+            "--resolution",
+            "800x600",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Container {
+                action: ContainerCommand::Desktop { name, launch },
+            }) => {
+                assert_eq!(name, "default");
+                let options = launch.options();
+                assert_eq!(options.runner.as_deref(), Some("proton"));
+                assert_eq!(options.driver.as_deref(), Some("turnip"));
+                assert_eq!(options.dxvk.as_deref(), Some("2.5"));
+                assert_eq!(options.resolution.as_deref(), Some("800x600"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tdeck",
+            "container",
+            "tool",
+            "default",
+            "cmd",
+            "--runner",
+            "wine",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Container {
+                action: ContainerCommand::Tool { name, tool, launch },
+            }) => {
+                assert_eq!(name, "default");
+                assert_eq!(tool, "cmd");
+                assert_eq!(launch.options().runner.as_deref(), Some("wine"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "container", "kill", "default"]).unwrap();
+        match cli.command {
+            Some(Command::Container {
+                action: ContainerCommand::Kill { name },
+            }) => assert_eq!(name, "default"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tdeck",
+            "container",
+            "create",
+            "fresh",
+            "--arch",
+            "win32",
+            "--runner",
+            "wine",
+            "--driver",
+            "system",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Container {
+                action:
+                    ContainerCommand::Create {
+                        name,
+                        arch,
+                        runner,
+                        driver,
+                    },
+            }) => {
+                assert_eq!(name, "fresh");
+                assert_eq!(arch, "win32");
+                assert_eq!(runner.as_deref(), Some("wine"));
+                assert_eq!(driver.as_deref(), Some("system"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "runners"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Runners)));
+    }
+
+    #[test]
+    fn container_create_and_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+
+        container_create(&paths, "fresh", "win32", Some("system"), None).unwrap();
+        let info = load_container(&paths, "fresh").unwrap();
+        assert_eq!(info.arch, WineArch::Win32);
+        assert!(info.default_driver.is_none());
+        assert_eq!(container_list(&paths).unwrap(), 0);
     }
 
     #[test]

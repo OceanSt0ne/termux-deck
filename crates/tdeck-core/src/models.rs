@@ -323,7 +323,7 @@ pub struct DriveMap {
 }
 
 /// A Wine prefix under `containers/`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerInfo {
     pub name: String,
     pub path: PathBuf,
@@ -339,6 +339,9 @@ pub struct ContainerInfo {
     pub drive_maps: Vec<DriveMap>,
     /// Driver used when the container is launched without a game profile.
     pub default_driver: Option<String>,
+    /// Runner used when the container is launched without a game profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_runner: Option<String>,
     /// DXVK build used when the container is launched without a game profile.
     pub default_dxvk: Option<String>,
     /// Resolution used by the container's virtual desktop.
@@ -359,6 +362,7 @@ impl ContainerInfo {
             services_mode: None,
             drive_maps: Vec::new(),
             default_driver: None,
+            default_runner: None,
             default_dxvk: None,
             default_resolution: None,
             default_perf_preset: None,
@@ -398,6 +402,16 @@ pub enum RunnerKind {
 }
 
 impl RunnerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wine => "wine",
+            Self::Proton => "proton",
+            Self::Box64 => "box64",
+            Self::Fex => "fex",
+            Self::Custom => "custom",
+        }
+    }
+
     pub fn wants_box64(self) -> bool {
         matches!(self, Self::Box64)
     }
@@ -493,5 +507,14 @@ driver = "system"
             DriverKind::System
         );
         assert_eq!(DriverProfile::system().kind, DriverKind::System);
+    }
+
+    #[test]
+    fn runner_kind_as_str_covers_all_variants() {
+        assert_eq!(RunnerKind::Wine.as_str(), "wine");
+        assert_eq!(RunnerKind::Proton.as_str(), "proton");
+        assert_eq!(RunnerKind::Box64.as_str(), "box64");
+        assert_eq!(RunnerKind::Fex.as_str(), "fex");
+        assert_eq!(RunnerKind::Custom.as_str(), "custom");
     }
 }
