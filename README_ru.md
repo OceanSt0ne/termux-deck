@@ -69,7 +69,7 @@ Wine-контейнер и собственное окружение. В `$PREFI
 | `tdeck-core` | модели (включая `tweaks`), TOML-хранилище, определение сессии, изоляция драйверов / контейнеров / DXVK, телеметрия (`telemetry`), `container_runner` для самостоятельного запуска контейнеров и конвейер запуска |
 | `tdeck-tui` | терминальный фронтенд на `ratatui` + `crossterm` |
 | `tdeck-gui` | кокпит `imgui-rs`: модули `theme`, `topbar` и окна `win_*`, включая `win_containers` для окна Hangar (Containers & Overrides); бэкенд SDL2 + GLES включён по умолчанию |
-| `tdeck-cli` | бинарник `tdeck`, подкоманды и автовыбор фронтенда |
+| `tdeck-cli` | бинарник `tdeck`, подкоманды (включая `container` и `runners` поверх `container_runner`) и автовыбор фронтенда |
 
 Бэкенд SDL2 включён по умолчанию: `crates/tdeck-cli` объявляет
 `default = ["sdl2"]`, поэтому обычная сборка `cargo build --release` содержит и
@@ -244,9 +244,10 @@ Windows и значения по умолчанию — драйвер, DXVK, р
 `File Manager` (`winefile`), `WineCfg`, `Regedit`, `Kill Prefix`
 (`wineserver -k` в пределах `WINEPREFIX`), `+ New Container`, клонирование и
 удаление. Каждый контейнер хранит параметры запуска по умолчанию в
-`.tdeck-container.toml`: драйвер, сборку DXVK, разрешение и пресет Box64; они
-используются для прямого запуска без профиля игры. Контейнеры можно запускать
-без какого-либо `.exe`.
+`.tdeck-container.toml`: драйвер, раннер, сборку DXVK, разрешение и пресет
+Box64; они используются для прямого запуска без профиля игры. Флаги CLI
+перекрывают эти значения, но не перезаписывают сохранённые по умолчанию.
+Контейнеры можно запускать без какого-либо `.exe`.
 
 Настоящему окну нужны Wayland или X11; `--gui` в headless-сессии намеренно
 отклоняется. Сборка по умолчанию включает SDL2, запасной вариант только с
@@ -291,8 +292,9 @@ Performance, а Custom только запоминает выбор и не тр
 Контейнеры можно клонировать, а переопределения DLL и собственный `[env]`
 редактируются в окне Containers & Overrides. Параметры по умолчанию для
 контейнера хранятся отдельно от `[tweaks]` игры, в `.tdeck-container.toml`;
-прямой запуск контейнера берёт драйвер, DXVK, разрешение и пресет Box64 из
-этих метаданных.
+прямой запуск контейнера берёт раннер, драйвер, DXVK, разрешение и пресет Box64
+из этих метаданных. Флаги CLI перекрывают их, но не перезаписывают сохранённые
+значения.
 
 ## Профили игр
 
@@ -382,6 +384,12 @@ WINEDEBUG = "-all"
 | `tdeck init [--sample]` | создаёт раскладку, контейнер `default` и пример |
 | `tdeck import-driver <name> <dir> [--force]` | копирует драйвер и генерирует `icd.json` |
 | `tdeck list` | печатает профили с контейнером, драйвером, DXVK и разрешением |
+| `tdeck container list` | печатает все контейнеры с архитектурой, драйвером по умолчанию, раннером, разрешением и числом игр |
+| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH]` | открывает Wine-рабочий стол этого контейнера напрямую, без профиля игры |
+| `tdeck container tool <name> <winefile\|winecfg\|regedit\|cmd> [same flags]` | запускает одну Wine-утилиту в этом контейнере |
+| `tdeck container kill <name>` | выполняет `wineserver -k` только для этого префикса |
+| `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | создаёт контейнер и записывает его значения по умолчанию |
+| `tdeck runners` | печатает системные `wine`/`proton` и установленные записи `runners/<name>`, пригодные для `--runner` |
 | `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, пути инструментов и `/dev/shm` |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
@@ -486,12 +494,22 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
 
 ## Раннеры
 
-Поле `runner` выбирает способ вызова Wine:
+Поле `runner` выбирает способ вызова Wine. `tdeck runners` печатает `wine` и
+`proton` из `PATH`, а также каждый каталог в `runners/`.
 
-* `wine` или `system` — `wine` и `wineserver`, найденные в `PATH`.
+* `wine` или `system` — системный Wine: `wine` и `wineserver`, найденные в `PATH`.
+* `--runner proton` (или `system-proton`) — ищет launcher `proton` в `PATH` и
+  берёт его Wine из `files/bin` или `dist/bin`.
 * любое другое имя — каталог `runners/<name>/`. TermuxDeck ищет `bin/wine`,
   `bin/wine64`, `files/bin/wine`, `files/bin/wine64`, `wine` или `wine64`, а
   также соответствующий `wineserver`.
+
+Для прямого запуска контейнера приоритет такой: флаг CLI `--runner` перекрывает
+`default_runner` из `.tdeck-container.toml` контейнера, а тот перекрывает `wine`.
+Флаги `--driver`, `--dxvk` и `--resolution` перекрывают значения контейнера по
+умолчанию; `--dxvk none` отключает сохранённую сборку DXVK. Значения по
+умолчанию: драйвер `system`, раннер `wine`, DXVK выключен, разрешение
+`1280x720`.
 
 Бинарник Box64 или FEX-Emu внутри каталога раннера используется как обёртка,
 поэтому `runner = "proton-ge-9-20"` превращается в `box64 wine ...`, когда эта
@@ -570,6 +588,17 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
   в окне Containers & Overrides.
 * **Прямой запуск контейнера не открывает окно** — `Launch Desktop` и
   остальные инструменты требуют графической сессии и рабочего раннера Wine.
+* **Прямой запуск из CLI** — `tdeck container desktop` и `tdeck container tool`
+  работают через `container_runner`. В `HeadlessTermux` TermuxDeck запускает
+  `termux-x11 :0 -ac`, выводит на передний план
+  `com.termux.x11/com.termux.x11.MainActivity`, запускает рабочий стол или
+  утилиту, затем выполняет `wineserver -k` и останавливает только тот X-сервер,
+  который запустил сам.
+* **`--runner` не находится** — имя должно разрешаться; `tdeck runners` печатает
+  доступные. Отсутствующий именованный раннер завершает запуск с ошибкой до
+  старта; `wine` использует саму команду `wine`.
+* **`tdeck container kill <name>` не трогает другие контейнеры** — он выполняет
+  `wineserver -k` только в пределах `WINEPREFIX` этого контейнера.
 * **Свежий контейнер пуст** — в нём нет игр и настройки реестра; это
   ожидаемо для нового префикса.
 * **`Kill Prefix` не трогает другие контейнеры** — `wineserver -k`

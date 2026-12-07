@@ -64,7 +64,7 @@ flag.
 | `tdeck-core` | models, TOML store, tweaks, telemetry, `container_runner` for standalone container launches, session detection, isolation, launch pipeline |
 | `tdeck-tui` | `ratatui` + `crossterm` terminal frontend |
 | `tdeck-gui` | cockpit frontend: `imgui-rs` over SDL2 + GLES; `theme`, `topbar` and five windows in the `win_*` modules, with `win_containers` for the Hangar window |
-| `tdeck-cli` | the `tdeck` binary, subcommands and frontend auto-selection |
+| `tdeck-cli` | the `tdeck` binary, subcommands, frontend auto-selection, and the `container` and `runners` commands over `container_runner` |
 
 `crates/tdeck-cli` defaults to `default = ["sdl2"]`, so a plain
 `cargo build --release` includes both the TUI and the cockpit. Build with
@@ -216,8 +216,9 @@ actions are **Launch Desktop** (`explorer /desktop=TermuxDeck,<resolution>`),
 (`wineserver -k` scoped by `WINEPREFIX`), **+ New Container**, clone and delete.
 
 Each container stores its launch defaults in `.tdeck-container.toml`: default
-driver, DXVK build, resolution and Box64 perf preset. They are used for direct
-launches with no game profile, so a container can be launched without any `.exe`.
+driver, runner, DXVK build, resolution and Box64 perf preset. They are used for
+direct launches with no game profile, so a container can be launched without any
+`.exe`; CLI overrides apply to that launch and do not rewrite the stored defaults.
 
 Modal forms cover **Add Game**, **New Container**, **Auto-Scan/Import**,
 **Download from GitHub/URL** and **Edit**. The theme is a deep tactical desktop
@@ -263,7 +264,8 @@ new container only when those targets exist; any drive can be remapped.
 Containers can be cloned, and DLL overrides plus custom `[env]` entries are
 editable from the Hangar. Per-container defaults are stored in each container's
 `.tdeck-container.toml`, separately from a game's `[tweaks]`; a direct container
-launch takes the driver, DXVK, resolution and Box64 preset from that metadata.
+launch takes the driver, runner, DXVK, resolution and Box64 preset from that
+metadata, and CLI overrides do not rewrite it.
 
 ## Game profiles
 
@@ -353,6 +355,12 @@ WINEDEBUG = "-all"
 | `tdeck import-driver <name> <dir> [--force]` | copy a driver and generate `icd.json` |
 | `tdeck list` | print every profile with container, driver, DXVK and resolution |
 | `tdeck doctor` | print session, GUI backend, counts, tool locations and `/dev/shm` |
+| `tdeck container list` | print every container with architecture, default driver, runner, resolution and game count |
+| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH]` | open that container's Wine desktop directly, no game profile |
+| `tdeck container tool <name> <winefile\|winecfg\|regedit\|cmd> [same flags]` | run one Wine utility in that container |
+| `tdeck container kill <name>` | scoped `wineserver -k` for that prefix only |
+| `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | create a container and record its defaults |
+| `tdeck runners` | list system wine/proton and installed `runners/<name>` entries usable with `--runner` |
 | `tdeck --version` / `tdeck --help` | version and full help |
 
 `--root` is global and works with every subcommand. `--tui` and `--gui`
@@ -453,12 +461,21 @@ driver bypasses this path and uses the host Vulkan stack.
 
 ## Runners
 
-The `runner` field selects the Wine invocation:
+`tdeck runners` lists `wine` and `proton` found on `PATH` plus every directory
+under `runners/`. The `runner` field selects the Wine invocation:
 
 * `wine` or `system` — the `wine` and `wineserver` found on `PATH`.
+* `proton` or `system-proton` — the `proton` launcher on `PATH`; TermuxDeck uses
+  its `files/bin` or `dist/bin` Wine.
 * any other name — a directory under `runners/<name>/`. TermuxDeck looks for
   `bin/wine`, `bin/wine64`, `files/bin/wine`, `files/bin/wine64`, `wine` or
   `wine64`, plus the matching `wineserver`.
+
+Direct container launches resolve the runner in this order: the CLI `--runner`
+flag, then the container's `.tdeck-container.toml` `default_runner`, then `wine`.
+`--driver`, `--dxvk` and `--resolution` likewise override the container defaults,
+and `--dxvk none` disables a stored DXVK build. Without an override the defaults
+are driver `system`, runner `wine`, DXVK off and resolution `1280x720`.
 
 A Box64 or FEX-Emu binary inside the runner directory is used as a wrapper, so
 `runner = "proton-ge-9-20"` becomes `box64 wine ...` when that build needs it.
@@ -538,6 +555,15 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 * **Direct container launch does nothing** — **Launch Desktop** and the tool
   buttons need a graphical session and a working Wine runner; `tdeck doctor`
   shows what is detected.
+* **`tdeck container desktop` or `tool` does nothing** — both are driven by
+  `container_runner`. In `HeadlessTermux` TermuxDeck starts `termux-x11 :0 -ac`,
+  focuses `com.termux.x11/com.termux.x11.MainActivity`, runs the desktop or tool,
+  then sends `wineserver -k` and stops the X server it started.
+* **A `--runner` name is not found** — names must resolve; `tdeck runners` shows
+  them. A missing named runner fails before launch, while `wine` falls back to
+  the command name.
+* **`tdeck container kill <name>` misses another prefix** — expected: it only
+  affects that container's `WINEPREFIX`.
 * **A fresh container has no games or custom registry** — new containers start
   with no game profiles and no registry customization.
 * **`Kill Prefix` leaves another prefix running** — expected: it runs
