@@ -15,7 +15,7 @@ mod state;
 mod theme;
 mod topbar;
 mod ui;
-mod win_hangar;
+mod win_containers;
 mod win_library;
 mod win_modmenu;
 mod win_telemetry;
@@ -102,22 +102,20 @@ mod tests {
         context.io_mut().display_size = [1600.0, 900.0];
 
         // Every cockpit window at once.
-        state.windows = WindowVisibility::default();
+        state.apply_layout(LayoutPreset::FullTuning);
         {
             let ui = context.frame();
             draw(&ui, &mut state);
         }
         let _draw_data = context.render();
 
-        // Every named arrangement.
-        for preset in LayoutPreset::ALL {
-            state.apply_layout(preset);
-            {
-                let ui = context.frame();
-                draw(&ui, &mut state);
-            }
-            let _draw_data = context.render();
+        // Containers front and centre.
+        state.apply_layout(LayoutPreset::ContainersFocus);
+        {
+            let ui = context.frame();
+            draw(&ui, &mut state);
         }
+        let _draw_data = context.render();
 
         // Default cockpit with the Add Game form open.
         state.apply_layout(LayoutPreset::DefaultCockpit);

@@ -4,12 +4,12 @@
 use imgui::{Condition, Ui, WindowFlags};
 
 use tdeck_core::tweaks::{
-    AUDIO_BACKENDS, DXVK_HUD_ITEMS, GLSL_VERSION_OVERRIDES, GL_VERSION_OVERRIDES, MOUSE_WARP_MODES,
-    OFFSCREEN_MODES, PRESENT_MODES, RESOLUTIONS, TU_DEBUG_FLAGS, VKD3D_OPTIONS,
+    AUDIO_BACKENDS, DXVK_HUD_ITEMS, ENGINE_PRESETS, ENGINE_PRESET_LABELS, GLSL_VERSION_OVERRIDES,
+    GL_VERSION_OVERRIDES, MOUSE_WARP_MODES, OFFSCREEN_MODES, PRESENT_MODES, RESOLUTIONS,
+    TU_DEBUG_FLAGS, VKD3D_OPTIONS,
 };
-use tdeck_core::PerfPreset;
 
-use crate::state::GuiState;
+use crate::state::{FormKind, GuiState};
 use crate::theme;
 
 /// Checkbox list for one `Vec<String>` flag set. Returns true when changed.
@@ -53,6 +53,23 @@ fn combo_str(ui: &Ui, label: &str, options: &[&str], current: &mut String) -> bo
     false
 }
 
+/// One-line busy indicator plus the last status message.
+fn draw_task_status(ui: &Ui, state: &GuiState) {
+    ui.separator();
+    if state.task_busy {
+        let label = if state.task_label.is_empty() {
+            "busy".to_string()
+        } else {
+            format!("busy: {}", state.task_label)
+        };
+        ui.text_colored(theme::ACCENT, label);
+    } else {
+        ui.text_disabled("idle");
+    }
+    ui.same_line();
+    ui.text_disabled(&state.status);
+}
+
 /// Mod Menu — graphics, drivers and shaders.
 pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
     ui.window("Mod Menu — Graphics, Drivers & Shaders")
@@ -65,24 +82,64 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
             let current_driver = state
                 .games
                 .get(state.selected)
-                .map(|game| game.driver.clone())
-                .unwrap_or_else(|| "system".to_string());
-            let mut driver_options = vec!["system".to_string()];
-            for driver in &state.drivers {
-                if driver.name != "system" {
-                    driver_options.push(driver.name.clone());
-                }
+                .map(|game| game.driver.clone());
+
+            theme::heading(ui, "DRIVERS");
+            if ui.button("+ Import Driver") {
+                state.open_modal(FormKind::Import);
             }
-            let mut driver_index = driver_options
-                .iter()
-                .position(|name| name == &current_driver)
-                .unwrap_or(0);
-            ui.set_next_item_width(220.0);
-            if ui.combo_simple_string("Driver", &mut driver_index, &driver_options) {
-                let chosen = driver_options[driver_index].clone();
-                state.set_driver(&chosen);
+            ui.same_line();
+            if ui.button("Auto-Scan") {
+                state.start_discovery(None);
+            }
+            ui.same_line();
+            if ui.button("Refresh") {
+                state.refresh();
             }
 
+            ui.set_next_item_width(-1.0);
+            ui.input_text("##driver-search", &mut state.driver_search)
+                .hint("Search drivers...")
+                .build();
+
+            let rows: Vec<(usize, String, &'static str, String)> = state
+                .filtered_drivers()
+                .into_iter()
+                .filter_map(|index| {
+                    state.drivers.get(index).map(|driver| {
+                        (
+                            index,
+                            driver.name.clone(),
+                            driver.kind.as_str(),
+                            driver.api_version.clone(),
+                        )
+                    })
+                })
+                .collect();
+
+            ui.child_window("##drivers")
+                .size([0.0, 120.0])
+                .border(true)
+                .build(|| {
+                    if rows.is_empty() {
+                        ui.text_disabled("No drivers match.");
+                    }
+                    for (index, name, kind, api_version) in &rows {
+                        let selected = current_driver.as_deref() == Some(name.as_str());
+                        let marker = if selected { "▶" } else { " " };
+                        let label = format!("{marker} {name} · {kind} · API {api_version}");
+                        if ui
+                            .selectable_config(format!("{label}##driver{index}"))
+                            .selected(selected)
+                            .build()
+                        {
+                            state.set_driver(name);
+                        }
+                    }
+                });
+
+            theme::section(ui, "DXVK BUILDS");
+            let dxvk_count = state.dxvk_profiles.len();
             let current_dxvk = state
                 .games
                 .get(state.selected)
@@ -99,13 +156,19 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
                 .and_then(|name| dxvk_options.iter().position(|option| option == name))
                 .unwrap_or(0);
             ui.set_next_item_width(220.0);
-            if ui.combo_simple_string("DXVK", &mut dxvk_index, &dxvk_options) {
+            if ui.combo_simple_string("DXVK build", &mut dxvk_index, &dxvk_options) {
                 let chosen = if dxvk_index == 0 {
                     None
                 } else {
-                    Some(dxvk_options[dxvk_index].clone())
+                    dxvk_options.get(dxvk_index).cloned()
                 };
                 state.set_dxvk(chosen.as_deref());
+            }
+            ui.same_line();
+            ui.text_disabled(format!("{dxvk_count} build(s)"));
+            ui.same_line();
+            if ui.button("Remote Hub##dxvk") {
+                state.open_modal(FormKind::Hub);
             }
 
             if !RESOLUTIONS.is_empty() {
@@ -116,11 +179,13 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
                         .unwrap_or(0);
                     ui.set_next_item_width(220.0);
                     if ui.combo_simple_string("Resolution", &mut resolution_index, RESOLUTIONS) {
-                        game.resolution = RESOLUTIONS[resolution_index].to_string();
-                        // Keep unsaved editor tweaks: save_profile reloads tweaks
-                        // from disk, so persist the current state first.
-                        game.tweaks = state.tweaks.clone();
-                        state.save_profile(game);
+                        if let Some(resolution) = RESOLUTIONS.get(resolution_index) {
+                            game.resolution = (*resolution).to_string();
+                            // Keep unsaved editor tweaks: save_profile reloads tweaks
+                            // from disk, so persist the current state first.
+                            game.tweaks = state.tweaks.clone();
+                            state.save_profile(game);
+                        }
                     }
                 } else {
                     ui.text_disabled("No game selected.");
@@ -239,22 +304,12 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
             if ui.button_with_size("Reload", [110.0, 28.0]) {
                 state.load_tweaks_for_selected();
             }
-            ui.same_line();
-            ui.text_disabled(&state.status);
+            draw_task_status(ui, state);
         });
 }
 
 /// Engine Room — Box64 / FEX and Wine tuning.
 pub fn draw_engine(ui: &Ui, state: &mut GuiState) {
-    const PRESETS: [PerfPreset; 6] = [
-        PerfPreset::Battery,
-        PerfPreset::Balanced,
-        PerfPreset::Overdrive,
-        PerfPreset::MoboxExtreme,
-        PerfPreset::UnityFix,
-        PerfPreset::Custom,
-    ];
-
     ui.window("Engine Room — Box64 / FEX & Wine")
         .position([1128.0, 70.0], Condition::FirstUseEver)
         .size([520.0, 520.0], Condition::FirstUseEver)
@@ -262,21 +317,19 @@ pub fn draw_engine(ui: &Ui, state: &mut GuiState) {
         .build(|| {
             let mut changed = false;
 
-            const PRESET_LABELS: [&str; 6] = [
-                "Stability",
-                "Balanced",
-                "Performance",
-                "Mobox Extreme",
-                "Unity Fix",
-                "Custom",
-            ];
-            let mut preset_index = PRESETS
+            let mut preset_index = ENGINE_PRESETS
                 .iter()
                 .position(|preset| *preset == state.tweaks.perf_preset)
                 .unwrap_or(1);
             ui.set_next_item_width(220.0);
-            if ui.combo_simple_string("Perf preset", &mut preset_index, &PRESET_LABELS) {
-                state.apply_perf_preset(PRESETS[preset_index]);
+            if ui.combo_simple_string("Perf preset", &mut preset_index, &ENGINE_PRESET_LABELS) {
+                if let Some(preset) = ENGINE_PRESETS.get(preset_index).copied() {
+                    state.apply_perf_preset(preset);
+                }
+            }
+            ui.same_line();
+            if let Some(preset) = ENGINE_PRESETS.get(preset_index) {
+                ui.text_disabled(preset.engine_label());
             }
 
             theme::section(ui, "BOX64 DYNAREC");
@@ -403,7 +456,6 @@ pub fn draw_engine(ui: &Ui, state: &mut GuiState) {
             if ui.button_with_size("Reload", [110.0, 28.0]) {
                 state.load_tweaks_for_selected();
             }
-            ui.same_line();
-            ui.text_disabled(&state.status);
+            draw_task_status(ui, state);
         });
 }

@@ -14,9 +14,10 @@ const TEXT: [f32; 4] = [0.90, 0.93, 0.96, 1.0];
 pub fn draw(ui: &Ui, state: &mut GuiState) {
     ui.window("Flight Deck — Library & Quick Launch")
         .position([16.0, 70.0], Condition::FirstUseEver)
-        .size([560.0, 430.0], Condition::FirstUseEver)
+        .size([600.0, 470.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
         .build(|| {
+            draw_header(ui, state);
             draw_search(ui, state);
             draw_details(ui, state);
             draw_performance(ui, state);
@@ -25,43 +26,72 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
         });
 }
 
+/// Heading plus the always-visible create, import and hub actions.
+fn draw_header(ui: &Ui, state: &mut GuiState) {
+    theme::heading(ui, "Flight Deck — Games Library");
+    if ui.button("+ Add Game") {
+        state.open_modal(FormKind::AddGame);
+    }
+    ui.same_line();
+    if ui.button("Import / Scan") {
+        state.open_modal(FormKind::Import);
+    }
+    ui.same_line();
+    if ui.button("Remote Hub") {
+        state.open_modal(FormKind::Hub);
+    }
+    ui.separator();
+}
+
 fn draw_search(ui: &Ui, state: &mut GuiState) {
-    theme::heading(ui, "LIBRARY");
+    theme::section(ui, "GAMES");
     ui.set_next_item_width(-1.0);
     ui.input_text("##search", &mut state.search)
         .hint("Search games...")
         .build();
-    ui.separator();
 
     let matches = state.filtered_games();
     if matches.is_empty() {
-        ui.text_disabled("No games match");
+        if state.games.is_empty() {
+            ui.text_disabled("No games yet — use + Add Game or Import / Scan.");
+        } else {
+            ui.text_disabled("No games match this search.");
+        }
         return;
     }
 
-    for idx in matches {
-        let (title, id, container, driver) = {
-            let Some(game) = state.games.get(idx) else {
-                continue;
-            };
-            (
-                game.title.clone(),
-                game.id.clone(),
-                game.container.clone(),
-                game.driver.clone(),
-            )
-        };
-        if ui
-            .selectable_config(format!("{}##{}", title, idx))
-            .selected(idx == state.selected)
-            .build()
-        {
-            state.select_game(idx);
-        }
-        if ui.is_item_hovered() {
-            ui.tooltip_text(format!("{id} · {container} · {driver}"));
-        }
-    }
+    ui.child_window("##library-games")
+        .size([0.0, 160.0])
+        .border(true)
+        .build(|| {
+            for idx in matches {
+                let Some((title, id, container, driver)) = state.games.get(idx).map(|game| {
+                    (
+                        game.title.clone(),
+                        game.id.clone(),
+                        game.container.clone(),
+                        game.driver.clone(),
+                    )
+                }) else {
+                    continue;
+                };
+                if ui
+                    .selectable_config(format!("{}##{}", title, idx))
+                    .selected(idx == state.selected)
+                    .build()
+                {
+                    state.select_game(idx);
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(format!("{id} · {container} · {driver}"));
+                }
+                // Compact badge so each row shows where the game lives.
+                ui.same_line();
+                theme::chip(ui, &container, true, ACCENT);
+                ui.same_line();
+                theme::chip(ui, &driver, true, DIM);
+            }
+        });
 }
 
 fn draw_details(ui: &Ui, state: &mut GuiState) {
@@ -110,7 +140,7 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
     ui.separator();
 
     {
-        let _launch_disabled = ui.begin_disabled(state.launching);
+        let _launch_disabled = ui.begin_disabled(state.launching || !has_game);
         let _accent = ui.push_style_color(StyleColor::Button, ACCENT);
         let clicked = ui.button_with_size("Launch", [140.0, 32.0]);
         if clicked || ui.is_key_pressed(Key::F5) {
@@ -118,10 +148,6 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
         }
     }
 
-    ui.same_line();
-    if ui.button("Add Game") {
-        state.open_modal(FormKind::AddGame);
-    }
     ui.same_line();
     {
         let _edit_disabled = ui.begin_disabled(!has_game);
@@ -133,32 +159,38 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
     {
         let _delete_disabled = ui.begin_disabled(!has_game);
         if ui.button("Delete") {
-            let id = state.selected_game().map(|game| game.id.clone());
-            if id.is_some() {
-                state.delete_selected_game();
-            }
+            state.delete_selected_game();
         }
-    }
-
-    ui.separator();
-    if ui.button("Import / Scan") {
-        state.open_modal(FormKind::Import);
-    }
-    ui.same_line();
-    if ui.button("Remote Hub") {
-        state.open_modal(FormKind::Hub);
     }
 }
 
 fn draw_status(ui: &Ui, state: &GuiState) {
     ui.separator();
+    if state.task_busy {
+        let label = if state.task_label.trim().is_empty() {
+            "background task"
+        } else {
+            state.task_label.as_str()
+        };
+        ui.text_colored(ACCENT, format!("busy · {label}"));
+        ui.same_line();
+    } else if state.launching {
+        ui.text_colored(theme::OK, "launching");
+        ui.same_line();
+    }
+
     if state.task_busy || state.launching {
         ui.text_colored(ACCENT, &state.status);
     } else {
         ui.text_disabled(&state.status);
     }
-    ui.same_line();
-    ui.text_disabled("· F5 launch · Enter in TUI");
+
+    if !state.errors.is_empty() {
+        ui.text_colored(
+            theme::WARN,
+            format!("{} profile error(s)", state.errors.len()),
+        );
+    }
 }
 
 fn field(ui: &Ui, label: &str, value: &str) {

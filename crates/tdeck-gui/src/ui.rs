@@ -32,7 +32,7 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
         crate::win_modmenu::draw_engine(ui, state);
     }
     if state.windows.hangar {
-        crate::win_hangar::draw(ui, state);
+        crate::win_containers::draw(ui, state);
     }
     if state.windows.telemetry {
         crate::win_telemetry::draw(ui, state);

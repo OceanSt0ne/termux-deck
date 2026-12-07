@@ -1,12 +1,20 @@
-//! Fixed top bar: brand, cockpit toggles, layout preset and live telemetry.
+//! Fixed top bar: brand, Lazarus component palette, layout preset and live telemetry.
 
 use imgui::{Condition, StyleColor, StyleVar, Ui, WindowFlags};
 
 use crate::state::{GuiState, LayoutPreset, WindowKind};
 use crate::theme;
 
-/// Draw the fixed 46 px top bar. Call from the frame loop, after
-/// [`theme::apply`](crate::theme::apply).
+/// Palette entries in display order: `(kind, short label)`.
+const PALETTE: [(WindowKind, &str); 5] = [
+    (WindowKind::Library, "Games"),
+    (WindowKind::Hangar, "Containers"),
+    (WindowKind::ModMenu, "Mod Menu"),
+    (WindowKind::EngineRoom, "Engine"),
+    (WindowKind::Telemetry, "Telemetry"),
+];
+
+/// Draw the fixed 48 px top bar. Call from the frame loop after the theme is applied.
 pub fn draw(ui: &Ui, state: &mut crate::state::GuiState) {
     let width = ui.io().display_size[0].max(1.0);
 
@@ -17,7 +25,7 @@ pub fn draw(ui: &Ui, state: &mut crate::state::GuiState) {
 
     ui.window("##topbar")
         .position([0.0, 0.0], Condition::Always)
-        .size([width, 46.0], Condition::Always)
+        .size([width, 48.0], Condition::Always)
         .flags(
             WindowFlags::NO_TITLE_BAR
                 | WindowFlags::NO_RESIZE
@@ -27,7 +35,7 @@ pub fn draw(ui: &Ui, state: &mut crate::state::GuiState) {
         )
         .build(|| {
             draw_brand_row(ui, state);
-            draw_control_row(ui, state);
+            draw_palette_row(ui, state);
         });
 }
 
@@ -39,20 +47,39 @@ fn draw_brand_row(ui: &Ui, state: &mut GuiState) {
     ui.text_colored(
         theme::MUTED,
         format!(
-            "{} games · {} drivers",
+            "{} games · {} containers · {} drivers",
             state.games.len(),
+            state.containers.len(),
             state.drivers.len()
         ),
     );
 
     ui.same_line();
+    let running = state
+        .container_statuses
+        .iter()
+        .filter(|status| status.running)
+        .count();
+    theme::chip(
+        ui,
+        &format!("{running} running"),
+        running > 0,
+        theme::ACCENT,
+    );
+
+    ui.same_line();
+    ui.text_colored(theme::MUTED, "│");
+    ui.same_line();
+    ui.text_colored(theme::MUTED, "LAYOUT");
+    ui.same_line();
+
     let presets = LayoutPreset::ALL;
     let labels: Vec<&str> = presets.iter().map(|preset| preset.label()).collect();
     let mut current = presets
         .iter()
         .position(|preset| *preset == state.layout)
         .unwrap_or(0);
-    ui.set_next_item_width(150.0);
+    ui.set_next_item_width(160.0);
     if ui.combo_simple_string("##layout", &mut current, &labels) {
         if let Some(preset) = presets.get(current) {
             state.apply_layout(*preset);
@@ -77,10 +104,10 @@ fn draw_brand_row(ui: &Ui, state: &mut GuiState) {
     }
 }
 
-fn draw_control_row(ui: &Ui, state: &mut GuiState) {
-    for (index, kind) in WindowKind::ALL.iter().enumerate() {
-        window_toggle(ui, state, *kind, index);
-        if index + 1 < WindowKind::ALL.len() {
+fn draw_palette_row(ui: &Ui, state: &mut GuiState) {
+    for (index, (kind, label)) in PALETTE.iter().enumerate() {
+        palette_toggle(ui, state, *kind, label, index + 1);
+        if index + 1 < PALETTE.len() {
             ui.same_line();
         }
     }
@@ -126,7 +153,7 @@ fn draw_control_row(ui: &Ui, state: &mut GuiState) {
     );
 }
 
-fn window_toggle(ui: &Ui, state: &mut GuiState, kind: WindowKind, index: usize) {
+fn palette_toggle(ui: &Ui, state: &mut GuiState, kind: WindowKind, label: &str, number: usize) {
     let active = state.windows.get(kind);
     let text = if active { theme::ACCENT } else { theme::MUTED };
     let fill = if active {
@@ -134,12 +161,12 @@ fn window_toggle(ui: &Ui, state: &mut GuiState, kind: WindowKind, index: usize) 
     } else {
         [0.08, 0.10, 0.14, 1.0]
     };
-    let label = format!(" {} ##window{index}", kind.label());
+    let button = format!("[{number}] {label} ##palette{number}");
 
     let clicked = {
         let _text = ui.push_style_color(StyleColor::Text, text);
         let _fill = ui.push_style_color(StyleColor::Button, fill);
-        ui.button(label)
+        ui.button(&button)
     };
     if clicked {
         state.toggle_window(kind);

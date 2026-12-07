@@ -52,6 +52,8 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
                     }
                 });
 
+            draw_containers(ui, state);
+            ui.separator();
             draw_system(ui, state);
 
             if ui.button("Refresh") {
@@ -75,6 +77,40 @@ fn classify(line: &str) -> LogFilter {
         LogFilter::Warn
     } else {
         LogFilter::Info
+    }
+}
+
+fn draw_containers(ui: &Ui, state: &GuiState) {
+    theme::section(ui, "CONTAINERS");
+
+    let total = state.containers.len();
+    if total == 0 {
+        ui.text_disabled("No containers");
+        return;
+    }
+
+    let running = state
+        .container_statuses
+        .iter()
+        .filter(|status| status.running)
+        .count();
+    ui.text(format!("{running} of {total} running"));
+
+    let mut shown = 0;
+    for (index, container) in state.containers.iter().enumerate() {
+        if shown >= 4 {
+            break;
+        }
+        if !state.container_status(index).running {
+            continue;
+        }
+        ui.same_line();
+        theme::chip(ui, &container.name, true, theme::OK);
+        shown += 1;
+    }
+
+    if running == 0 {
+        ui.text_disabled("no Wine container running");
     }
 }
 

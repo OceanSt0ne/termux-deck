@@ -24,8 +24,10 @@ use tdeck_core::runners::scan_runners;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
-    DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset, Result,
-    RunnerKind, Tweaks, WineArch,
+    container_status, kill_container, launch_container_desktop, launch_container_tool,
+    set_container_defaults, ContainerDefaults, ContainerStatus, ContainerTool, DeckPaths,
+    DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset, Result, RunnerKind, Tweaks,
+    WineArch,
 };
 
 /// Tabs of the native launcher.
@@ -78,11 +80,11 @@ impl WindowKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Library => "Library",
-            Self::ModMenu => "Mod Menu",
-            Self::EngineRoom => "Engine Room",
-            Self::Hangar => "Hangar",
-            Self::Telemetry => "Telemetry",
+            Self::Library => "Games",
+            Self::ModMenu => "Mod Menu: Graphics",
+            Self::EngineRoom => "Engine: Box64/Wine",
+            Self::Hangar => "Containers",
+            Self::Telemetry => "Telemetry & Logs",
         }
     }
 }
@@ -140,42 +142,42 @@ impl WindowVisibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutPreset {
     DefaultCockpit,
-    TuningMode,
-    Minimal,
+    ContainersFocus,
+    FullTuning,
 }
 
 impl LayoutPreset {
     pub const ALL: [LayoutPreset; 3] = [
         LayoutPreset::DefaultCockpit,
-        LayoutPreset::TuningMode,
-        LayoutPreset::Minimal,
+        LayoutPreset::ContainersFocus,
+        LayoutPreset::FullTuning,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::DefaultCockpit => "Default Cockpit",
-            Self::TuningMode => "Tuning Mode",
-            Self::Minimal => "Minimal",
+            Self::ContainersFocus => "Containers Focus",
+            Self::FullTuning => "Full Tuning",
         }
     }
 
     pub fn visibility(self) -> WindowVisibility {
         match self {
-            Self::DefaultCockpit => WindowVisibility::default(),
-            Self::TuningMode => WindowVisibility {
-                library: false,
-                modmenu: true,
-                engine_room: true,
-                hangar: true,
-                telemetry: true,
-            },
-            Self::Minimal => WindowVisibility {
+            Self::DefaultCockpit => WindowVisibility {
                 library: true,
                 modmenu: false,
                 engine_room: false,
-                hangar: false,
+                hangar: true,
                 telemetry: true,
             },
+            Self::ContainersFocus => WindowVisibility {
+                library: false,
+                modmenu: false,
+                engine_room: false,
+                hangar: true,
+                telemetry: true,
+            },
+            Self::FullTuning => WindowVisibility::default(),
         }
     }
 }
@@ -298,6 +300,10 @@ pub struct GuiState {
     pub drivers: Vec<DriverProfile>,
     pub containers: Vec<tdeck_core::ContainerInfo>,
     pub selected_container: usize,
+    pub container_statuses: Vec<ContainerStatus>,
+    pub container_search: String,
+    pub driver_search: String,
+    pub task_label: String,
     pub dxvk_profiles: Vec<DxvkProfile>,
     pub runners: Vec<(String, RunnerKind, Option<PathBuf>)>,
     pub hub_sources: Vec<HubSource>,
@@ -363,6 +369,10 @@ impl GuiState {
             drivers,
             containers,
             selected_container: 0,
+            container_statuses: Vec::new(),
+            container_search: String::new(),
+            driver_search: String::new(),
+            task_label: String::new(),
             dxvk_profiles,
             runners,
             hub_sources,
@@ -400,6 +410,7 @@ impl GuiState {
             last_telemetry: Instant::now(),
         };
         state.load_tweaks_for_selected();
+        state.refresh_container_statuses();
         state.refresh_telemetry();
         Ok(state)
     }
@@ -431,6 +442,7 @@ impl GuiState {
         if self.selected_container >= self.containers.len() {
             self.selected_container = self.containers.len().saturating_sub(1);
         }
+        self.refresh_container_statuses();
         self.load_tweaks_for_selected();
     }
 
@@ -703,6 +715,7 @@ impl GuiState {
     /// Collect a fresh telemetry snapshot and reset the poll throttle.
     pub fn refresh_telemetry(&mut self) {
         self.telemetry = telemetry::collect();
+        self.refresh_container_statuses();
         self.last_telemetry = Instant::now();
     }
 
@@ -737,6 +750,206 @@ impl GuiState {
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// Indices of containers matching the search box (empty search = all).
+    pub fn filtered_containers(&self) -> Vec<usize> {
+        let query = self.container_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.containers.len()).collect();
+        }
+        self.containers
+            .iter()
+            .enumerate()
+            .filter(|(_, container)| {
+                container.name.to_ascii_lowercase().contains(&query)
+                    || container.arch.as_str().contains(&query)
+                    || container
+                        .windows_version
+                        .as_deref()
+                        .map(|version| version.to_ascii_lowercase().contains(&query))
+                        .unwrap_or(false)
+                    || container
+                        .default_driver
+                        .as_deref()
+                        .map(|driver| driver.to_ascii_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Indices of drivers matching the search box (empty search = all).
+    pub fn filtered_drivers(&self) -> Vec<usize> {
+        let query = self.driver_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.drivers.len()).collect();
+        }
+        self.drivers
+            .iter()
+            .enumerate()
+            .filter(|(_, driver)| {
+                driver.name.to_ascii_lowercase().contains(&query)
+                    || driver.kind.as_str().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Highlight a container by index, clamped to the available range.
+    pub fn select_container(&mut self, index: usize) {
+        self.selected_container = index.min(self.containers.len().saturating_sub(1));
+    }
+
+    pub fn selected_container_info(&self) -> Option<&tdeck_core::ContainerInfo> {
+        self.containers.get(self.selected_container)
+    }
+
+    /// Cached status for a container; a missing entry is "not running".
+    pub fn container_status(&self, index: usize) -> ContainerStatus {
+        self.container_statuses
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Refresh the cached running state of every container.
+    pub fn refresh_container_statuses(&mut self) {
+        let names: Vec<String> = self
+            .containers
+            .iter()
+            .map(|container| container.name.clone())
+            .collect();
+        self.container_statuses = names
+            .iter()
+            .map(|name| container_status(&self.paths, name).unwrap_or_default())
+            .collect();
+    }
+
+    pub fn selected_container_defaults(&self) -> Option<ContainerDefaults> {
+        self.selected_container_info().map(ContainerDefaults::from_info)
+    }
+
+    /// Store the launch defaults for the selected container.
+    pub fn save_container_defaults(
+        &mut self,
+        driver: Option<String>,
+        dxvk: Option<String>,
+        resolution: Option<String>,
+        preset: Option<PerfPreset>,
+    ) {
+        let Some(name) = self
+            .selected_container_info()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let defaults = ContainerDefaults {
+            driver: normalize_optional(driver),
+            dxvk: normalize_optional(dxvk),
+            resolution: normalize_optional(resolution),
+            perf_preset: preset,
+        };
+        match set_container_defaults(&self.paths, &name, &defaults) {
+            Ok(()) => {
+                let message = format!("container '{name}' defaults saved");
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not save defaults for '{name}': {err}");
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
+    }
+
+    /// Open the selected container's virtual Wine desktop on a worker thread.
+    pub fn launch_selected_container_desktop(&mut self) {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(name) = self
+            .selected_container_info()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        self.spawn_container_launch(name, None);
+    }
+
+    /// Run one Wine built-in program in the selected container.
+    pub fn launch_selected_container_tool(&mut self, tool: ContainerTool) {
+        if self.task_busy {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(name) = self
+            .selected_container_info()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        self.spawn_container_launch(name, Some(tool));
+    }
+
+    fn spawn_container_launch(&mut self, name: String, tool: Option<ContainerTool>) {
+        let paths = self.paths.clone();
+        let session = self.session.clone();
+        let (tx, rx) = mpsc::channel();
+        self.task_busy = true;
+        self.task_label = format!("container: {name}");
+        self.task_rx = Some(rx);
+        let target = tool.map(ContainerTool::label).unwrap_or("desktop");
+        self.log(format!("── container {name}: {target} ──"));
+        self.status = format!("running {target} in '{name}'");
+
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let mut log = move |line: &str| {
+                let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            log(&format!("starting {target} for container '{name}'"));
+            let result = match tool {
+                Some(tool) => launch_container_tool(&paths, &name, tool, &session, &mut log),
+                None => launch_container_desktop(&paths, &name, &session, &mut log),
+            };
+            let result = result
+                .map(|status| format!("container '{name}' exited with {status}"))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(TaskEvent::Done(result));
+        });
+    }
+
+    /// Stop the selected container's Wine processes.
+    pub fn kill_selected_container(&mut self) {
+        let Some(name) = self
+            .selected_container_info()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        match kill_container(&self.paths, &name) {
+            Ok(()) => {
+                let message = format!("container '{name}' stopped");
+                self.kill_status = message.clone();
+                self.log(message.clone());
+                self.status = message;
+            }
+            Err(err) => {
+                let message = format!("could not stop container '{name}': {err}");
+                self.kill_status = message.clone();
+                self.log(message.clone());
+                self.status = message;
+            }
+        }
+        self.refresh();
     }
 
     pub fn selected_tweaks(&self) -> &Tweaks {
@@ -1336,6 +1549,7 @@ impl GuiState {
 
         if done || disconnected {
             self.task_rx = None;
+            self.task_label.clear();
             if disconnected && !done {
                 self.task_busy = false;
                 self.log("background worker stopped unexpectedly");
@@ -1416,6 +1630,15 @@ fn default_text(values: &[String], index: usize, fallback: &str) -> String {
     } else {
         value
     }
+}
+
+/// Trim an optional string and treat empty input as unset.
+fn normalize_optional(value: Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn parse_arch(raw: &str) -> std::result::Result<WineArch, String> {
@@ -1772,26 +1995,45 @@ mod tests {
         state.set_window(WindowKind::Library, true);
         assert!(state.windows.get(WindowKind::Library));
 
-        state.apply_layout(LayoutPreset::TuningMode);
-        assert_eq!(state.layout, LayoutPreset::TuningMode);
+        state.apply_layout(LayoutPreset::ContainersFocus);
+        assert_eq!(state.layout, LayoutPreset::ContainersFocus);
         assert!(!state.windows.library);
-        assert!(state.windows.modmenu);
-        assert!(state.windows.engine_room);
+        assert!(!state.windows.modmenu);
+        assert!(!state.windows.engine_room);
         assert!(state.windows.hangar);
         assert!(state.windows.telemetry);
 
-        state.apply_layout(LayoutPreset::Minimal);
-        assert_eq!(state.layout, LayoutPreset::Minimal);
+        state.apply_layout(LayoutPreset::FullTuning);
+        assert_eq!(state.layout, LayoutPreset::FullTuning);
+        assert_eq!(state.windows, WindowVisibility::default());
+
+        state.apply_layout(LayoutPreset::DefaultCockpit);
+        assert_eq!(state.layout, LayoutPreset::DefaultCockpit);
         assert!(state.windows.library);
         assert!(!state.windows.modmenu);
         assert!(!state.windows.engine_room);
-        assert!(!state.windows.hangar);
+        assert!(state.windows.hangar);
         assert!(state.windows.telemetry);
 
-        state.apply_layout(LayoutPreset::DefaultCockpit);
-        assert_eq!(state.windows, WindowVisibility::default());
         assert_eq!(LayoutPreset::ALL.len(), 3);
         assert_eq!(WindowKind::ALL.len(), 5);
+    }
+
+    #[test]
+    fn layout_and_window_labels() {
+        assert_eq!(LayoutPreset::DefaultCockpit.label(), "Default Cockpit");
+        assert_eq!(LayoutPreset::ContainersFocus.label(), "Containers Focus");
+        assert_eq!(LayoutPreset::FullTuning.label(), "Full Tuning");
+
+        assert_eq!(WindowKind::Library.label(), "Games");
+        assert_eq!(WindowKind::ModMenu.label(), "Mod Menu: Graphics");
+        assert_eq!(WindowKind::EngineRoom.label(), "Engine: Box64/Wine");
+        assert_eq!(WindowKind::Hangar.label(), "Containers");
+        assert_eq!(WindowKind::Telemetry.label(), "Telemetry & Logs");
+
+        let visibility = LayoutPreset::DefaultCockpit.visibility();
+        assert!(visibility.library && visibility.hangar && visibility.telemetry);
+        assert!(!visibility.modmenu && !visibility.engine_room);
     }
 
     #[test]
@@ -2060,5 +2302,156 @@ mod tests {
         assert!(state.telemetry.timestamp_unix > 0);
         assert!(state.telemetry.timestamp_unix >= before);
         assert!(state.last_telemetry.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn filtered_containers_matches_name_arch_and_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "alpha", WineArch::Win64).unwrap();
+        create_container(&paths, "beta", WineArch::Win32).unwrap();
+        set_container_defaults(
+            &paths,
+            "alpha",
+            &ContainerDefaults {
+                driver: Some("turnip".to_string()),
+                ..ContainerDefaults::default()
+            },
+        )
+        .unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        // Empty search keeps every container and its original index.
+        let all = state.filtered_containers();
+        assert_eq!(all.len(), state.containers.len());
+
+        state.container_search = "ALP".to_string();
+        let found = state.filtered_containers();
+        assert_eq!(found.len(), 1);
+        assert_eq!(state.containers[found[0]].name, "alpha");
+
+        state.container_search = "win32".to_string();
+        let found = state.filtered_containers();
+        assert_eq!(found.len(), 1);
+        assert_eq!(state.containers[found[0]].name, "beta");
+
+        state.container_search = "turnip".to_string();
+        let found = state.filtered_containers();
+        assert_eq!(found.len(), 1);
+        assert_eq!(state.containers[found[0]].name, "alpha");
+
+        state.container_search = "zzz".to_string();
+        assert!(state.filtered_containers().is_empty());
+    }
+
+    #[test]
+    fn save_container_defaults_round_trips_all_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "direct")
+            .unwrap();
+        state.select_container(index);
+
+        state.save_container_defaults(
+            Some("turnip".to_string()),
+            Some("2.5.3".to_string()),
+            Some("1600x720".to_string()),
+            Some(PerfPreset::Battery),
+        );
+        let defaults = state.selected_container_defaults().unwrap();
+        assert_eq!(defaults.driver.as_deref(), Some("turnip"));
+        assert_eq!(defaults.dxvk.as_deref(), Some("2.5.3"));
+        assert_eq!(defaults.resolution.as_deref(), Some("1600x720"));
+        assert_eq!(defaults.perf_preset, Some(PerfPreset::Battery));
+
+        // Empty strings are normalised to unset.
+        state.save_container_defaults(
+            Some("  ".to_string()),
+            Some(String::new()),
+            Some(String::new()),
+            None,
+        );
+        assert_eq!(
+            state.selected_container_defaults().unwrap(),
+            ContainerDefaults::default()
+        );
+    }
+
+    #[test]
+    fn container_statuses_track_containers_and_fresh_is_not_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "fresh", WineArch::Win64).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        assert_eq!(state.container_statuses.len(), state.containers.len());
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "fresh")
+            .unwrap();
+        assert!(!state.container_status(index).running);
+        assert_eq!(state.container_status(index), ContainerStatus::default());
+
+        state.refresh();
+        assert_eq!(state.container_statuses.len(), state.containers.len());
+        // Out-of-range lookups return the default rather than panicking.
+        assert_eq!(state.container_status(9999), ContainerStatus::default());
+    }
+
+    #[test]
+    fn kill_selected_container_does_not_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "direct")
+            .unwrap();
+        state.select_container(index);
+
+        state.kill_selected_container();
+        assert!(!state.kill_status.is_empty());
+    }
+
+    #[test]
+    fn launching_a_container_without_wine_does_not_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "direct")
+            .unwrap();
+        state.select_container(index);
+        // Avoid starting termux-x11 from the test: an X11 session is assumed live.
+        state.session.mode = tdeck_core::SessionMode::X11;
+        state.session.display = Some(":0".to_string());
+
+        state.launch_selected_container_desktop();
+        assert!(state.task_busy);
+        assert!(state.task_label.starts_with("container:"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.task_busy && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            state.poll_launch();
+        }
+        assert!(!state.task_busy, "container launch worker did not finish");
+        assert!(state.task_label.is_empty());
     }
 }
