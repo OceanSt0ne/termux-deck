@@ -129,7 +129,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         };
     }
     let tweak_env = tweaks.environment();
-    let child_env = env::build(&EnvironmentSpec {
+    let mut child_env = env::build(&EnvironmentSpec {
         prefix: spec.prefix,
         container: &spec.container.path,
         arch: spec.game.arch,
@@ -141,6 +141,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         tweak_env: &tweak_env,
         game_env: &spec.game.env,
     });
+    env::apply_runner_environment(&mut child_env, &spec.runtime.wine);
 
     Ok(LaunchPlan {
         program,
@@ -153,6 +154,22 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         wineserver: spec.runtime.wineserver.clone(),
         wineserver_wrapper: spec.runtime.wineserver_wrapper.clone(),
     })
+}
+
+/// Bionic's linker prints this for every process it starts; it is not
+/// actionable and floods the log panel.
+fn is_linker_noise(line: &str) -> bool {
+    line.contains("_r_debug not found in ld.so")
+}
+
+/// Whether an error is the runner's "Box64 required" failure.
+pub(crate) fn is_box64_missing(err: &Error) -> bool {
+    err.to_string().contains("requires Box64")
+}
+
+/// Log the Termux install command for Box64 as its own line.
+pub(crate) fn log_box64_hint(log: &mut dyn FnMut(&str)) {
+    log(&format!("Box64 missing: {}", runners::BOX64_INSTALL_HINT));
 }
 
 /// Run a plan, forwarding stdout/stderr lines to `log` as they arrive.
@@ -186,6 +203,9 @@ pub fn execute(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) -> Result<ExitStatu
     }
 
     for (is_stderr, line) in rx {
+        if is_linker_noise(&line) {
+            continue;
+        }
         if is_stderr {
             log(&format!("[stderr] {line}"));
         } else {
@@ -197,6 +217,69 @@ pub fn execute(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) -> Result<ExitStatu
         .wait()
         .map_err(|e| Error::io("wait for Wine process", e))?;
     Ok(status)
+}
+
+/// Whether a plan's program is a Box64/FEX wrapper.
+fn is_wrapper(program: &Path) -> bool {
+    program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains("box64") || name.contains("fex")
+        })
+}
+
+/// Whether a plan argument points at a Wine launcher.
+fn is_wine_binary(arg: &str) -> bool {
+    Path::new(arg)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "wine" || name == "wine64")
+}
+
+/// Build the full `wineboot -u` command for a plan.
+///
+/// A Box64/FEX wrapper stays in front (`wrapper wine wineboot -u`); a direct
+/// Wine program yields `wine wineboot -u`.
+fn wineboot_arguments(plan: &LaunchPlan) -> Vec<String> {
+    let mut parts = vec![plan.program.to_string_lossy().to_string()];
+    if is_wrapper(&plan.program) && plan.args.first().is_some_and(|arg| is_wine_binary(arg)) {
+        parts.push(plan.args[0].clone());
+    }
+    parts.push("wineboot".to_string());
+    parts.push("-u".to_string());
+    parts
+}
+
+/// Initialize a fresh Wine prefix with `wineboot -u` before the real launch.
+///
+/// Runs once when `system.reg` is missing. Best effort: failures are logged and
+/// the normal launch proceeds.
+pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
+    let Some(prefix) = plan.env.get("WINEPREFIX") else {
+        return;
+    };
+    if Path::new(prefix).join("system.reg").exists() {
+        return;
+    }
+
+    log("initializing Wine prefix (wineboot -u)");
+    let mut parts = wineboot_arguments(plan);
+    let program = parts.remove(0);
+    let status = Command::new(&program)
+        .args(&parts)
+        .current_dir(&plan.cwd)
+        .env_clear()
+        .envs(&plan.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) => log(&format!("wineboot -u exited with {status}")),
+        Err(err) => log(&format!("wineboot -u failed: {err}")),
+    }
 }
 
 /// Kill the wineserver of this prefix after the game exits. Best effort.
@@ -283,7 +366,15 @@ pub fn launch_game_with_x11_backend(
         }
     }
 
-    let runtime = runners::resolve(paths, &game.runner)?;
+    let runtime = match runners::resolve(paths, &game.runner) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            if is_box64_missing(&err) {
+                log_box64_hint(log);
+            }
+            return Err(err);
+        }
+    };
     log(&format!("runner: {}", runtime.label));
 
     let executable = game.executable_path(&container.path);
@@ -346,6 +437,7 @@ pub fn launch_game_with_x11_backend(
     ));
     log(&format!("exec: {}", plan.describe()));
 
+    initialize_prefix(&plan, log);
     let result = execute(&plan, log);
     shutdown_wineserver(&plan, log);
     if let Some(x11) = x11 {
@@ -695,5 +787,100 @@ mod tests {
             Some(":0"),
         );
         assert!(build_plan(&spec).is_err());
+    }
+
+    #[test]
+    fn linker_noise_only_matches_the_bionic_message() {
+        assert!(is_linker_noise(
+            "warning: _r_debug not found in ld.so (bionic)"
+        ));
+        assert!(!is_linker_noise("wine: created the configuration directory"));
+        assert!(!is_linker_noise("[stderr] some other warning"));
+    }
+
+    #[test]
+    fn box64_missing_is_recognised_from_the_display_string() {
+        let err = Error::Launch(
+            "x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first".into(),
+        );
+        assert!(is_box64_missing(&err));
+        assert!(!is_box64_missing(&Error::Launch(
+            "no Wine runner found".into()
+        )));
+        assert!(!is_box64_missing(&Error::NotFound {
+            kind: "runner",
+            name: "ghost".into(),
+        }));
+    }
+
+    #[test]
+    fn box64_hint_is_its_own_install_line() {
+        let mut lines = Vec::new();
+        log_box64_hint(&mut |line| lines.push(line.to_string()));
+        assert_eq!(
+            lines,
+            vec!["Box64 missing: pkg install tur-repo && pkg install box64"]
+        );
+    }
+
+    #[test]
+    fn wineboot_arguments_follow_the_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let direct = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(
+            wineboot_arguments(&direct),
+            vec!["/usr/bin/wine", "wineboot", "-u"]
+        );
+
+        let mut wrapped_runtime = runtime.clone();
+        wrapped_runtime.wrapper = Some(PathBuf::from("/usr/bin/box64"));
+        let wrapped = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &wrapped_runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(
+            wineboot_arguments(&wrapped),
+            vec!["/usr/bin/box64", "/usr/bin/wine", "wineboot", "-u"]
+        );
+    }
+
+    #[test]
+    fn initialize_prefix_skips_an_existing_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(prefix.join("system.reg"), b"registry").unwrap();
+        plan.env.insert(
+            "WINEPREFIX".into(),
+            prefix.to_string_lossy().to_string(),
+        );
+
+        let mut lines = Vec::new();
+        initialize_prefix(&plan, &mut |line| lines.push(line.to_string()));
+        assert!(lines.is_empty());
     }
 }

@@ -174,13 +174,28 @@ fn build_container_plan_for(
     let program = PathBuf::from(command_prefix.remove(0));
     let mut args = command_prefix;
 
-    let virtual_desktop = tool.is_none();
+    // A headless session has no real desktop, so Wine GUI tools inside the
+    // virtual desktop instead of opening a bare window that never shows.
+    let headless_wrapped = session.mode == SessionMode::HeadlessTermux
+        && matches!(
+            tool,
+            Some(
+                ContainerTool::FileManager | ContainerTool::WineCfg | ContainerTool::Regedit
+            )
+        );
+    let virtual_desktop = tool.is_none() || headless_wrapped;
     match tool {
         None => {
             args.push("explorer".to_string());
             args.push(format!("/desktop=TermuxDeck,{resolution}"));
         }
-        Some(tool) => args.push(tool.command().to_string()),
+        Some(tool) => {
+            if headless_wrapped {
+                args.push("explorer".to_string());
+                args.push(format!("/desktop=TermuxDeck,{resolution}"));
+            }
+            args.push(tool.command().to_string());
+        }
     }
 
     let display = display_for(session, explicit_display);
@@ -189,7 +204,7 @@ fn build_container_plan_for(
     let driver_env = driver.environment(&prefix);
     let tweak_env = tweaks.environment();
     let game_env = BTreeMap::new();
-    let child_env = env::build(&EnvironmentSpec {
+    let mut child_env = env::build(&EnvironmentSpec {
         prefix: &prefix,
         container: &container.path,
         arch: container.arch,
@@ -201,6 +216,7 @@ fn build_container_plan_for(
         tweak_env: &tweak_env,
         game_env: &game_env,
     });
+    env::apply_runner_environment(&mut child_env, &runtime.wine);
 
     Ok(LaunchPlan {
         program,
@@ -271,14 +287,22 @@ fn launch_container(
 
     // Validate the runner, driver, DXVK and resolution before executing. The
     // headless path also validates before starting termux-x11.
-    let plan = build_container_plan_for(
+    let plan = match build_container_plan_for(
         paths,
         &container,
         tool,
         session,
         display.as_deref(),
         options,
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if launch::is_box64_missing(&err) {
+                launch::log_box64_hint(log);
+            }
+            return Err(err);
+        }
+    };
 
     // Keep the guard until the launch finishes so a started server is killed on
     // every path out of this function.
@@ -303,6 +327,7 @@ fn launch_container(
     ));
     log(&format!("exec: {}", plan.describe()));
 
+    launch::initialize_prefix(&plan, log);
     let result = launch::execute(&plan, log);
     let result = match result {
         Ok(status) if tool == Some(ContainerTool::FileManager) && !status.success() => {
@@ -806,5 +831,73 @@ mod tests {
         assert_eq!(plan.args.last().map(String::as_str), Some("cmd"));
         assert!(!plan.args.iter().any(|arg| arg == "explorer"));
         assert!(!plan.virtual_desktop);
+    }
+
+    #[test]
+    fn headless_gui_tools_run_inside_the_virtual_desktop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        for (tool, command) in [
+            (ContainerTool::WineCfg, "winecfg"),
+            (ContainerTool::FileManager, "winefile"),
+            (ContainerTool::Regedit, "regedit"),
+        ] {
+            let plan = plan_container_launch(
+                &paths,
+                "direct",
+                Some(tool),
+                &session(tmp.path(), SessionMode::HeadlessTermux),
+            )
+            .unwrap();
+            assert_eq!(plan.args[0], "explorer");
+            assert_eq!(plan.args[1], "/desktop=TermuxDeck,1280x720");
+            assert_eq!(plan.args.last().map(String::as_str), Some(command));
+            assert!(plan.virtual_desktop);
+        }
+    }
+
+    #[test]
+    fn headless_command_prompt_stays_direct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let plan = plan_container_launch(
+            &paths,
+            "direct",
+            Some(ContainerTool::Cmd),
+            &session(tmp.path(), SessionMode::HeadlessTermux),
+        )
+        .unwrap();
+        assert_eq!(plan.args.last().map(String::as_str), Some("cmd"));
+        assert!(!plan.args.iter().any(|arg| arg == "explorer"));
+        assert!(!plan.virtual_desktop);
+    }
+
+    #[test]
+    fn file_manager_fallback_keeps_the_desktop_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let plan = plan_container_launch(
+            &paths,
+            "direct",
+            Some(ContainerTool::FileManager),
+            &session(tmp.path(), SessionMode::HeadlessTermux),
+        )
+        .unwrap();
+        let fallback = file_manager_fallback(&plan);
+        assert_eq!(fallback.args[0], "explorer");
+        assert_eq!(fallback.args[1], "/desktop=TermuxDeck,1280x720");
+        assert_eq!(fallback.args.last().map(String::as_str), Some("explorer.exe"));
     }
 }

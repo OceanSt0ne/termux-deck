@@ -11,7 +11,10 @@ use tdeck_core::container_runner::{
     container_status as query_container_status, kill_container, launch_container_desktop,
     launch_container_tool, ContainerStatus, ContainerTool,
 };
-use tdeck_core::containers::{create_container, scan_containers};
+use tdeck_core::containers::{
+    create_container_with, scan_containers, set_container_driver, set_container_dxvk,
+    set_container_runner,
+};
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
@@ -20,8 +23,9 @@ use tdeck_core::hub::{
     ReleaseVersion,
 };
 use tdeck_core::launch::launch_game;
+use tdeck_core::runners::scan_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
-use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, WineArch};
+use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, RunnerKind, WineArch};
 
 /// How long a completed (`Done`) progress bar stays visible before it clears.
 const PROGRESS_DONE_LINGER: Duration = Duration::from_secs(2);
@@ -96,6 +100,8 @@ pub struct FormField {
     pub label: String,
     pub value: String,
     pub hint: String,
+    /// Fixed dropdown choices; empty for ordinary text fields.
+    pub choices: Vec<String>,
 }
 
 /// An open modal wizard.
@@ -169,6 +175,8 @@ pub struct App {
     pub games: Vec<GameConfig>,
     pub selected: usize,
     pub drivers: Vec<DriverProfile>,
+    /// Installed Wine runners, refreshed with the other components.
+    pub runners: Vec<tdeck_core::runners::RunnerInfo>,
     pub containers: Vec<tdeck_core::ContainerInfo>,
     pub selected_container: usize,
     pub container_statuses: Vec<ContainerStatus>,
@@ -206,6 +214,7 @@ impl App {
         let session = detect();
         let (games, errors) = load_games_report(&paths.games_dir());
         let drivers = scan_drivers(&paths.drivers_dir());
+        let runners = scan_runner_info(&paths);
         let containers = scan_containers(&paths, &games);
         let container_statuses = cached_statuses(&paths, &containers);
         let dxvk = scan_dxvk(&paths.dxvk_dir());
@@ -235,6 +244,7 @@ impl App {
             games,
             selected: 0,
             drivers,
+            runners,
             containers,
             selected_container: 0,
             container_statuses,
@@ -736,6 +746,133 @@ impl App {
         self.apply_container(&next);
     }
 
+    /// Driver values shown in the container dropdowns: system plus imports.
+    fn container_driver_choices(&self) -> Vec<String> {
+        let mut names = vec!["system".to_string()];
+        for driver in &self.drivers {
+            if !names.iter().any(|name| name == &driver.name) {
+                names.push(driver.name.clone());
+            }
+        }
+        names
+    }
+
+    /// Runner values shown in the container dropdowns: system plus installed
+    /// Wine runners. Box64/FEX are CPU translators, not launchable runners.
+    fn container_runner_choices(&self) -> Vec<String> {
+        let mut names = vec!["system".to_string()];
+        for runner in &self.runners {
+            if matches!(runner.kind, RunnerKind::Box64 | RunnerKind::Fex) {
+                continue;
+            }
+            if !names.iter().any(|name| name == &runner.name) {
+                names.push(runner.name.clone());
+            }
+        }
+        names
+    }
+
+    /// DXVK values shown in the container dropdowns: none plus installed builds.
+    fn container_dxvk_choices(&self) -> Vec<String> {
+        let mut names = vec!["none".to_string()];
+        for profile in &self.dxvk {
+            if !names.iter().any(|name| name == &profile.name) {
+                names.push(profile.name.clone());
+            }
+        }
+        names
+    }
+
+    /// Cycle the selected container's default driver and persist it.
+    pub fn cycle_container_driver(&mut self, forward: bool) {
+        let Some((name, current)) = self.selected_container().map(|container| {
+            (
+                container.name.clone(),
+                container
+                    .default_driver
+                    .clone()
+                    .unwrap_or_else(|| "system".to_string()),
+            )
+        }) else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let choices = self.container_driver_choices();
+        let next = step(&choices, &current, forward);
+        let value = (next != "system").then_some(next.as_str());
+        match set_container_driver(&self.paths, &name, value) {
+            Ok(()) => {
+                self.refresh_components();
+                self.status = format!("container '{name}' driver -> {next}");
+            }
+            Err(err) => {
+                let message = format!("could not set driver for '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
+    /// Cycle the selected container's default runner and persist it.
+    pub fn cycle_container_runner(&mut self, forward: bool) {
+        let Some((name, current)) = self.selected_container().map(|container| {
+            (
+                container.name.clone(),
+                container
+                    .default_runner
+                    .clone()
+                    .unwrap_or_else(|| "system".to_string()),
+            )
+        }) else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let choices = self.container_runner_choices();
+        let next = step(&choices, &current, forward);
+        let value = (next != "system").then_some(next.as_str());
+        match set_container_runner(&self.paths, &name, value) {
+            Ok(()) => {
+                self.refresh_components();
+                self.status = format!("container '{name}' runner -> {next}");
+            }
+            Err(err) => {
+                let message = format!("could not set runner for '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
+    /// Cycle the selected container's default DXVK build and persist it.
+    pub fn cycle_container_dxvk(&mut self, forward: bool) {
+        let Some((name, current)) = self.selected_container().map(|container| {
+            (
+                container.name.clone(),
+                container
+                    .default_dxvk
+                    .clone()
+                    .unwrap_or_else(|| "none".to_string()),
+            )
+        }) else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let choices = self.container_dxvk_choices();
+        let next = step(&choices, &current, forward);
+        let value = (next != "none").then_some(next.as_str());
+        match set_container_dxvk(&self.paths, &name, value) {
+            Ok(()) => {
+                self.refresh_components();
+                self.status = format!("container '{name}' dxvk -> {next}");
+            }
+            Err(err) => {
+                let message = format!("could not set dxvk for '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
     fn apply_driver(&mut self, driver: &str) {
         if self.selected >= self.games.len() {
             return;
@@ -808,9 +945,21 @@ impl App {
                 fields: vec![
                     field("Name", "", "letters, digits, '-' or '_'"),
                     field("Arch", "win64", "win32 or win64"),
+                    choice_field(
+                        "Driver",
+                        "system",
+                        self.container_driver_choices(),
+                        "system or imported driver",
+                    ),
+                    choice_field(
+                        "Runner",
+                        "system",
+                        self.container_runner_choices(),
+                        "system or installed runner",
+                    ),
                 ],
                 active: 0,
-                hint: "Tab next · Enter create · Esc cancel".to_string(),
+                hint: "Tab next · ←/→ choose · Enter create · Esc cancel".to_string(),
                 error: None,
             },
             FormKind::Import => Form {
@@ -893,16 +1042,39 @@ impl App {
                     form.error = None;
                 }
             }
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                if let Some(active) = form.fields.get_mut(form.active) {
+                    if !active.choices.is_empty() {
+                        let count = active.choices.len();
+                        let index = active
+                            .choices
+                            .iter()
+                            .position(|choice| choice == &active.value);
+                        let next = match index {
+                            Some(index) if forward => (index + 1) % count,
+                            Some(index) => (index + count - 1) % count,
+                            None => 0,
+                        };
+                        active.value = active.choices[next].clone();
+                        form.error = None;
+                    }
+                }
+            }
             KeyCode::Backspace => {
                 if let Some(active) = form.fields.get_mut(form.active) {
-                    active.value.pop();
-                    form.error = None;
+                    if active.choices.is_empty() {
+                        active.value.pop();
+                        form.error = None;
+                    }
                 }
             }
             KeyCode::Char(c) => {
                 if let Some(active) = form.fields.get_mut(form.active) {
-                    active.value.push(c);
-                    form.error = None;
+                    if active.choices.is_empty() {
+                        active.value.push(c);
+                        form.error = None;
+                    }
                 }
             }
             _ => {}
@@ -957,6 +1129,8 @@ impl App {
     fn submit_new_container(&mut self, form: Form) {
         let name = form.value(0);
         let arch_text = form.value(1);
+        let driver = optional_choice(&form.value(2));
+        let runner = optional_choice(&form.value(3));
         if name.is_empty() {
             return self.fail_form(form, "container name is required");
         }
@@ -967,7 +1141,7 @@ impl App {
                 return self.fail_form(form, format!("arch must be win32 or win64, got '{other}'"))
             }
         };
-        match create_container(&self.paths, &name, arch) {
+        match create_container_with(&self.paths, &name, arch, driver, runner) {
             Ok(_) => {
                 self.refresh_components();
                 self.status = format!("container {name} ready");
@@ -1331,6 +1505,7 @@ impl App {
 
     fn refresh_components(&mut self) {
         self.drivers = scan_drivers(&self.paths.drivers_dir());
+        self.runners = scan_runner_info(&self.paths);
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
         self.hub_sources = available_sources(&self.paths);
@@ -1345,6 +1520,7 @@ impl App {
             .iter()
             .map(|(path, err)| format!("{}: {err}", path.display()))
             .collect();
+        self.runners = scan_runner_info(&self.paths);
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
         self.refresh_container_statuses();
@@ -1400,6 +1576,16 @@ fn field(label: &str, value: &str, hint: &str) -> FormField {
         label: label.to_string(),
         value: value.to_string(),
         hint: hint.to_string(),
+        choices: Vec::new(),
+    }
+}
+
+fn choice_field(label: &str, value: &str, choices: Vec<String>, hint: &str) -> FormField {
+    FormField {
+        label: label.to_string(),
+        value: value.to_string(),
+        hint: hint.to_string(),
+        choices,
     }
 }
 
@@ -1408,6 +1594,16 @@ fn value_or(value: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         value.to_string()
+    }
+}
+
+/// Turn an empty or `system` dropdown value into an unset core option.
+fn optional_choice(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("system") {
+        None
+    } else {
+        Some(value.to_string())
     }
 }
 
@@ -1545,6 +1741,25 @@ mod tests {
         let dir = app.paths.drivers_dir().join(name);
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(dir.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
+    }
+
+    fn write_elf(path: &Path, machine: u16) {
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[18..20].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(path, header).unwrap();
+    }
+
+    fn add_runner(app: &App, name: &str) {
+        let dir = app.paths.runners_dir().join(name);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        write_elf(&dir.join("bin/wine"), 0xB7);
+    }
+
+    fn add_dxvk(app: &App, name: &str) {
+        let dir = app.paths.dxvk_dir().join(name).join("x64");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("d3d11.dll"), b"DLL").unwrap();
     }
 
     fn set_field(app: &mut App, label: &str, value: &str) {
@@ -1900,6 +2115,130 @@ mod tests {
         app.games[0].container = "default".into();
         app.cycle_container(true);
         assert_eq!(app.games[0].container, "default");
+    }
+
+    #[test]
+    fn cycling_container_defaults_persists_driver_runner_and_dxvk() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        add_driver(&app, "turnip");
+        add_runner(&app, "wine-builds-11.23");
+        add_dxvk(&app, "sarek");
+        app.refresh_components();
+        assert_eq!(app.selected_container().unwrap().name, "default");
+        assert!(app
+            .runners
+            .iter()
+            .any(|runner| runner.name == "wine-builds-11.23"));
+
+        app.cycle_container_driver(true);
+        assert_eq!(
+            app.selected_container().unwrap().default_driver.as_deref(),
+            Some("turnip")
+        );
+        assert!(app.status.contains("driver -> turnip"));
+
+        app.cycle_container_runner(true);
+        assert_eq!(
+            app.selected_container().unwrap().default_runner.as_deref(),
+            Some("wine-builds-11.23")
+        );
+        assert!(app.status.contains("runner -> wine-builds-11.23"));
+
+        app.cycle_container_dxvk(true);
+        assert_eq!(
+            app.selected_container().unwrap().default_dxvk.as_deref(),
+            Some("sarek")
+        );
+        assert!(app.status.contains("dxvk -> sarek"));
+
+        app.cycle_container_driver(false);
+        app.cycle_container_runner(false);
+        app.cycle_container_dxvk(false);
+        let container = app.selected_container().unwrap();
+        assert_eq!(container.default_driver, None);
+        assert_eq!(container.default_runner, None);
+        assert_eq!(container.default_dxvk, None);
+    }
+
+    #[test]
+    fn box64_and_fex_runners_are_not_container_runner_choices() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        add_runner(&app, "wine-builds-11.23");
+        add_runner(&app, "box64-v0.3.6");
+        add_runner(&app, "fex-emu");
+        app.refresh_components();
+
+        let names = app.container_runner_choices();
+        assert!(names.iter().any(|name| name == "system"));
+        assert!(names.iter().any(|name| name == "wine-builds-11.23"));
+        assert!(!names.iter().any(|name| name == "box64-v0.3.6"));
+        assert!(!names.iter().any(|name| name == "fex-emu"));
+    }
+
+    #[test]
+    fn new_container_modal_has_driver_and_runner_choices() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        add_driver(&app, "turnip");
+        add_runner(&app, "wine-builds-11.23");
+        app.refresh_components();
+
+        app.open_modal(FormKind::NewContainer);
+        let form = app.modal.as_ref().expect("modal is open");
+        assert_eq!(form.fields.len(), 4);
+        let labels: Vec<&str> = form
+            .fields
+            .iter()
+            .map(|field| field.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Name", "Arch", "Driver", "Runner"]);
+        assert_eq!(form.fields[2].value, "system");
+        assert_eq!(form.fields[3].value, "system");
+        assert!(form.fields[2].choices.iter().any(|name| name == "system"));
+        assert!(form.fields[2].choices.iter().any(|name| name == "turnip"));
+        assert!(form.fields[3]
+            .choices
+            .iter()
+            .any(|name| name == "wine-builds-11.23"));
+    }
+
+    #[test]
+    fn arrows_cycle_dropdown_fields_without_typing() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        add_driver(&app, "turnip");
+        app.refresh_components();
+        app.open_modal(FormKind::NewContainer);
+        app.modal.as_mut().unwrap().active = 2;
+
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.modal.as_ref().unwrap().fields[2].value, "turnip");
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.modal.as_ref().unwrap().fields[2].value, "system");
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.modal.as_ref().unwrap().fields[2].value, "turnip");
+
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert_eq!(app.modal.as_ref().unwrap().fields[2].value, "turnip");
+    }
+
+    #[test]
+    fn new_container_modal_stores_the_selected_driver_and_runner() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.open_modal(FormKind::NewContainer);
+        set_field(&mut app, "Name", "custom");
+        set_field(&mut app, "Driver", "turnip");
+        set_field(&mut app, "Runner", "wine-builds-11.23");
+        app.submit_modal();
+
+        let container = app
+            .containers
+            .iter()
+            .find(|container| container.name == "custom")
+            .expect("custom container was created");
+        assert_eq!(container.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(
+            container.default_runner.as_deref(),
+            Some("wine-builds-11.23")
+        );
     }
 
     #[test]

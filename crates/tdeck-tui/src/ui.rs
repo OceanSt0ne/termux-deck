@@ -365,6 +365,7 @@ fn draw_container_details(
         );
         return;
     };
+    let inner_width = block.inner(area).width as usize;
 
     let status = app
         .containers
@@ -385,7 +386,7 @@ fn draw_container_details(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            container.path.display().to_string(),
+            truncate_start(&container.path.display().to_string(), inner_width),
             Style::default().fg(DIM),
         )),
         Line::from(""),
@@ -443,9 +444,25 @@ fn draw_container_details(
             ]));
         }
     }
+    let actions = [
+        ("Enter", "Desktop"),
+        ("f", "Files"),
+        ("w", "WineCfg"),
+        ("d", "Driver"),
+        ("r", "Runner"),
+        ("x", "DXVK"),
+        ("k", "Kill"),
+        ("n", "New"),
+    ];
+    let action_count = fitted_hint_count(&actions, inner_width, " · ");
+    let action_line = actions[..action_count]
+        .iter()
+        .map(|(key, label)| format!("{key} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter Desktop · f Files · w WineCfg · k Kill · n New",
+        action_line,
         Style::default().fg(DIM),
     )));
 
@@ -692,10 +709,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         Line::from(Span::styled(app.status.clone(), Style::default().fg(WARN)))
     };
-    frame.render_widget(Paragraph::new(vec![status, footer_hints(app.tab)]), area);
+    frame.render_widget(
+        Paragraph::new(vec![status, footer_hints(app.tab, area.width as usize)]),
+        area,
+    );
 }
 
-fn footer_hints(tab: Tab) -> Line<'static> {
+fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
     let entries: &[(&str, &str)] = match tab {
         Tab::Library => &[
             ("Up/Down", "select"),
@@ -716,6 +736,9 @@ fn footer_hints(tab: Tab) -> Line<'static> {
             ("w", "winecfg"),
             ("k", "kill"),
             ("n", "new"),
+            ("d/D", "driver"),
+            ("r/R", "runner"),
+            ("x/X", "dxvk"),
             ("1-4/Tab", "tabs"),
             ("q", "quit"),
         ],
@@ -730,8 +753,9 @@ fn footer_hints(tab: Tab) -> Line<'static> {
         ],
         Tab::Logs => &[("1-4/Tab", "tabs"), ("q", "quit")],
     };
+    let visible = fitted_hint_count(entries, width, "  ");
     let mut spans: Vec<Span<'static>> = Vec::new();
-    for (index, (key, label)) in entries.iter().enumerate() {
+    for (index, (key, label)) in entries.iter().take(visible).enumerate() {
         if index > 0 {
             spans.push(Span::raw("  "));
         }
@@ -739,6 +763,41 @@ fn footer_hints(tab: Tab) -> Line<'static> {
         spans.push(Span::raw(format!(" {label}")));
     }
     Line::from(spans)
+}
+
+/// How many whole hints fit inside `width`, including the separators between
+/// them. Entries past the returned count are omitted, never clipped.
+fn fitted_hint_count(entries: &[(&str, &str)], width: usize, separator: &str) -> usize {
+    let separator_width = separator.chars().count();
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for (key, label) in entries {
+        let entry_width = key.chars().count() + 1 + label.chars().count();
+        let total = if count == 0 {
+            entry_width
+        } else {
+            separator_width + entry_width
+        };
+        if used + total > width {
+            break;
+        }
+        used += total;
+        count += 1;
+    }
+    count
+}
+
+/// Keep the tail of a long path so the container name stays visible.
+fn truncate_start(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let tail: String = chars[chars.len() - (width - 3)..].iter().collect();
+    format!("...{tail}")
 }
 
 fn draw_version_picker(frame: &mut Frame, area: Rect, picker: &VersionPicker) {
@@ -948,13 +1007,22 @@ fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
             Style::default().fg(DIM)
         };
         let mut value = field.value.clone();
-        if active {
+        if active && field.choices.is_empty() {
             value.push('▌');
         }
-        lines.push(Line::from(vec![
+        let mut spans = vec![
             Span::styled(format!("{:<14}", format!("{}:", field.label)), label_style),
             Span::styled(value, value_style),
-        ]));
+        ];
+        if !field.choices.is_empty() {
+            let hint_style = if active {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(DIM)
+            };
+            spans.push(Span::styled("  [←/→]", hint_style));
+        }
+        lines.push(Line::from(spans));
     }
 
     lines.push(Line::from(""));
@@ -970,4 +1038,30 @@ fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fitted_hint_count, truncate_start};
+
+    #[test]
+    fn hints_are_omitted_whole_when_width_runs_out() {
+        let entries = [("Enter", "desktop"), ("f", "files"), ("k", "kill")];
+        assert_eq!(fitted_hint_count(&entries, 0, "  "), 0);
+        assert_eq!(fitted_hint_count(&entries, 13, "  "), 1);
+        assert_eq!(fitted_hint_count(&entries, 15, "  "), 1);
+        assert_eq!(fitted_hint_count(&entries, 22, "  "), 2);
+        assert_eq!(fitted_hint_count(&entries, 100, "  "), 3);
+    }
+
+    #[test]
+    fn long_paths_keep_the_tail_and_show_an_ellipsis() {
+        let path = "/data/data/com.termux/files/home/.local/share/tdeck/containers/default";
+        let shortened = truncate_start(path, 24);
+        assert_eq!(shortened.chars().count(), 24);
+        assert!(shortened.starts_with("..."));
+        assert!(shortened.ends_with("/containers/default"));
+        assert_eq!(truncate_start("short", 24), "short");
+        assert_eq!(truncate_start("abcdef", 3), "...");
+    }
 }

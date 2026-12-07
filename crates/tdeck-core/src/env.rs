@@ -6,7 +6,7 @@
 //! per-game variables on top.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::models::WineArch;
 use crate::session::SessionMode;
@@ -147,6 +147,125 @@ pub fn build_with(
     }
 
     env
+}
+
+/// Locate the root of a Wine runner from its launcher binary.
+///
+/// Handles `root/bin/wine`, `root/bin/wine64`, `root/files/bin/wine` and
+/// `root/dist/bin/wine`; falls back to the nearest ancestor that looks like a
+/// Wine/Proton root (`lib` or `share` inside it).
+fn runner_root(wine: &Path) -> Option<PathBuf> {
+    let mut root = wine.parent()?.to_path_buf();
+    if matches!(
+        root.file_name().and_then(|name| name.to_str()),
+        Some("bin" | "bin64")
+    ) {
+        root = root.parent()?.to_path_buf();
+    }
+    if matches!(
+        root.file_name().and_then(|name| name.to_str()),
+        Some("files" | "dist")
+    ) {
+        root = root.parent()?.to_path_buf();
+    }
+    if root.join("lib").is_dir() || root.join("share").is_dir() {
+        return Some(root);
+    }
+    wine.ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.join("lib").is_dir() || ancestor.join("share").is_dir())
+        .map(Path::to_path_buf)
+        .or(Some(root))
+}
+
+/// Existing directories, in order, as strings without duplicates.
+fn existing_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let value = dir.to_string_lossy().to_string();
+        if !value.is_empty() && !seen.contains(&value) {
+            seen.push(value);
+        }
+    }
+    seen
+}
+
+/// Merge two `:`-separated path lists, keeping `first` ahead of `second`.
+fn merge_path_list(first: &str, second: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in first.split(':').chain(second.split(':')) {
+        if !part.is_empty() && !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join(":")
+}
+
+/// Runtime variables a Proton-Wine/ARM64EC runner tree needs on launch.
+///
+/// The installer copies the whole extracted tree, but the launcher must point
+/// Wine at its bundled DLLs and shared libraries explicitly. Only directories
+/// that exist are emitted, so this is harmless for system Wine.
+pub fn runner_environment(wine: &Path) -> BTreeMap<String, String> {
+    let Some(root) = runner_root(wine) else {
+        return BTreeMap::new();
+    };
+
+    let mut env = BTreeMap::new();
+
+    let dll_dirs = existing_dirs([
+        root.join("lib/wine/aarch64-windows"),
+        root.join("lib/wine/i386-windows"),
+        root.join("lib/wine"),
+        root.join("lib64/wine"),
+    ]);
+    if !dll_dirs.is_empty() {
+        env.insert("WINEDLLPATH".into(), dll_dirs.join(":"));
+    }
+
+    let mut lib_dirs = vec![root.join("lib"), root.join("lib64")];
+    for base in ["lib", "lib64"] {
+        let dir = root.join(base);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut multiarch: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-linux-gnu"))
+            })
+            .collect();
+        multiarch.sort();
+        lib_dirs.extend(multiarch);
+    }
+    let lib_paths = existing_dirs(lib_dirs);
+    if !lib_paths.is_empty() {
+        env.insert("LD_LIBRARY_PATH".into(), lib_paths.join(":"));
+    }
+
+    env
+}
+
+/// Prepend the runner tree's paths to a built environment.
+///
+/// Existing `LD_LIBRARY_PATH` / `WINEDLLPATH` entries (for example from the
+/// driver) are preserved after the runner directories.
+pub fn apply_runner_environment(env: &mut BTreeMap<String, String>, wine: &Path) {
+    for (key, runner_value) in runner_environment(wine) {
+        let existing = env.get(&key).map(String::as_str).unwrap_or("");
+        let merged = merge_path_list(&runner_value, existing);
+        if !merged.is_empty() {
+            env.insert(key, merged);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -371,5 +490,75 @@ mod tests {
         };
         let env = build_with(&spec, &env_lookup(&[]));
         assert!(!env.contains_key("WINEDLLOVERRIDES"));
+    }
+
+    #[test]
+    fn runner_environment_adds_proton_dll_and_library_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proton-wine");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("lib/wine/aarch64-windows")).unwrap();
+        std::fs::create_dir_all(root.join("lib/wine/i386-windows")).unwrap();
+        std::fs::create_dir_all(root.join("lib/aarch64-linux-gnu")).unwrap();
+        std::fs::write(root.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+
+        let mut env = BTreeMap::from([(
+            "LD_LIBRARY_PATH".to_string(),
+            "/driver/lib:/prefix/lib".to_string(),
+        )]);
+        apply_runner_environment(&mut env, &root.join("bin/wine"));
+
+        let dll_path = root.join("lib/wine");
+        let aarch64 = root.join("lib/wine/aarch64-windows");
+        let i386 = root.join("lib/wine/i386-windows");
+        let lib = root.join("lib");
+        let multiarch = root.join("lib/aarch64-linux-gnu");
+        let dll_paths = &env["WINEDLLPATH"];
+        assert!(dll_paths.contains(&aarch64.to_string_lossy().to_string()));
+        assert!(dll_paths.contains(&i386.to_string_lossy().to_string()));
+        assert!(dll_paths.contains(&dll_path.to_string_lossy().to_string()));
+
+        let lib_paths = &env["LD_LIBRARY_PATH"];
+        assert!(lib_paths.starts_with(&lib.to_string_lossy().to_string()));
+        assert!(lib_paths.contains(&multiarch.to_string_lossy().to_string()));
+        assert!(lib_paths.contains("/driver/lib"));
+        assert!(lib_paths.ends_with("/driver/lib:/prefix/lib"));
+    }
+
+    #[test]
+    fn runner_environment_ignores_a_tree_without_libraries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plain-wine");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("share")).unwrap();
+        std::fs::write(root.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+
+        assert!(runner_environment(&root.join("bin/wine")).is_empty());
+        let mut env = BTreeMap::from([(
+            "LD_LIBRARY_PATH".to_string(),
+            "/driver/lib".to_string(),
+        )]);
+        apply_runner_environment(&mut env, &root.join("bin/wine"));
+        assert_eq!(env["LD_LIBRARY_PATH"], "/driver/lib");
+        assert!(!env.contains_key("WINEDLLPATH"));
+    }
+
+    #[test]
+    fn runner_root_handles_the_proton_files_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proton");
+        std::fs::create_dir_all(root.join("files/bin")).unwrap();
+        std::fs::create_dir_all(root.join("lib/wine")).unwrap();
+        std::fs::write(root.join("files/bin/wine"), b"#!/bin/sh\n").unwrap();
+
+        let env = runner_environment(&root.join("files/bin/wine"));
+        assert_eq!(
+            env["WINEDLLPATH"],
+            root.join("lib/wine").to_string_lossy().to_string()
+        );
+        assert_eq!(
+            env["LD_LIBRARY_PATH"],
+            root.join("lib").to_string_lossy().to_string()
+        );
     }
 }

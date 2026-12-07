@@ -142,6 +142,28 @@ mod tests {
     }
 
     #[test]
+    fn new_container_modal_renders_dropdowns() {
+        let _guard = imgui_guard();
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let mut context = imgui::Context::create();
+        context.fonts().build_rgba32_texture();
+        context.io_mut().display_size = [1280.0, 720.0];
+
+        state.apply_layout(LayoutPreset::DefaultCockpit);
+        state.open_modal(FormKind::NewContainer);
+        {
+            let ui = context.frame();
+            draw(&ui, &mut state);
+        }
+        let _draw_data = context.render();
+
+        let modal = state.modal.as_ref().expect("modal stays open");
+        assert_eq!(modal.fields.len(), 4);
+        assert_eq!(modal.fields[2].1, "system");
+        assert_eq!(modal.fields[3].1, "system");
+    }
+
+    #[test]
     fn hub_modal_renders_the_source_catalog() {
         let _guard = imgui_guard();
         let (_tmp, mut state) = state_with_games(&["demo"]);

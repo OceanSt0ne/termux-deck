@@ -178,12 +178,12 @@ is absent it uses the built-in catalogue. Built-in sources:
 | `doitsujin/dxvk` | DXVK | Direct3D 9/10/11 to Vulkan |
 | `pythonlover02/DXVK-Sarek` | DXVK | DXVK-Sarek for Vulkan 1.1/1.2 |
 | `HansKristian-Work/vkd3d-proton` | DXVK | Direct3D 12 to Vulkan |
-| `ptitSeb/box64` | runner | x86_64 emulator for ARM64 |
+| `ptitSeb/box64` | runner | x86_64 emulator for ARM64; source build when the release has no binary |
+| `wirawira941/box64-termux` | runner | prebuilt box64 for Termux ARM64 |
 | `GameNative/proton-wine` | runner | ARM64EC Proton/Wine; `.wcp`, `.wcp.xz` and `.tar.xz` into `runners/` |
 | `alexvorxx/hangover-termux` | runner | native Hangover Wine for Termux Bionic, no proot |
 | `Kron4ek/Wine-Builds` | runner | Wine Staging/Proton `amd64`/`amd64-wow64` for Box64 |
 | `GloriousEggroll/wine-ge-custom` | runner | Wine-GE Proton build |
-| `AndreRH/hangover` | runner | Wine for ARM64 with WoW64 |
 
 ```toml
 # ~/.local/share/termux-deck/hub.toml
@@ -216,9 +216,12 @@ requires an `arm64`/`aarch64` asset, Purple Turnip prefers ARM builds,
 `proton-wine` requires `arm64ec`, Hangover accepts the Termux `bionic` build,
 Box64 requires `aarch64`/`arm64`, Kron4ek requires `amd64` and prefers
 `amd64-wow64`, DXVK-Sarek requires `sarek`, and official DXVK uses the
-`.tar.gz` x64/x32 DLLs. Downloads go through `curl`; `.adpkg`, `.wcp`,
+`.tar.gz` x64/x32 DLLs. Downloads go through `curl`; `.adpkg`, `.deb`, `.wcp`,
 `.wcp.xz`, `.tar.bz2` and plain `.tar` are recognised by extension or magic and
-extracted. Installed folder names include the tag — the lowercased source name
+extracted. `.deb` packages are unpacked with `ar x` followed by their
+`data.tar.*` payload. Progress does not parse curl's stderr: a monitor polls the
+partial file size and the `Content-Length` header every 150 ms, so percentage,
+transferred/total size and speed update smoothly. Installed folder names include the tag — the lowercased source name
 plus tag — so versions sit side by side, for example
 `runners/wine-builds-11.23`, `drivers/purple-turnip-v26.1.0` and
 `dxvk/dxvk-2.5.3`. Driver archives land under `drivers/<name>/lib/` with a
@@ -228,9 +231,13 @@ Box64 is special: when a release ships an `aarch64`/`arm64` binary it is
 installed as `runners/box64-<tag>/bin/box64`; otherwise TermuxDeck downloads the
 release `tarball_url` and builds it with
 `cmake -B build -DTERMUX=1 -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`
-followed by `cmake --build build -j<nproc>`, then installs the same path. Custom
-entries use `[[sources]]` with kind `driver`, `runner` or `dxvk`. The network is
-touched only when you invoke a download.
+followed by `cmake --build build -j<nproc>`, then installs the same path. The
+source build requires both `cmake` and `clang` and streams `[XX%]` progress as
+`Compiling Box64 (CMake)`. A system `$PREFIX/bin/box64` is adopted at bootstrap
+as `runners/box64-system/bin/box64`; when no Box64 is present the launch log
+suggests `pkg install tur-repo && pkg install box64`. Custom entries use
+`[[sources]]` with kind `driver`, `runner` or `dxvk`. The network is touched
+only when you invoke a download.
 
 Entry points: in the cockpit, the **Remote Hub** modal lists every built-in
 repository with its description, its `Driver`/`Runner`/`DXVK` category and an
@@ -477,6 +484,7 @@ Terminal keys:
 | `Up` / `Down` or `j` / `k` (version picker) | select a release tag |
 | `Enter` (version picker) | install the selected tag |
 | `d` / `D` | next / previous driver (Library) |
+| `d` / `D`, `r` / `R`, `x` / `X` | next / previous driver, runner or DXVK for the selected container (Containers) |
 | `c` / `C` | next / previous container (Library) |
 | `m` | open Remote Hub from the Library |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
@@ -489,6 +497,9 @@ seconds after `Done`.
 
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
 between fields, `Enter` submits, and `Backspace` or typing edits the value.
+The New Container form has Driver and Runner choices; `←` / `→` cycles the
+active choice field. Container rows also truncate long prefix paths with `...`,
+and the footer drops whole hints on narrow terminals instead of overlapping.
 
 Cockpit actions:
 
@@ -525,8 +536,11 @@ TermuxDeck probes for a live display socket in `$XDG_RUNTIME_DIR`, then in
   then starts the binary as `<selected binary> :0 -ac` and waits up to 15
   seconds for `.X11-unix/X0` while polling every 200 ms. A wrapper that exits
   with status 0 does not cancel the wait. The game runs as
-  `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. When it exits
-  TermuxDeck runs `wineserver -k` and stops only the X server it started.
+  `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. Container
+  File Manager, WineCfg and Regedit use the same virtual desktop; Command
+  Prompt remains a direct tool. A fresh prefix runs `wineboot -u` once before
+  the real launch. When the process exits TermuxDeck runs `wineserver -k` and
+  stops only the X server it started.
 
 Client detection checks `$PREFIX/bin/termux-x11-extra` and
 `$PREFIX/bin/termux-x11`. `X11Backend` is `Auto` by default and prefers
@@ -603,6 +617,10 @@ Installed directories keep the release tag, so multiple versions of the same
 runner, driver or DXVK build sit side by side: `runners/wine-builds-11.23`,
 `drivers/purple-turnip-v26.1.0` and `dxvk/dxvk-2.5.3`. Select the version you
 want by that directory name. Box64 stays `runners/box64-<tag>/bin/box64`.
+Proton-Wine/ARM64EC imports keep the complete extracted tree (`bin/`, `lib/wine/aarch64-windows/`,
+`lib/wine/i386-windows/`, `share/wine/` and bundled FEX files); launch exports
+`WINEDLLPATH` and prepends the runner's `lib`/`lib64` directories to
+`LD_LIBRARY_PATH` without dropping driver paths.
 
 TermuxDeck reads the ELF `e_machine` of `wine` and `wineserver`: `0x3E` is
 x86_64, `0x03` is x86 and `0xB7` is aarch64. If either binary is x86 or
@@ -610,7 +628,11 @@ x86_64, Box64 is required. TermuxDeck searches the sorted
 `runners/box64*/bin/box64` entries first, then `$PREFIX/bin/box64`. If none
 exists, launch stops before spawning with:
 
-`x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first`
+`x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first`.
+The launch log adds the system package hint
+`pkg install tur-repo && pkg install box64`; an installed
+`$PREFIX/bin/box64` is registered automatically as
+`runners/box64-system/bin/box64`.
 
 When Box64 is required, both Wine and `wineserver` run through it:
 `box64 wine ...` and `box64 wineserver -k`. Native aarch64 Wine, for example
@@ -635,7 +657,8 @@ locale, `TERM`, `TMPDIR`/`TEMP`/`TMP`, `USER`, `LOGNAME`, `SHELL`,
 `XDG_RUNTIME_DIR`, `PULSE_SERVER`, `ANDROID_ROOT`, `ANDROID_DATA`) plus:
 
 1. `WINEPREFIX`, `WINEARCH`, display variables for the detected session;
-2. the driver's `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` / `LD_LIBRARY_PATH`;
+2. the driver's `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` / `LD_LIBRARY_PATH`,
+   plus the runner tree's `WINEDLLPATH` and prepended library directories;
 3. `WINEDLLOVERRIDES` when DXVK is selected;
 4. the variables generated by the profile's `[tweaks]` table;
 5. the profile's `[env]` block, which overrides everything above.
@@ -697,6 +720,8 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 * **Black window or a crash inside Wine** — try another driver, a smaller
   `resolution`, or set `WINEDEBUG=+d3d` in `[env]`. Force the session with
   `TERMUX_DECK_SESSION` to isolate detection problems.
+* **Repeated `_r_debug not found in ld.so` lines** — Bionic linker noise; the
+  launcher filters those lines before they reach the TUI or cockpit log.
 * **Tweaks look ignored** — the profile's `[env]` block overrides generated
   tweak variables. Remove the conflicting key or change `[env]`.
 * **Changing services does nothing to a running game** — `services_mode` only

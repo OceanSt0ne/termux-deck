@@ -6,10 +6,13 @@
 //! import it. Tests never touch the network.
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -120,6 +123,7 @@ fn source_profile(repo: &str) -> SourceProfile {
         "kron4ek/wine-builds" => SourceProfile::WineBuilds,
         "pythonlover02/dxvk-sarek" => SourceProfile::DxvkSarek,
         "ptitseb/box64" => SourceProfile::Box64,
+        "wirawira941/box64-termux" => SourceProfile::Box64,
         _ => SourceProfile::Generic,
     }
 }
@@ -165,20 +169,20 @@ pub fn builtin_sources() -> Vec<HubSource> {
             description: Some("x86_64 emulator for ARM64".to_string()),
         },
         HubSource {
+            name: "box64-termux".to_string(),
+            kind: HubKind::Runner,
+            repo: Some("wirawira941/box64-termux".to_string()),
+            url: None,
+            asset: Some("termux_arm64".to_string()),
+            description: Some("Prebuilt box64 for Termux ARM64".to_string()),
+        },
+        HubSource {
             name: "Wine-GE".to_string(),
             kind: HubKind::Runner,
             repo: Some("GloriousEggroll/wine-ge-custom".to_string()),
             url: None,
             asset: None,
             description: Some("Wine-GE Proton build".to_string()),
-        },
-        HubSource {
-            name: "Hangover".to_string(),
-            kind: HubKind::Runner,
-            repo: Some("AndreRH/hangover".to_string()),
-            url: None,
-            asset: None,
-            description: Some("Wine for ARM64 with WoW64".to_string()),
         },
         HubSource {
             name: "purple-turnip".to_string(),
@@ -545,6 +549,9 @@ fn build_box64(
     if which("cmake").is_none() {
         return Err(Error::Hub("cmake not found on PATH".to_string()));
     }
+    if which("clang").is_none() {
+        return Err(Error::Hub("clang not found on PATH".to_string()));
+    }
     let tarball = release_tarball_url(release_json)?;
     paths.ensure_layout()?;
 
@@ -579,8 +586,8 @@ fn build_box64(
             .to_string();
         emit_stage(
             &item_name,
-            "Compiling Box64 (CMake)",
-            Some(100.0),
+            BOX64_COMPILE_STAGE,
+            Some(0.0),
             summary.downloaded_bytes,
             summary.total_bytes,
             on_progress,
@@ -597,7 +604,7 @@ fn build_box64(
             &source_dir,
             log,
         )?;
-        run_logged(
+        run_logged_with_progress(
             "cmake",
             &[
                 "--build".to_string(),
@@ -606,6 +613,10 @@ fn build_box64(
             ],
             &source_dir,
             log,
+            &item_name,
+            summary.downloaded_bytes,
+            summary.total_bytes,
+            on_progress,
         )?;
         let binary = find_box64_binary(&source_dir.join("build"))
             .ok_or_else(|| Error::Hub("no box64 binary found after build".to_string()))?;
@@ -685,6 +696,127 @@ fn run_logged(program: &str, args: &[String], cwd: &Path, log: &mut dyn FnMut(&s
         )));
     }
     Ok(())
+}
+
+/// Which pipe a streamed build line came from.
+#[derive(Debug, Clone, Copy)]
+enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Read one child pipe line by line and forward it to the main thread.
+fn stream_child_output<R>(
+    reader: R,
+    stream: OutputStream,
+    sender: mpsc::Sender<(OutputStream, String)>,
+) where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = line
+                        .trim_end_matches(|c| c == '\r' || c == '\n')
+                        .to_string();
+                    if sender.send((stream, text)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Run a build command while streaming both output pipes and reporting the
+/// CMake `[ nn%]` progress markers as compile events.
+#[allow(clippy::too_many_arguments)]
+fn run_logged_with_progress(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    log: &mut dyn FnMut(&str),
+    item_name: &str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<()> {
+    log(&format!("running {program} {}", args.join(" ")));
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Hub(format!("failed to run {program}: {e}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Hub("failed to capture build stdout".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Hub("failed to capture build stderr".to_string()))?;
+
+    let (sender, receiver) = mpsc::channel();
+    stream_child_output(stdout, OutputStream::Stdout, sender.clone());
+    stream_child_output(stderr, OutputStream::Stderr, sender.clone());
+    drop(sender);
+
+    let mut stderr_text = String::new();
+    for (stream, line) in receiver {
+        if let OutputStream::Stderr = stream {
+            if !stderr_text.is_empty() {
+                stderr_text.push('\n');
+            }
+            stderr_text.push_str(&line);
+        }
+        if !line.trim().is_empty() {
+            log(&line);
+        }
+        if let Some(percent) = parse_cmake_percent(&line) {
+            emit_stage(
+                item_name,
+                BOX64_COMPILE_STAGE,
+                Some(percent as f32),
+                downloaded_bytes,
+                total_bytes,
+                on_progress,
+            );
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| Error::Hub(format!("failed to wait for {program}: {e}")))?;
+    if !status.success() {
+        return Err(Error::Hub(format!(
+            "command failed: {program} {}\n{}",
+            args.join(" "),
+            stderr_text.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Parse a CMake progress line such as `[ 42%] Building C object ...`.
+fn parse_cmake_percent(line: &str) -> Option<u8> {
+    let rest = line.trim_start().strip_prefix('[')?;
+    let (number, _) = rest.split_once('%')?;
+    let number = number.trim();
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let value: u32 = number.parse().ok()?;
+    (value <= 100).then_some(value as u8)
 }
 
 /// Download a direct archive URL, extract it and install the first component.
@@ -1121,6 +1253,17 @@ fn profile_asset_score(profile: SourceProfile, name: &str) -> Option<i32> {
                 return None;
             }
             score += 20 + 15;
+            // Prefer a runnable archive over a distro package when both exist.
+            score += extension_bonus(
+                name,
+                &[
+                    (".tar.gz", 6),
+                    (".tgz", 6),
+                    (".tar.xz", 6),
+                    (".txz", 6),
+                    (".tar.zst", 6),
+                ],
+            );
         }
         SourceProfile::Generic => {}
     }
@@ -1345,6 +1488,12 @@ fn fetch_release_json_for(
 /// Minimum gap between progress callbacks (~10 per second).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How often the download monitor samples the target file and headers.
+const MONITOR_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Stage label for the Box64 source build.
+const BOX64_COMPILE_STAGE: &str = "Compiling Box64 (CMake)";
+
 /// Final byte counts for one completed download.
 #[derive(Debug, Clone, Copy, Default)]
 struct DownloadSummary {
@@ -1377,6 +1526,7 @@ struct DownloadReporter<'a> {
     last_emit: Instant,
     last_bytes: u64,
     last_time: Instant,
+    last_speed: u64,
     on_progress: &'a mut dyn FnMut(DownloadProgress),
 }
 
@@ -1389,6 +1539,7 @@ impl<'a> DownloadReporter<'a> {
             last_emit: start,
             last_bytes: 0,
             last_time: start,
+            last_speed: 0,
             on_progress,
         }
     }
@@ -1400,11 +1551,15 @@ impl<'a> DownloadReporter<'a> {
         }
         let elapsed = now.duration_since(self.last_time).as_secs_f64();
         let delta = downloaded_bytes.saturating_sub(self.last_bytes);
-        let speed_bps = if elapsed > 0.0 {
+        // The monitor samples the file on its own cadence, so consecutive emits
+        // often see no new bytes. Reuse the last known speed instead of
+        // flickering to zero between real measurements.
+        let speed_bps = if delta > 0 && elapsed > 0.0 {
             (delta as f64 / elapsed).round().min(u64::MAX as f64) as u64
         } else {
-            0
+            self.last_speed
         };
+        self.last_speed = speed_bps;
         let percent = match total_bytes {
             Some(total) if total > 0 => {
                 Some((downloaded_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
@@ -1467,9 +1622,7 @@ fn curl_download_streaming(
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<DownloadSummary> {
     let mut child = Command::new("curl")
-        .arg("-fL")
-        .arg("--progress-bar")
-        .arg("-D")
+        .args(["-fL", "-sS", "-D"])
         .arg(header_path)
         .arg("-o")
         .arg(target)
@@ -1485,49 +1638,57 @@ fn curl_download_streaming(
         .take()
         .ok_or_else(|| Error::Hub("failed to capture curl output".to_string()))?;
 
+    let stderr_reader = thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        let mut errors = String::new();
+        loop {
+            match stderr.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => errors.push_str(&String::from_utf8_lossy(&buffer[..read])),
+                Err(_) => break,
+            }
+        }
+        errors
+    });
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let monitor = spawn_download_monitor(
+        target.to_path_buf(),
+        header_path.to_path_buf(),
+        Arc::clone(&downloaded),
+        Arc::clone(&total),
+        Arc::clone(&stop),
+    );
+
     let mut reporter = DownloadReporter::new(item_name, on_progress);
-    reporter.update(file_size(target), None, true);
+    // Always give the UI an immediate `Downloading` event.
+    reporter.update(0, None, true);
 
-    let mut buffer = [0u8; 8192];
-    let mut pending = String::new();
-    let mut errors = String::new();
-
-    loop {
-        let read = match stderr.read(&mut buffer) {
-            Ok(read) => read,
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let bytes = downloaded.load(Ordering::Relaxed);
+                let content_length = total.load(Ordering::Relaxed);
+                reporter.update(bytes, (content_length > 0).then_some(content_length), false);
+                thread::sleep(PROGRESS_INTERVAL);
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(Error::Hub(format!("failed to read curl output: {e}")));
+                stop.store(true, Ordering::Relaxed);
+                let _ = monitor.join();
+                let _ = stderr_reader.join();
+                return Err(Error::Hub(format!("failed to wait for curl: {e}")));
             }
-        };
-        if read == 0 {
-            break;
         }
-        pending.push_str(&String::from_utf8_lossy(&buffer[..read]));
-        while let Some(index) = pending.find(|c| c == '\r' || c == '\n') {
-            let segment: String = pending.drain(..=index).collect();
-            handle_curl_segment(
-                segment.trim_end_matches(|c| c == '\r' || c == '\n'),
-                target,
-                header_path,
-                &mut errors,
-                &mut reporter,
-            );
-        }
-        if !pending.is_empty() && parse_curl_percent(&pending).is_some() {
-            // A progress bar update has not been terminated yet; refresh it.
-            reporter.update(file_size(target), parse_content_length(header_path), false);
-        }
-    }
+    };
 
-    if !pending.is_empty() {
-        handle_curl_segment(&pending, target, header_path, &mut errors, &mut reporter);
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| Error::Hub(format!("failed to wait for curl: {e}")))?;
+    stop.store(true, Ordering::Relaxed);
+    let _ = monitor.join();
+    let errors = stderr_reader.join().unwrap_or_default();
 
     let downloaded_bytes = file_size(target);
     let total_bytes = parse_content_length(header_path);
@@ -1546,24 +1707,28 @@ fn curl_download_streaming(
     })
 }
 
-fn handle_curl_segment(
-    segment: &str,
-    target: &Path,
-    header_path: &Path,
-    errors: &mut String,
-    reporter: &mut DownloadReporter<'_>,
-) {
-    if segment.is_empty() {
-        return;
-    }
-    if parse_curl_percent(segment).is_some() {
-        reporter.update(file_size(target), parse_content_length(header_path), false);
-    } else {
-        if !errors.is_empty() {
-            errors.push('\n');
+/// Snapshot the partial target size and the last known total from the headers.
+fn read_download_snapshot(target: &Path, header_path: &Path) -> (u64, Option<u64>) {
+    (file_size(target), parse_content_length(header_path))
+}
+
+/// Poll the partial download and header dump while curl runs.
+fn spawn_download_monitor(
+    target: PathBuf,
+    header_path: PathBuf,
+    downloaded: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || loop {
+        let (bytes, content_length) = read_download_snapshot(&target, &header_path);
+        downloaded.store(bytes, Ordering::Relaxed);
+        total.store(content_length.unwrap_or(0), Ordering::Relaxed);
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
-        errors.push_str(segment);
-    }
+        thread::sleep(MONITOR_INTERVAL);
+    })
 }
 
 /// Current size of a partial download, or zero while it does not exist yet.
@@ -1585,29 +1750,6 @@ fn parse_content_length(path: &Path) -> Option<u64> {
         }
     }
     total
-}
-
-/// Extract a percentage from a curl progress-bar chunk such as
-/// `########## 45.2%`.
-fn parse_curl_percent(line: &str) -> Option<f32> {
-    let percent_index = line.rfind('%')?;
-    let number: String = line[..percent_index]
-        .chars()
-        .rev()
-        .skip_while(|c| c.is_whitespace())
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if number.is_empty() {
-        return None;
-    }
-    let value: f32 = number.parse().ok()?;
-    if !value.is_finite() {
-        return None;
-    }
-    Some(value.clamp(0.0, 100.0))
 }
 
 fn url_file_name(url: &str) -> String {
@@ -2237,6 +2379,7 @@ mod tests {
             "pythonlover02/DXVK-Sarek",
             "doitsujin/dxvk",
             "ptitSeb/box64",
+            "wirawira941/box64-termux",
         ] {
             assert!(
                 sources.iter().any(|source| source
@@ -2247,6 +2390,65 @@ mod tests {
                 "missing builtin {repo}"
             );
         }
+    }
+
+    #[test]
+    fn builtins_keep_only_the_termux_hangover_runner() {
+        let sources = builtin_sources();
+        assert!(sources.iter().any(|source| source
+            .repo
+            .as_deref()
+            .map(|repo| repo.eq_ignore_ascii_case("alexvorxx/hangover-termux"))
+            .unwrap_or(false)));
+        assert!(!sources.iter().any(|source| source
+            .repo
+            .as_deref()
+            .map(|repo| repo.eq_ignore_ascii_case("AndreRH/hangover"))
+            .unwrap_or(false)));
+    }
+
+    #[test]
+    fn builtins_include_ready_box64_termux() {
+        let sources = builtin_sources();
+        let source = sources
+            .iter()
+            .find(|source| source.name == "box64-termux")
+            .expect("missing box64-termux builtin");
+        assert_eq!(source.kind, HubKind::Runner);
+        assert_eq!(source.repo.as_deref(), Some("wirawira941/box64-termux"));
+        assert_eq!(source.asset.as_deref(), Some("termux_arm64"));
+        assert_eq!(
+            source_profile("wirawira941/box64-termux"),
+            SourceProfile::Box64
+        );
+        assert_eq!(source_profile("ptitSeb/box64"), SourceProfile::Box64);
+    }
+
+    #[test]
+    fn box64_termux_selects_the_arm64_tarball() {
+        let json = release(
+            "v0.4.5-termux.1",
+            &[
+                (
+                    "box64_0.4.5_termux_aarch64.tar.gz",
+                    "https://e/aarch64.tar.gz",
+                ),
+                ("box64_0.4.5_termux_arm64.tar.gz", "https://e/arm64.tar.gz"),
+                ("box64_0.4.5_termux_arm64.deb", "https://e/arm64.deb"),
+            ],
+        );
+        let source = HubSource {
+            name: "box64-termux".to_string(),
+            kind: HubKind::Runner,
+            repo: Some("wirawira941/box64-termux".to_string()),
+            url: None,
+            asset: Some("termux_arm64".to_string()),
+            description: None,
+        };
+        let (tag, url, name) = select_source_asset(&source, &json).unwrap().unwrap();
+        assert_eq!(tag, "v0.4.5-termux.1");
+        assert_eq!(name, "box64_0.4.5_termux_arm64.tar.gz");
+        assert_eq!(url, "https://e/arm64.tar.gz");
     }
 
     #[test]
@@ -2586,26 +2788,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_curl_progress_bar_percentage() {
-        assert_eq!(parse_curl_percent("########## 45.2%"), Some(45.2));
+    fn parses_cmake_progress_percent_lines() {
+        assert_eq!(parse_cmake_percent("[  7%] Building C object"), Some(7));
+        assert_eq!(parse_cmake_percent("[ 42%] Building C object"), Some(42));
         assert_eq!(
-            parse_curl_percent("#################### 100.0%"),
-            Some(100.0)
+            parse_cmake_percent("[100%] Linking C executable"),
+            Some(100)
         );
-        assert_eq!(parse_curl_percent("100%"), Some(100.0));
-        assert_eq!(parse_curl_percent("no percentage here"), None);
+        assert_eq!(parse_cmake_percent("   [  0%] Generating"), Some(0));
+        assert_eq!(parse_cmake_percent("Building C object"), None);
+        assert_eq!(parse_cmake_percent("[abc%] broken"), None);
+        assert_eq!(parse_cmake_percent("[101%] broken"), None);
     }
 
     #[test]
-    fn parses_curl_progress_chunks_with_carriage_returns() {
-        let chunk = "### 12.5%\r########## 87.5%\r";
-        let segments: Vec<&str> = chunk
-            .split(|c| c == '\r' || c == '\n')
-            .filter(|part| !part.is_empty())
-            .collect();
-        assert_eq!(segments.len(), 2);
-        assert_eq!(parse_curl_percent(segments[0]), Some(12.5));
-        assert_eq!(parse_curl_percent(segments[1]), Some(87.5));
+    fn download_reporter_keeps_last_speed_without_byte_delta() {
+        let mut emitted = Vec::new();
+        {
+            let mut sink = |progress: DownloadProgress| emitted.push(progress.speed_bps);
+            let mut reporter = DownloadReporter::new("item", &mut sink);
+            reporter.update(0, None, true);
+            assert_eq!(reporter.last_speed, 0);
+
+            // Simulate a prior emit that measured a real speed, then force an
+            // update with no new bytes.
+            reporter.last_speed = 12_345;
+            reporter.last_bytes = 1_024;
+            reporter.update(1_024, None, true);
+            assert_eq!(reporter.last_speed, 12_345);
+        }
+        assert_eq!(emitted, vec![0, 12_345]);
+    }
+
+    #[test]
+    fn download_snapshot_reads_target_and_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("download.bin");
+        let header = tmp.path().join("download.bin.headers");
+        assert_eq!(read_download_snapshot(&target, &header), (0, None));
+
+        fs::write(&target, b"12345").unwrap();
+        fs::write(&header, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n").unwrap();
+        assert_eq!(read_download_snapshot(&target, &header), (5, Some(10)));
     }
 
     #[test]

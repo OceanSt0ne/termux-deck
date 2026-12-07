@@ -117,6 +117,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('w') if containers => {
             app.launch_selected_container_tool(ContainerTool::WineCfg)
         }
+        KeyCode::Char('d') if containers => app.cycle_container_driver(true),
+        KeyCode::Char('D') if containers => app.cycle_container_driver(false),
+        KeyCode::Char('r') if containers => app.cycle_container_runner(true),
+        KeyCode::Char('R') if containers => app.cycle_container_runner(false),
+        KeyCode::Char('x') if containers => app.cycle_container_dxvk(true),
+        KeyCode::Char('X') if containers => app.cycle_container_dxvk(false),
         KeyCode::Char('/') if hub => app.open_modal(FormKind::Hub),
         KeyCode::Char('v') if hub => app.open_version_picker(),
         KeyCode::Char('i') if hub => app.install_selected_hub_source(),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::models::{validate_id, RunnerKind};
 use crate::paths::DeckPaths;
-use crate::util::copy_dir_all;
+use crate::util::{copy_dir_all, ensure_symlink};
 
 /// Architecture of an ELF executable, as recorded in its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,11 +117,11 @@ fn first_file(candidates: &[PathBuf]) -> Option<PathBuf> {
 const BOX64_REQUIRED: &str =
     "x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first";
 
-/// Find Box64 in a dedicated `runners/box64*` directory, then on `PATH`.
-///
-/// The scan is sorted so the same installation wins on every launch. A Box64
-/// bundled inside an unrelated Wine runner is deliberately ignored.
-fn find_box64(paths: &DeckPaths) -> Option<PathBuf> {
+/// Termux install command for a system Box64, shown by the UIs.
+pub const BOX64_INSTALL_HINT: &str = "pkg install tur-repo && pkg install box64";
+
+/// Sorted `runners/box64*` directories.
+fn box64_runner_dirs(paths: &DeckPaths) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(paths.runners_dir())
         .ok()
         .into_iter()
@@ -136,13 +136,45 @@ fn find_box64(paths: &DeckPaths) -> Option<PathBuf> {
         })
         .collect();
     dirs.sort();
-    for dir in dirs {
+    dirs
+}
+
+/// Whether a `runners/box64*/bin/box64` entry already exists (including a
+/// dangling symlink).
+fn has_box64_runner(paths: &DeckPaths) -> bool {
+    box64_runner_dirs(paths)
+        .iter()
+        .any(|dir| dir.join("bin/box64").symlink_metadata().is_ok())
+}
+
+/// Find Box64 in a dedicated `runners/box64*` directory, then on `PATH`.
+///
+/// The scan is sorted so the same installation wins on every launch. A Box64
+/// bundled inside an unrelated Wine runner is deliberately ignored.
+fn find_box64(paths: &DeckPaths) -> Option<PathBuf> {
+    for dir in box64_runner_dirs(paths) {
         let candidate = dir.join("bin/box64");
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     which("box64")
+}
+
+/// Expose an already-installed system Box64 under `runners/box64-system`.
+///
+/// Returns the created link, or `None` when no system Box64 exists or a Box64
+/// runner is already present. Best effort: callers may ignore failures.
+pub fn adopt_system_box64(paths: &DeckPaths) -> Result<Option<PathBuf>> {
+    let Some(system) = which("box64") else {
+        return Ok(None);
+    };
+    if has_box64_runner(paths) {
+        return Ok(None);
+    }
+    let link = paths.runners_dir().join("box64-system/bin/box64");
+    ensure_symlink(&system, &link)?;
+    Ok(Some(link))
 }
 
 /// Pick Box64 wrappers for Wine and `wineserver` based on their ELF headers.
@@ -624,6 +656,28 @@ mod tests {
         let runtime = resolve(&paths, "native").unwrap();
         assert!(runtime.wrapper.is_none());
         assert!(runtime.wineserver_wrapper.is_none());
+    }
+
+    #[test]
+    fn box64_install_hint_is_the_termux_apt_command() {
+        assert_eq!(
+            BOX64_INSTALL_HINT,
+            "pkg install tur-repo && pkg install box64"
+        );
+    }
+
+    #[test]
+    fn detects_an_existing_box64_runner_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        assert!(!has_box64_runner(&paths));
+
+        let bin = paths.runners_dir().join("box64-system/bin");
+        fs::create_dir_all(&bin).unwrap();
+        assert!(!has_box64_runner(&paths));
+        write_elf(&bin.join("box64"), 0xB7);
+        assert!(has_box64_runner(&paths));
     }
 
     #[test]

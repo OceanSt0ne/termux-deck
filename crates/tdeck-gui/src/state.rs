@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tdeck_core::bootstrap::auto_bootstrap;
 use tdeck_core::config::{delete_game, game_path, load_games_report, save_game, save_game_profile};
 use tdeck_core::containers::{
-    add_drive_map as core_add_drive_map, clone_container, create_container, delete_container,
+    add_drive_map as core_add_drive_map, clone_container, create_container_with, delete_container,
     remove_drive_map as core_remove_drive_map, scan_containers, set_services_mode,
     set_windows_version,
 };
@@ -1141,8 +1141,16 @@ impl GuiState {
                 vec![
                     ("Name".to_string(), String::new()),
                     ("Arch".to_string(), "win64".to_string()),
+                    ("Driver".to_string(), "system".to_string()),
+                    ("Runner".to_string(), "system".to_string()),
                 ],
-                vec!["Arch is win32 or win64.".to_string()],
+                vec![
+                    "Arch is win32 or win64.".to_string(),
+                    "Driver is a dropdown of installed drivers; system uses the host Vulkan setup."
+                        .to_string(),
+                    "Runner is a dropdown of installed runners; system uses the host Wine."
+                        .to_string(),
+                ],
             ),
             FormKind::Import => FormState::new(
                 kind,
@@ -1288,9 +1296,14 @@ impl GuiState {
             return Err("a container name is required".to_string());
         }
         let arch = parse_arch(&default_text(values, 1, "win64"))?;
-        let info = create_container(&self.paths, &name, arch).map_err(|err| err.to_string())?;
+        let driver = normalize_system(values.get(2).cloned());
+        let runner = normalize_system(values.get(3).cloned());
+        let driver_label = driver.clone().unwrap_or_else(|| "system".to_string());
+        let runner_label = runner.clone().unwrap_or_else(|| "system".to_string());
+        let info = create_container_with(&self.paths, &name, arch, driver, runner)
+            .map_err(|err| err.to_string())?;
         Ok(format!(
-            "created container '{}' ({})",
+            "created container '{}' ({}, driver {driver_label}, runner {runner_label})",
             info.name,
             info.arch.as_str()
         ))
@@ -2035,6 +2048,11 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Empty or `system` (any case) mean the implicit host default.
+fn normalize_system(value: Option<String>) -> Option<String> {
+    normalize_optional(value).filter(|value| !value.eq_ignore_ascii_case("system"))
+}
+
 /// `system` and `wine` both mean the implicit system Wine runner.
 fn normalize_runner(value: Option<String>) -> Option<String> {
     normalize_optional(value).filter(|value| {
@@ -2321,6 +2339,70 @@ mod tests {
         state.delete_selected_container(false);
         assert!(!state.containers.iter().any(|c| c.name == "games32"));
         assert!(!state.paths.containers_dir().join("games32").exists());
+    }
+
+    #[test]
+    fn new_container_modal_exposes_driver_and_runner_defaults() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.open_modal(FormKind::NewContainer);
+        let modal = state.modal.as_ref().expect("modal opened");
+        assert_eq!(modal.fields.len(), 4);
+        assert_eq!(modal.fields[0].0, "Name");
+        assert_eq!(modal.fields[1].0, "Arch");
+        assert_eq!(
+            modal.fields[2],
+            ("Driver".to_string(), "system".to_string())
+        );
+        assert_eq!(
+            modal.fields[3],
+            ("Runner".to_string(), "system".to_string())
+        );
+        assert!(modal.hints.iter().any(|hint| hint.contains("dropdown")));
+    }
+
+    #[test]
+    fn new_container_with_system_driver_and_runner_has_no_defaults() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.open_modal(FormKind::NewContainer);
+        state.modal.as_mut().unwrap().fields[0].1 = "plain".to_string();
+        state.submit_modal();
+        assert!(state.modal.is_none());
+        let created = state
+            .containers
+            .iter()
+            .find(|container| container.name == "plain")
+            .expect("container created");
+        assert!(created.default_driver.is_none());
+        assert!(created.default_runner.is_none());
+        assert!(state.status.contains("driver system"));
+        assert!(state.status.contains("runner system"));
+    }
+
+    #[test]
+    fn new_container_persists_selected_driver_and_runner() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        add_driver(&state, "turnip");
+        add_runner(&state, "wine-builds-11.23", 0x3E, true);
+        state.refresh();
+
+        state.open_modal(FormKind::NewContainer);
+        {
+            let modal = state.modal.as_mut().unwrap();
+            modal.fields[0].1 = "tuned".to_string();
+            modal.fields[1].1 = "win64".to_string();
+            modal.fields[2].1 = "turnip".to_string();
+            modal.fields[3].1 = "wine-builds-11.23".to_string();
+        }
+        state.submit_modal();
+        assert!(state.modal.is_none());
+
+        let created = state
+            .containers
+            .iter()
+            .find(|container| container.name == "tuned")
+            .expect("container created");
+        assert_eq!(created.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(created.default_runner.as_deref(), Some("wine-builds-11.23"));
     }
 
     #[test]

@@ -194,7 +194,7 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 Каталог источников — `hub.toml` в корне данных. Встроены
 `K11MCH1/AdrenoToolsDrivers` (Turnip), `doitsujin/dxvk`,
 `HansKristian-Work/vkd3d-proton`, `ptitSeb/box64`,
-`GloriousEggroll/wine-ge-custom` и `AndreRH/hangover`. К ним добавлены:
+`wirawira941/box64-termux` и `GloriousEggroll/wine-ge-custom`. К ним добавлены:
 
 * `MrPurple666/purple-turnip` — драйвер; `.zip`, `.adpkg` и `.tar.*`;
   распаковывает `libvulkan_freedreno.so` в `drivers/purple-turnip-<tag>/lib/` и
@@ -204,6 +204,8 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 * `GameNative/proton-wine` — раннер; `arm64ec`; `.wcp`, `.wcp.xz` и `.tar.xz`
   в `runners/proton-wine-<tag>/`.
 * `alexvorxx/hangover-termux` — native Termux Bionic Wine без proot.
+* `wirawira941/box64-termux` — готовый box64 для Termux ARM64; `ptitSeb/box64`
+  остаётся запасной сборкой из исходников.
 * `Kron4ek/Wine-Builds` — Wine Staging/Proton `amd64`/`amd64-wow64` для Box64.
 * `pythonlover02/DXVK-Sarek` — DXVK для Vulkan 1.1/1.2.
 
@@ -228,9 +230,12 @@ ARM-сборки, `proton-wine` требует `arm64ec`, Hangover приним�
 `dxvk/dxvk-2.5.3`. Так несколько версий одного раннера, драйвера или DXVK живут
 рядом. Box64 остаётся в `runners/box64-<tag>/bin/box64`.
 
-`.adpkg`, `.wcp`, `.wcp.xz`, `.tar.bz2` и обычный `.tar` определяются по
-расширению или по magic и распаковываются. Загрузка идёт через `curl`, затем
-архивы драйверов ставятся в `drivers/<source>-<tag>/lib/` со сгенерированным
+`.adpkg`, `.deb`, `.wcp`, `.wcp.xz`, `.tar.bz2` и обычный `.tar` определяются
+по расширению или по magic и распаковываются. `.deb` распаковывается через
+`ar x` и затем `data.tar.*`. Загрузка идёт через `curl`; прогресс не парсит
+stderr, а отдельный монитор каждые 150 мс читает размер файла и заголовок
+`Content-Length`, поэтому процент, объём и скорость обновляются плавно.
+Архивы драйверов ставятся в `drivers/<source>-<tag>/lib/` со сгенерированным
 `icd.json`, архивы раннеров — в `runners/<source>-<tag>/`, а DXVK — в
 `dxvk/<source>-<tag>/`.
 
@@ -239,6 +244,10 @@ ARM-сборки, `proton-wine` требует `arm64ec`, Hangover приним�
 сборка идёт через
 `cmake -B build -DTERMUX=1 -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`,
 затем `cmake --build build -j<nproc>`, и результат ставится по тому же пути.
+Для сборки нужны `cmake` и `clang`; строки `[XX%]` транслируются как
+`Compiling Box64 (CMake)`. Системный `$PREFIX/bin/box64` при bootstrap
+регистрируется как `runners/box64-system/bin/box64`, а если Box64 не найден,
+лог запуска предлагает `pkg install tur-repo && pkg install box64`.
 Свои записи добавляются в `hub.toml` как `[[sources]]` с видом `driver`,
 `runner` или `dxvk`:
 
@@ -516,6 +525,7 @@ TUI доступен всегда. В живой сессии Wayland или X11
 | `v` | выбор версии источника (Remote Hub) |
 | `m` | Remote Hub (Library) |
 | `d` / `D` | следующий / предыдущий драйвер (Library) |
+| `d` / `D`, `r` / `R`, `x` / `X` | следующий / предыдущий драйвер, раннер или DXVK выбранного контейнера (Containers) |
 | `c` / `C` | следующий / предыдущий контейнер (Library) |
 | `n` | новый контейнер (Library или Containers) |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
@@ -524,7 +534,10 @@ TUI доступен всегда. В живой сессии Wayland или X11
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
-ввод редактируют значение.
+ввод редактируют значение. В форме нового контейнера есть выбор Driver и
+Runner; `←` / `→` переключает активное поле выбора. Длинные пути префиксов в
+списке контейнеров сокращаются с `...`, а подсказки футера на узком экране
+отбрасываются целиком, не накладываясь друг на друга.
 
 Кокпит:
 
@@ -561,9 +574,12 @@ TermuxDeck ищет живой сокет дисплея в `$XDG_RUNTIME_DIR`, 
   (`termux-x11-extra` или `termux-x11`) как `<binary> :0 -ac`, и TermuxDeck
   ждёт `.X11-unix/X0` до 15 секунд, опрашивая сокет каждые 200 мс. Досрочный
   выход обёртки с кодом 0 не отменяет ожидание. Игра запускается как
-  `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. После выхода
-  игры выполняется `wineserver -k` и останавливается только тот X-сервер,
-  который запустил сам TermuxDeck.
+  `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. Утилиты
+  File Manager, WineCfg и Regedit открываются в том же виртуальном рабочем
+  столе, а Command Prompt остаётся прямым инструментом. Для нового префикса
+  один раз выполняется `wineboot -u`. После выхода процесса выполняется
+  `wineserver -k` и останавливается только тот X-сервер, который запустил сам
+  TermuxDeck.
 
 Клиент X11 задаётся флагом `--x11-backend`, затем сохранённым значением:
 `x11_backend` профиля игры или `default_x11_backend` контейнера в
@@ -634,6 +650,11 @@ TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vu
 DXVK. Значения по умолчанию: драйвер `system`, раннер `wine`, DXVK выключен,
 разрешение `1280x720`.
 
+Импорт Proton-Wine/ARM64EC сохраняет всё дерево (`bin/`,
+`lib/wine/aarch64-windows/`, `lib/wine/i386-windows/`, `share/wine/` и файлы
+FEX), а при запуске выставляет `WINEDLLPATH` и добавляет каталоги `lib`/`lib64`
+раннера в начало `LD_LIBRARY_PATH`, не теряя пути драйвера.
+
 TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смотрит поле
 `e_machine`: `0x3E` — x86_64, `0x03` — x86, `0xB7` — aarch64. Если хотя бы
 один из этих бинарников собран под x86 или x86_64, нужен Box64. Поиск идёт по
@@ -641,6 +662,9 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 по `$PREFIX/bin/box64`. Если Box64 нет, запуск останавливается до спавна с
 ошибкой:
 `x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first`.
+Лог запуска добавляет подсказку `pkg install tur-repo && pkg install box64`;
+установленный `$PREFIX/bin/box64` автоматически регистрируется как
+`runners/box64-system/bin/box64`.
 Когда Box64 нужен, через него запускаются оба бинарника: `box64 wine ...` и
 `box64 wineserver -k`. Native aarch64 Wine (например, Hangover и arm64ec
 proton-wine) запускается напрямую и не оборачивается в Box64, даже если тот
@@ -663,7 +687,8 @@ proton-wine) запускается напрямую и не оборачива�
 `XDG_RUNTIME_DIR`, `PULSE_SERVER`, `ANDROID_ROOT`, `ANDROID_DATA`) плюс:
 
 1. `WINEPREFIX`, `WINEARCH`, переменные дисплея для найденной сессии;
-2. `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` / `LD_LIBRARY_PATH` драйвера;
+2. `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` / `LD_LIBRARY_PATH` драйвера, а
+   также `WINEDLLPATH` и каталоги библиотек дерева раннера;
 3. `WINEDLLOVERRIDES`, если выбран DXVK;
 4. переменные из `[tweaks]` профиля — графика, Box64, Wine и переопределения
    DLL; переопределения DLL дополняют список DXVK;
@@ -763,6 +788,8 @@ proton-wine) запускается напрямую и не оборачива�
 * **Чёрное окно или падение внутри Wine** — попробуйте другой драйвер, меньшее
   `resolution` или задайте `WINEDEBUG=+d3d` в `[env]`. Принудительно задайте
   сессию через `TERMUX_DECK_SESSION`, чтобы исключить проблемы определения.
+* **Повторяющиеся строки `_r_debug not found in ld.so`** — это шум линкера
+  Bionic; лаунчер отфильтровывает их до попадания в лог TUI или кокпита.
 * **Телеметрия пустая** — на части ядер нет нужных файлов `/proc` и `/sys`;
   чтение идёт без root и по лучшему усилию, остальной кокпит работает.
 * **Ошибки профилей** — `tdeck list` и `tdeck doctor` печатают файл и ошибку

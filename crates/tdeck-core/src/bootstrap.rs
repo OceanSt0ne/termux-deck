@@ -8,6 +8,7 @@ use crate::containers::{create_container, META_FILE};
 use crate::error::Result;
 use crate::models::WineArch;
 use crate::paths::DeckPaths;
+use crate::runners::adopt_system_box64;
 
 /// What [`auto_bootstrap`] actually created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,10 @@ pub struct BootstrapReport {
 pub fn auto_bootstrap(paths: &DeckPaths) -> Result<BootstrapReport> {
     let created_root = !paths.root().is_dir();
     paths.ensure_layout()?;
+
+    // Make an already-installed system Box64 visible to the runner scanner.
+    // Adoption is best effort and must never fail bootstrap.
+    let _ = adopt_system_box64(paths);
 
     let container = paths.containers_dir().join("default");
     let exists = container.join("drive_c/windows").is_dir()

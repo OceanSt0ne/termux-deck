@@ -420,11 +420,25 @@ fn draw_modal(ui: &Ui, state: &mut GuiState) {
 
     let mut submitted = false;
     let mut cancelled = false;
+    let (driver_choices, runner_choices) = if modal.kind == FormKind::NewContainer {
+        (state.driver_choices(), state.runner_choices())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     ui.window("##modal")
         .position(position, Condition::Always)
         .size(window_size, Condition::Always)
         .flags(WindowFlags::NO_SAVED_SETTINGS | WindowFlags::NO_COLLAPSE | WindowFlags::NO_RESIZE)
-        .build(|| draw_form(ui, &mut modal, &mut submitted, &mut cancelled));
+        .build(|| {
+            draw_form(
+                ui,
+                &mut modal,
+                &driver_choices,
+                &runner_choices,
+                &mut submitted,
+                &mut cancelled,
+            )
+        });
 
     state.modal = Some(modal);
     if submitted {
@@ -661,14 +675,53 @@ fn hub_category(kind: tdeck_core::HubKind) -> &'static str {
     }
 }
 
-fn draw_form(ui: &Ui, modal: &mut FormState, submitted: &mut bool, cancelled: &mut bool) {
+fn draw_form(
+    ui: &Ui,
+    modal: &mut FormState,
+    driver_choices: &[String],
+    runner_choices: &[(String, String)],
+    submitted: &mut bool,
+    cancelled: &mut bool,
+) {
     ui.text_colored(ACCENT, &modal.title);
     ui.separator();
     for index in 0..modal.fields.len() {
         ui.text_colored(DIM, modal.fields[index].0.clone());
         let id = format!("##field{index}");
         ui.set_next_item_width(-1.0);
-        ui.input_text(id, &mut modal.fields[index].1).build();
+        match (modal.kind, index) {
+            (FormKind::NewContainer, 2) if !driver_choices.is_empty() => {
+                let current = driver_choices
+                    .iter()
+                    .position(|name| name == &modal.fields[index].1)
+                    .unwrap_or(0);
+                let mut selected = current;
+                if ui.combo_simple_string(id, &mut selected, driver_choices) {
+                    if let Some(choice) = driver_choices.get(selected) {
+                        modal.fields[index].1 = choice.clone();
+                    }
+                }
+            }
+            (FormKind::NewContainer, 3) if !runner_choices.is_empty() => {
+                let labels: Vec<String> = runner_choices
+                    .iter()
+                    .map(|(label, _)| label.clone())
+                    .collect();
+                let current = runner_choices
+                    .iter()
+                    .position(|(_, value)| value == &modal.fields[index].1)
+                    .unwrap_or(0);
+                let mut selected = current;
+                if ui.combo_simple_string(id, &mut selected, &labels) {
+                    if let Some((_, value)) = runner_choices.get(selected) {
+                        modal.fields[index].1 = value.clone();
+                    }
+                }
+            }
+            _ => {
+                ui.input_text(id, &mut modal.fields[index].1).build();
+            }
+        }
     }
     for hint in &modal.hints {
         ui.text_disabled(hint);

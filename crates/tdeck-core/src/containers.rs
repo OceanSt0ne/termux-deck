@@ -62,11 +62,30 @@ pub fn create_container(
     name: &str,
     arch: WineArch,
 ) -> Result<ContainerInfo> {
+    create_container_with(paths, name, arch, None, None)
+}
+
+/// Create a prefix skeleton with direct-launch defaults, or return the
+/// existing one unchanged.
+///
+/// Driver and runner follow the same normalization as
+/// [`set_container_driver`] and [`set_container_runner`]. Existing containers
+/// are never overwritten, so their recorded defaults win.
+pub fn create_container_with(
+    paths: &DeckPaths,
+    name: &str,
+    arch: WineArch,
+    driver: Option<String>,
+    runner: Option<String>,
+) -> Result<ContainerInfo> {
     validate_id(name, "container")?;
     let path = paths.containers_dir().join(name);
     if path.join("drive_c/windows").is_dir() || path.join(META_FILE).is_file() {
         return load_container(paths, name);
     }
+
+    let driver = normalize_driver(driver.as_deref())?;
+    let runner = normalize_runner(runner.as_deref())?;
 
     paths.ensure_layout()?;
     for dir in [
@@ -91,8 +110,8 @@ pub fn create_container(
         windows_version: None,
         services_mode: None,
         drive_maps: Vec::new(),
-        default_driver: None,
-        default_runner: None,
+        default_driver: driver,
+        default_runner: runner,
         default_x11_backend: None,
         default_dxvk: None,
         default_resolution: None,
@@ -101,6 +120,34 @@ pub fn create_container(
     link_auto_drives(&path, &auto_drive_candidates(), &mut meta);
     write_meta(&path, &meta)?;
     load_container(paths, name)
+}
+
+/// Normalize a driver name: blank and `system` mean the host Vulkan setup.
+fn normalize_driver(driver: Option<&str>) -> Result<Option<String>> {
+    let driver = driver
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| !value.eq_ignore_ascii_case("system"))
+        .map(str::to_string);
+    if let Some(driver) = &driver {
+        validate_id(driver, "driver")?;
+    }
+    Ok(driver)
+}
+
+/// Normalize a runner name: blank, `wine` and `system` mean system Wine.
+fn normalize_runner(runner: Option<&str>) -> Result<Option<String>> {
+    let runner = runner
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.eq_ignore_ascii_case("wine") && !value.eq_ignore_ascii_case("system")
+        })
+        .map(str::to_string);
+    if let Some(runner) = &runner {
+        validate_id(runner, "runner")?;
+    }
+    Ok(runner)
 }
 
 /// Host directories that exist and should be mapped into a fresh container.
@@ -332,19 +379,44 @@ pub fn set_container_defaults(
 /// `wine`/`system` are normalized to None (implicit system Wine); an empty
 /// value clears the recorded runner. All other metadata is preserved.
 pub fn set_container_runner(paths: &DeckPaths, name: &str, runner: Option<&str>) -> Result<()> {
-    let runner = runner
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .filter(|value| {
-            !value.eq_ignore_ascii_case("wine") && !value.eq_ignore_ascii_case("system")
-        })
-        .map(str::to_string);
-    if let Some(runner) = &runner {
-        validate_id(runner, "runner")?;
-    }
+    let runner = normalize_runner(runner)?;
     let info = load_container(paths, name)?;
     let mut meta = read_or_new_meta(&info);
     meta.default_runner = runner;
+    write_meta(&info.path, &meta)
+}
+
+/// Store the driver used for direct container launches.
+///
+/// Blank and `system` are normalized to `None` (the host Vulkan setup). All
+/// other metadata is preserved.
+pub fn set_container_driver(
+    paths: &DeckPaths,
+    name: &str,
+    driver: Option<&str>,
+) -> Result<()> {
+    let driver = normalize_driver(driver)?;
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.default_driver = driver;
+    write_meta(&info.path, &meta)
+}
+
+/// Store the DXVK build used for direct container launches.
+///
+/// Blank, `none` and `off` are normalized to `None` (leave the prefix
+/// untouched). All other metadata is preserved.
+pub fn set_container_dxvk(paths: &DeckPaths, name: &str, dxvk: Option<&str>) -> Result<()> {
+    let dxvk = dxvk
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.eq_ignore_ascii_case("none") && !value.eq_ignore_ascii_case("off")
+        })
+        .map(str::to_string);
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.default_dxvk = dxvk;
     write_meta(&info.path, &meta)
 }
 
@@ -1120,5 +1192,167 @@ mod tests {
             load_container(&paths, "direct").unwrap().default_runner,
             None
         );
+    }
+
+    #[test]
+    fn create_container_with_persists_driver_and_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container_with(
+            &paths,
+            "direct",
+            WineArch::Win64,
+            Some(" turnip-25.1 ".into()),
+            Some(" proton-ge-9-20 ".into()),
+        )
+        .unwrap();
+
+        assert_eq!(info.default_driver.as_deref(), Some("turnip-25.1"));
+        assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert!(info.path.join("drive_c/windows/system32").is_dir());
+        assert!(info.path.join("drive_c/windows/syswow64").is_dir());
+
+        let loaded = load_container(&paths, "direct").unwrap();
+        assert_eq!(loaded.default_driver.as_deref(), Some("turnip-25.1"));
+        assert_eq!(loaded.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(loaded.arch, WineArch::Win64);
+    }
+
+    #[test]
+    fn create_container_with_normalizes_system_and_blank_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container_with(
+            &paths,
+            "plain",
+            WineArch::Win64,
+            Some("System".into()),
+            Some("wine".into()),
+        )
+        .unwrap();
+        assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_runner, None);
+
+        // Invalid ids are rejected before the prefix is written.
+        let err = create_container_with(
+            &paths,
+            "invalid",
+            WineArch::Win64,
+            Some("not a driver".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidConfig(_)));
+        assert!(!paths.containers_dir().join("invalid").exists());
+    }
+
+    #[test]
+    fn create_container_still_starts_with_no_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "plain", WineArch::Win64).unwrap();
+        assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_runner, None);
+
+        let loaded = load_container(&paths, "plain").unwrap();
+        assert_eq!(loaded.default_driver, None);
+        assert_eq!(loaded.default_runner, None);
+    }
+
+    #[test]
+    fn create_container_with_does_not_overwrite_existing_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container_with(
+            &paths,
+            "direct",
+            WineArch::Win64,
+            Some("turnip".into()),
+            Some("proton-ge-9-20".into()),
+        )
+        .unwrap();
+
+        let again = create_container_with(
+            &paths,
+            "direct",
+            WineArch::Win32,
+            Some("swrast".into()),
+            Some("wine".into()),
+        )
+        .unwrap();
+        assert_eq!(again.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(again.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(again.arch, WineArch::Win64);
+
+        let plain = create_container(&paths, "direct", WineArch::Win32).unwrap();
+        assert_eq!(plain.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(plain.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(plain.arch, WineArch::Win64);
+    }
+
+    #[test]
+    fn set_driver_and_dxvk_preserve_other_meta_and_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        set_windows_version(&paths, "direct", "Windows 11").unwrap();
+        set_services_mode(&paths, "direct", "essential").unwrap();
+        set_container_defaults(
+            &paths,
+            "direct",
+            &ContainerDefaults {
+                driver: Some("turnip".into()),
+                dxvk: Some("2.5.3".into()),
+                resolution: Some("1600x900".into()),
+                perf_preset: Some(crate::tweaks::PerfPreset::Battery),
+                x11_backend: Some(X11Backend::TermuxX11Extra),
+            },
+        )
+        .unwrap();
+        set_container_runner(&paths, "direct", Some("proton-ge-9-20")).unwrap();
+
+        set_container_driver(&paths, "direct", Some(" swrast ")).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_driver.as_deref(), Some("swrast"));
+        assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(info.default_dxvk.as_deref(), Some("2.5.3"));
+        assert_eq!(info.default_resolution.as_deref(), Some("1600x900"));
+        assert_eq!(
+            info.default_perf_preset,
+            Some(crate::tweaks::PerfPreset::Battery)
+        );
+        assert_eq!(info.default_x11_backend, Some(X11Backend::TermuxX11Extra));
+        assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
+        assert_eq!(info.services_mode.as_deref(), Some("essential"));
+        assert_eq!(info.arch, WineArch::Win64);
+
+        // DXVK `off` clears only the DXVK build.
+        set_container_dxvk(&paths, "direct", Some("OFF")).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_dxvk, None);
+        assert_eq!(info.default_driver.as_deref(), Some("swrast"));
+        assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(info.default_resolution.as_deref(), Some("1600x900"));
+
+        set_container_dxvk(&paths, "direct", Some("2.5.3")).unwrap();
+        assert_eq!(
+            load_container(&paths, "direct")
+                .unwrap()
+                .default_dxvk
+                .as_deref(),
+            Some("2.5.3")
+        );
+
+        // Blank and `system` clear only the driver.
+        set_container_driver(&paths, "direct", Some("system")).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
+        assert_eq!(info.default_dxvk.as_deref(), Some("2.5.3"));
+
+        set_container_driver(&paths, "direct", Some("  ")).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_driver, None);
+        assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
     }
 }
