@@ -13,9 +13,9 @@ use tdeck_core::container_runner::{
     launch_container_tool, ContainerStatus, ContainerTool,
 };
 use tdeck_core::containers::{
-    create_container_with, load_container, scan_containers, set_container_defaults,
-    set_container_driver, set_container_dxvk, set_container_env, set_container_runner,
-    set_container_tweaks, ContainerDefaults,
+    create_container_with, delete_container, load_container, scan_containers,
+    set_container_defaults, set_container_driver, set_container_dxvk, set_container_env,
+    set_container_runner, set_container_tweaks, ContainerDefaults,
 };
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
@@ -412,6 +412,10 @@ pub struct App {
     pub containers: Vec<tdeck_core::ContainerInfo>,
     pub selected_container: usize,
     pub container_statuses: Vec<ContainerStatus>,
+    /// Container name awaiting a one-key delete confirmation.
+    pub pending_delete: Option<String>,
+    /// Status shown before a delete confirmation prompt, restored on cancel.
+    pending_delete_status: Option<String>,
     pub dxvk: Vec<DxvkProfile>,
     pub hub_sources: Vec<HubSource>,
     pub selected_hub: usize,
@@ -425,7 +429,7 @@ pub struct App {
     launch_rx: Option<Receiver<LaunchEvent>>,
     pub modal: Option<Form>,
     pub tweaks_editor: Option<TweaksEditor>,
-    pub task_busy: bool,
+    task_lock: tdeck_core::TaskLock,
     pub task_label: Option<String>,
     task_rx: Option<Receiver<TaskEvent>>,
     version_rx: Option<Receiver<VersionEvent>>,
@@ -481,6 +485,8 @@ impl App {
             containers,
             selected_container: 0,
             container_statuses,
+            pending_delete: None,
+            pending_delete_status: None,
             dxvk,
             hub_sources,
             selected_hub: 0,
@@ -497,7 +503,7 @@ impl App {
             launch_rx: None,
             modal: None,
             tweaks_editor: None,
-            task_busy: false,
+            task_lock: tdeck_core::TaskLock::new(),
             task_label: None,
             task_rx: None,
             version_rx: None,
@@ -519,6 +525,11 @@ impl App {
 
     pub fn selected_container(&self) -> Option<&tdeck_core::ContainerInfo> {
         self.containers.get(self.selected_container)
+    }
+
+    /// Whether a background maintenance task currently holds the task lock.
+    pub fn task_busy(&self) -> bool {
+        self.task_lock.is_busy()
     }
 
     pub fn selected_hub_source(&self) -> Option<&HubSource> {
@@ -723,7 +734,7 @@ impl App {
     }
 
     fn launch_selected_container(&mut self, tool: Option<ContainerTool>) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
@@ -777,8 +788,48 @@ impl App {
         self.refresh_components();
     }
 
-    /// Fetch the selected source's releases and open the picker on a worker
-    /// thread; the TUI keeps drawing while the lookup runs.
+    /// Prompt for a one-key confirmation before deleting the selected container.
+    pub fn request_delete_selected_container(&mut self) {
+        let Some(name) = self
+            .selected_container()
+            .map(|container| container.name.clone())
+        else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        self.pending_delete_status = Some(std::mem::take(&mut self.status));
+        self.pending_delete = Some(name.clone());
+        self.status = format!("delete '{name}'? y = yes, n/Esc = cancel");
+    }
+
+    /// Apply a pending container deletion after confirmation.
+    pub fn confirm_delete_container(&mut self) {
+        let Some(name) = self.pending_delete.take() else {
+            return;
+        };
+        self.pending_delete_status = None;
+        match delete_container(&self.paths, &name, false, &self.games) {
+            Ok(()) => {
+                let message = format!("container '{name}' deleted");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+            Err(err) => {
+                self.push_log(format!("could not delete container '{name}': {err}"));
+                self.status = "delete failed — see Logs".to_string();
+            }
+        }
+        self.reload_games();
+        self.refresh_components();
+    }
+
+    /// Dismiss a pending container deletion and restore the previous status.
+    pub fn cancel_delete_container(&mut self) {
+        if self.pending_delete.take().is_some() {
+            self.status = self.pending_delete_status.take().unwrap_or_default();
+        }
+    }
+
     pub fn open_version_picker(&mut self) {
         if self.version_rx.is_some() {
             self.status = "releases are already loading".to_string();
@@ -876,7 +927,7 @@ impl App {
 
     /// Install the highlighted release tag, pinned exactly.
     pub fn install_selected_version(&mut self) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
@@ -913,7 +964,7 @@ impl App {
     /// Download one hub release (latest when `version` is `None`) and install
     /// it under the core-provided versioned name.
     fn install_hub_release(&mut self, source: HubSource, version: Option<String>) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
@@ -1686,14 +1737,13 @@ impl App {
     where
         F: FnOnce(&mut dyn FnMut(&str)) -> std::result::Result<String, String> + Send + 'static,
     {
-        if self.task_busy {
+        let Some(guard) = self.task_lock.try_lock() else {
             self.status = "a background task is already running".to_string();
             return;
-        }
+        };
         let (tx, rx) = mpsc::channel();
         let log_tx = tx.clone();
         self.close_modal();
-        self.task_busy = true;
         self.task_label = Some(label.clone());
         self.task_rx = Some(rx);
         self.status = format!("{label} started");
@@ -1701,6 +1751,7 @@ impl App {
         self.start_progress();
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
             };
@@ -1719,15 +1770,14 @@ impl App {
             + Send
             + 'static,
     {
-        if self.task_busy {
+        let Some(guard) = self.task_lock.try_lock() else {
             self.status = "a background task is already running".to_string();
             return;
-        }
+        };
         let (tx, rx) = mpsc::channel();
         let log_tx = tx.clone();
         let progress_tx = tx.clone();
         self.close_modal();
-        self.task_busy = true;
         self.task_label = Some(label.clone());
         self.task_rx = Some(rx);
         self.status = format!("{label} started");
@@ -1735,6 +1785,7 @@ impl App {
         self.start_progress();
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
             };
@@ -1800,7 +1851,7 @@ impl App {
                 TaskEvent::Progress(progress) => self.apply_progress(progress),
                 TaskEvent::Done(result) => {
                     finished = true;
-                    self.task_busy = false;
+                    self.task_lock.force_unlock();
                     self.task_label = None;
                     match result {
                         Ok(message) => {
@@ -1830,7 +1881,7 @@ impl App {
         if finished || disconnected {
             self.task_rx = None;
             if disconnected && !finished {
-                self.task_busy = false;
+                self.task_lock.force_unlock();
                 self.task_label = None;
                 self.clear_progress();
                 self.push_log("task worker stopped unexpectedly".to_string());
@@ -2660,7 +2711,7 @@ mod tests {
 
     fn wait_for_idle(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (app.task_busy || app.version_picker.as_ref().is_some_and(|p| p.loading))
+        while (app.task_busy() || app.version_picker.as_ref().is_some_and(|p| p.loading))
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));
@@ -2746,12 +2797,28 @@ mod tests {
     fn hub_sources_are_available_and_include_requested_entries() {
         let (_tmp, app) = app_with_games(&[]);
         assert!(!app.hub_sources.is_empty());
-        for name in ["purple-turnip", "proton-wine", "dxvk-sarek", "box64"] {
+        let sources = builtin_sources();
+        for name in [
+            "hangover-termux",
+            "box64-termux",
+            "purple-turnip",
+            "termux-desktop-turnip",
+            "DXVK",
+            "dxvk-sarek",
+        ] {
             assert!(
-                app.hub_sources
+                sources
                     .iter()
                     .any(|source| source.name.eq_ignore_ascii_case(name)),
-                "missing hub source {name}"
+                "missing builtin hub source {name}"
+            );
+        }
+        for name in ["proton-wine", "wine-builds"] {
+            assert!(
+                !sources
+                    .iter()
+                    .any(|source| source.name.eq_ignore_ascii_case(name)),
+                "unexpected builtin hub source {name}"
             );
         }
     }
@@ -2844,9 +2911,9 @@ mod tests {
         app.handle_version_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert!(!app.version_picker_open());
-        assert!(app.task_busy);
+        assert!(app.task_busy());
         wait_for_idle(&mut app);
-        assert!(!app.task_busy);
+        assert!(!app.task_busy());
         assert_eq!(app.tab, Tab::Logs);
 
         let request = recorded.lock().unwrap().clone();
@@ -3350,11 +3417,11 @@ mod tests {
         app.submit_modal();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while app.task_busy && Instant::now() < deadline {
+        while app.task_busy() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
             app.poll_launch();
         }
-        assert!(!app.task_busy, "import task did not finish");
+        assert!(!app.task_busy(), "import task did not finish");
         assert!(app
             .paths
             .drivers_dir()
@@ -3405,5 +3472,101 @@ mod tests {
         assert!(app.modal_open());
         app.handle_modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.modal_open());
+    }
+
+    fn select_container_named(app: &mut App, name: &str) {
+        app.select_tab(Tab::Containers);
+        app.selected_container = app
+            .containers
+            .iter()
+            .position(|container| container.name == name)
+            .unwrap_or_else(|| panic!("container {name} is not listed"));
+    }
+
+    #[test]
+    fn panicking_task_worker_releases_the_lock() {
+        let lock = tdeck_core::TaskLock::new();
+        let worker = lock.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = worker.try_lock().expect("task lock acquired");
+            panic!("worker panicked");
+        });
+        assert!(handle.join().is_err(), "worker should have panicked");
+        assert!(!lock.is_busy(), "lock stayed held after the panic");
+    }
+
+    #[test]
+    fn delete_key_prompts_before_removing_a_container() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        create_container(&app.paths, "extra", WineArch::Win64).unwrap();
+        app.reload_games();
+        select_container_named(&mut app, "extra");
+
+        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert_eq!(app.pending_delete.as_deref(), Some("extra"));
+        assert!(app.status.contains("delete 'extra'"));
+        assert!(app.paths.containers_dir().join("extra").is_dir());
+    }
+
+    #[test]
+    fn canceling_a_container_delete_keeps_the_directory() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        create_container(&app.paths, "extra", WineArch::Win64).unwrap();
+        app.reload_games();
+        select_container_named(&mut app, "extra");
+
+        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(app.pending_delete.is_some());
+        // An unrelated key also cancels the pending delete.
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+        );
+        assert!(app.pending_delete.is_none());
+        assert!(app.paths.containers_dir().join("extra").is_dir());
+
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert!(app.pending_delete.is_some());
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        );
+        assert!(app.pending_delete.is_none());
+        assert!(app.paths.containers_dir().join("extra").is_dir());
+        assert!(app
+            .containers
+            .iter()
+            .any(|container| container.name == "extra"));
+    }
+
+    #[test]
+    fn confirming_a_container_delete_reassigns_its_games() {
+        let (_tmp, mut app) = app_with_games(&["uses-extra"]);
+        create_container(&app.paths, "extra", WineArch::Win64).unwrap();
+        app.games[0].container = "extra".to_string();
+        save_game(&app.paths.games_dir(), &app.games[0]).unwrap();
+        app.reload_games();
+        select_container_named(&mut app, "extra");
+
+        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.pending_delete.as_deref(), Some("extra"));
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+
+        assert!(app.pending_delete.is_none());
+        assert!(!app.paths.containers_dir().join("extra").is_dir());
+        let (games, errors) = load_games_report(&app.paths.games_dir());
+        assert!(errors.is_empty(), "{errors:?}");
+        let saved = games
+            .iter()
+            .find(|game| game.id == "uses-extra")
+            .expect("game profile is still on disk");
+        assert_eq!(saved.container, "default");
     }
 }

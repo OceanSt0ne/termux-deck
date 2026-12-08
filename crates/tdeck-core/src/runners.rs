@@ -259,7 +259,7 @@ fn resolve_system(
     Err(Error::Launch(
         "no Wine runner found: system wine is not on PATH. \
          Download a runner from the Remote Hub (for example: \
-         tdeck hub install proton-wine) or import/install a runner."
+         tdeck hub install hangover-termux) or import/install a runner."
             .to_string(),
     ))
 }
@@ -802,7 +802,7 @@ mod tests {
             Error::Launch(message) => {
                 assert!(message.contains("system wine is not on PATH"));
                 assert!(message.contains("Remote Hub"));
-                assert!(message.contains("tdeck hub install proton-wine"));
+                assert!(message.contains("tdeck hub install hangover-termux"));
             }
             other => panic!("unexpected error: {other}"),
         }

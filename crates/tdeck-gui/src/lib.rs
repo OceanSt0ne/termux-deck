@@ -172,14 +172,14 @@ mod tests {
             .iter()
             .any(|source| source.name.eq_ignore_ascii_case("purple-turnip")));
 
-        state.select_hub_source("wine-builds");
+        state.select_hub_source("hangover-termux");
         state.hub_versions = vec![
             tdeck_core::ReleaseVersion {
                 tag: "11.23".to_string(),
                 published_at: None,
                 assets: vec![tdeck_core::hub::ReleaseAsset {
-                    name: "wine-builds-11.23.tar.zst".to_string(),
-                    url: "https://example.invalid/wine-builds-11.23.tar.zst".to_string(),
+                    name: "hangover-termux.tar.xz".to_string(),
+                    url: "https://example.invalid/hangover-termux.tar.xz".to_string(),
                     size: None,
                 }],
             },

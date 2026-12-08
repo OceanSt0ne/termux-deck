@@ -698,7 +698,7 @@ fn format_speed(bytes_per_second: u64) -> String {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let status = if app.task_busy {
+    let status = if app.task_busy() {
         Line::from(vec![
             Span::styled("task: ", Style::default().fg(ACCENT)),
             Span::styled(
@@ -746,6 +746,7 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("d/D", "driver"),
             ("r/R", "runner"),
             ("x/X", "dxvk"),
+            ("Del", "delete"),
             ("t", "tweaks"),
             ("1-4/Tab", "tabs"),
             ("q", "quit"),

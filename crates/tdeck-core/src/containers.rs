@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::save_game_profile;
 use crate::error::{Error, Result};
 use crate::models::{
     validate_id, validate_resolution, ContainerInfo, DriveMap, GameConfig, WineArch,
@@ -720,8 +721,13 @@ pub fn looks_like_prefix(path: &Path) -> bool {
 
 /// Delete a container directory.
 ///
-/// Refuses to remove a prefix that any game profile still references unless
-/// `force` is set. Returns [`Error::NotFound`] when the container is absent.
+/// Unless `force` is set, every game profile that still references the
+/// container is detached first: its `container` field is set to `default` and
+/// the profile is saved back to disk. The `default` container is created when
+/// it does not exist yet. Forcing the deletion leaves game profiles untouched.
+///
+/// Deleting `default` itself never rewrites game profiles. Returns
+/// [`Error::NotFound`] when the container is absent.
 pub fn delete_container(
     paths: &DeckPaths,
     name: &str,
@@ -729,17 +735,21 @@ pub fn delete_container(
     games: &[GameConfig],
 ) -> Result<()> {
     let info = load_container(paths, name)?;
-    if !force {
-        let users: Vec<&str> = games
+    if !force && name != "default" {
+        let users: Vec<&GameConfig> = games
             .iter()
             .filter(|game| game.container == name)
-            .map(|game| game.id.as_str())
             .collect();
         if !users.is_empty() {
-            return Err(Error::Container(format!(
-                "container '{name}' is used by game(s) {} (use --force to delete)",
-                users.join(", ")
-            )));
+            let default_path = paths.containers_dir().join("default");
+            if !default_path.is_dir() {
+                create_container(paths, "default", WineArch::Win64)?;
+            }
+            for game in users {
+                let mut detached = game.clone();
+                detached.container = "default".to_string();
+                save_game_profile(&paths.games_dir(), &detached)?;
+            }
         }
     }
     fs::remove_dir_all(&info.path)
@@ -815,19 +825,50 @@ mod tests {
     }
 
     #[test]
-    fn delete_refuses_containers_used_by_games() {
+    fn delete_detaches_games_to_default_and_saves_them() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path());
         let info = create_container(&paths, "shared", WineArch::Win64).unwrap();
         let mut game = GameConfig::sample("one");
         game.container = "shared".into();
+        save_game_profile(&paths.games_dir(), &game).unwrap();
 
-        let err = delete_container(&paths, "shared", false, &[game.clone()]).unwrap_err();
-        assert!(matches!(err, Error::Container(_)));
-        assert!(info.path.is_dir());
+        delete_container(&paths, "shared", false, &[game]).unwrap();
+        assert!(!info.path.exists());
+        assert!(paths.containers_dir().join("default").is_dir());
+        let saved = crate::config::find_game(&paths.games_dir(), "one").unwrap();
+        assert_eq!(saved.container, "default");
+    }
+
+    #[test]
+    fn force_delete_leaves_game_profiles_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "shared", WineArch::Win64).unwrap();
+        let mut game = GameConfig::sample("one");
+        game.container = "shared".into();
+        save_game_profile(&paths.games_dir(), &game).unwrap();
 
         delete_container(&paths, "shared", true, &[game]).unwrap();
         assert!(!info.path.exists());
+        assert!(!paths.containers_dir().join("default").exists());
+        let saved = crate::config::find_game(&paths.games_dir(), "one").unwrap();
+        assert_eq!(saved.container, "shared");
+    }
+
+    #[test]
+    fn delete_default_does_not_rewrite_game_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "default", WineArch::Win64).unwrap();
+        let mut game = GameConfig::sample("one");
+        game.container = "default".into();
+        save_game_profile(&paths.games_dir(), &game).unwrap();
+
+        delete_container(&paths, "default", false, &[game]).unwrap();
+        assert!(!info.path.exists());
+        let saved = crate::config::find_game(&paths.games_dir(), "one").unwrap();
+        assert_eq!(saved.container, "default");
     }
 
     #[test]

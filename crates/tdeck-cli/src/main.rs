@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use tdeck_core::bootstrap::system_runner_status;
 use tdeck_core::config::{load_games_report, save_game};
 use tdeck_core::containers::{create_container, load_container, scan_containers};
 use tdeck_core::drivers::{import_driver, scan_drivers};
@@ -769,6 +770,32 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
             which(tool)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found".to_string())
+        );
+    }
+    let runner = system_runner_status();
+    println!(
+        "{:<13} {}",
+        "x11-repo",
+        if runner.x11_repo {
+            "installed"
+        } else {
+            "not installed"
+        }
+    );
+    println!(
+        "{:<13} {}",
+        "tur-repo",
+        if runner.tur_repo {
+            "installed"
+        } else {
+            "not installed"
+        }
+    );
+    if let Some(hint) = runner.install_hint() {
+        println!("{:<13} {}", "hint", hint);
+        println!(
+            "{:<13} tdeck hub install hangover-termux && tdeck hub install box64-termux",
+            "no-pkg"
         );
     }
     println!(

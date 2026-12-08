@@ -211,6 +211,33 @@ pub fn prefix_process_count(prefix: &Path) -> usize {
     prefix_process_ids(prefix).len()
 }
 
+/// Does `/proc/<pid>/environ` contain `key=` with a non-empty value?
+///
+/// Best effort: a missing or unreadable process returns `false`. Used to tell
+/// TermuxDeck's own helper processes apart from the Wine processes they wait on.
+pub(crate) fn process_environ_has(pid: u32, key: &str) -> bool {
+    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    environ_has_nonempty(&environ, key)
+}
+
+/// Does a NUL-separated environ block contain `key=` with a non-empty value?
+fn environ_has_nonempty(environ: &[u8], key: &str) -> bool {
+    let needle = format!("{key}=");
+    for entry in environ.split(|byte| *byte == 0) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(value) = entry.strip_prefix(&needle) {
+            if !value.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Names of Wine-family processes that `KILL ALL WINE` must stop.
 const WINE_PROCESS_NAMES: &[&str] = &[
     "wine",
@@ -492,6 +519,15 @@ mod tests {
         assert!(environ_has_prefix(environ, Path::new("/tmp/my prefix")));
         assert!(environ_has_prefix(environ, Path::new("/tmp/my prefix/")));
         assert!(!environ_has_prefix(environ, Path::new("/tmp/my")));
+    }
+
+    #[test]
+    fn environ_key_requires_a_nonempty_value() {
+        let environ = b"TERMUXDECK_WINESERVER_WAIT=1\0EMPTY=\0";
+        assert!(environ_has_nonempty(environ, "TERMUXDECK_WINESERVER_WAIT"));
+        assert!(!environ_has_nonempty(environ, "EMPTY"));
+        assert!(!environ_has_nonempty(environ, "MISSING"));
+        assert!(!environ_has_nonempty(b"", "TERMUXDECK_WINESERVER_WAIT"));
     }
 
     #[test]

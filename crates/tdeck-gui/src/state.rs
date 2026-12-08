@@ -10,7 +10,7 @@ use tdeck_core::bootstrap::auto_bootstrap;
 use tdeck_core::config::{delete_game, game_path, load_games_report, save_game, save_game_profile};
 use tdeck_core::containers::{
     add_drive_map as core_add_drive_map, clone_container, create_container_with, delete_container,
-    remove_drive_map as core_remove_drive_map, scan_containers, set_services_mode,
+    load_container, remove_drive_map as core_remove_drive_map, scan_containers, set_services_mode,
     set_windows_version,
 };
 use tdeck_core::discover::{auto_discover, import_path};
@@ -29,7 +29,7 @@ use tdeck_core::{
     launch_container_desktop_with, launch_container_tool_with, set_container_defaults,
     set_container_runner, ContainerDefaults, ContainerLaunchOptions, ContainerStatus,
     ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset,
-    Result, RunnerInfo, RunnerKind, Tweaks, WineArch, X11Backend,
+    Result, RunnerInfo, RunnerKind, TaskLock, Tweaks, WineArch, X11Backend,
 };
 
 /// Tabs of the native launcher.
@@ -332,7 +332,9 @@ pub struct GuiState {
     pub modal: Option<FormState>,
     /// Live progress for the Remote Hub download / extraction / Box64 build.
     pub download_progress: Option<DownloadProgress>,
-    pub task_busy: bool,
+    task_lock: TaskLock,
+    /// Container name awaiting a second click on Delete.
+    pub delete_confirm: Option<String>,
     pub task_failed: bool,
     pub log: Vec<String>,
     pub status: String,
@@ -409,7 +411,8 @@ impl GuiState {
             launch_options: ContainerLaunchOptions::default(),
             modal: None,
             download_progress: None,
-            task_busy: false,
+            task_lock: TaskLock::new(),
+            delete_confirm: None,
             task_failed: false,
             log,
             status: "ready".to_string(),
@@ -502,6 +505,11 @@ impl GuiState {
 
     pub fn selected_game(&self) -> Option<&GameConfig> {
         self.games.get(self.selected)
+    }
+
+    /// Whether a background worker currently holds the task lock.
+    pub fn task_busy(&self) -> bool {
+        self.task_lock.is_busy()
     }
 
     /// Show or hide one cockpit window.
@@ -887,7 +895,21 @@ impl GuiState {
 
     /// Highlight a container by index, clamped to the available range.
     pub fn select_container(&mut self, index: usize) {
-        self.selected_container = index.min(self.containers.len().saturating_sub(1));
+        let index = index.min(self.containers.len().saturating_sub(1));
+        if index != self.selected_container {
+            self.delete_confirm = None;
+        }
+        self.selected_container = index;
+        // Re-read the highlighted container so the launch combos show values
+        // written outside the GUI, while keeping the scanned game count.
+        if let Some(current) = self.containers.get(index) {
+            let name = current.name.clone();
+            let game_count = current.game_count;
+            if let Ok(mut fresh) = load_container(&self.paths, &name) {
+                fresh.game_count = game_count;
+                self.containers[index] = fresh;
+            }
+        }
         self.sync_launch_options();
     }
 
@@ -986,7 +1008,7 @@ impl GuiState {
 
     /// Open the selected container's virtual Wine desktop on a worker thread.
     pub fn launch_selected_container_desktop(&mut self) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
@@ -1002,7 +1024,7 @@ impl GuiState {
 
     /// Run one Wine built-in program in the selected container.
     pub fn launch_selected_container_tool(&mut self, tool: ContainerTool) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
@@ -1020,8 +1042,11 @@ impl GuiState {
         let paths = self.paths.clone();
         let session = self.session.clone();
         let options = self.launch_options.clone();
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.status = "a background task is already running".to_string();
+            return;
+        };
         let (tx, rx) = mpsc::channel();
-        self.task_busy = true;
         self.task_failed = false;
         self.clear_download_progress();
         self.task_label = format!("container: {name}");
@@ -1031,6 +1056,7 @@ impl GuiState {
         self.status = format!("running {target} in '{name}'");
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let log_tx = tx.clone();
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
@@ -1227,7 +1253,7 @@ impl GuiState {
             }
             match parse_hub_kind(&kind_text) {
                 Ok(kind) => {
-                    if self.task_busy {
+                    if self.task_busy() {
                         modal.error = Some("a background task is already running".to_string());
                         self.modal = Some(modal);
                         return;
@@ -1371,24 +1397,18 @@ impl GuiState {
         Ok(format!("saved game profile '{id}'"))
     }
 
-    /// Delete the highlighted container; `force` ignores games using it.
+    /// Delete the highlighted container; games using it move to `default`.
     pub fn delete_selected_container(&mut self, force: bool) {
         let Some(container) = self.containers.get(self.selected_container).cloned() else {
             self.status = "no container selected".to_string();
             return;
         };
-        if !force && container.game_count > 0 {
-            self.status = format!(
-                "container '{}' is used by {} game(s)",
-                container.name, container.game_count
-            );
-            return;
-        }
         match delete_container(&self.paths, &container.name, force, &self.games) {
             Ok(()) => {
                 let message = format!("deleted container '{}'", container.name);
                 self.log(message.clone());
                 self.status = message;
+                self.delete_confirm = None;
                 self.refresh();
             }
             Err(err) => {
@@ -1396,6 +1416,44 @@ impl GuiState {
                 self.log(self.status.clone());
             }
         }
+    }
+
+    /// First click on Delete: remember the container and ask for confirmation.
+    pub fn request_delete_selected_container(&mut self) {
+        let Some(name) = self
+            .selected_container_info()
+            .map(|container| container.name.clone())
+        else {
+            self.delete_confirm = None;
+            self.status = "no container selected".to_string();
+            return;
+        };
+        self.delete_confirm = Some(name.clone());
+        self.status = format!(
+            "click Delete again to remove '{name}' (games will move to the default container)"
+        );
+    }
+
+    /// Cancel a pending container deletion.
+    pub fn cancel_delete_selected_container(&mut self) {
+        self.delete_confirm = None;
+        self.status = "delete cancelled".to_string();
+    }
+
+    /// Second click on Delete: remove the pending container.
+    pub fn confirm_delete_selected_container(&mut self) {
+        let Some(name) = self.delete_confirm.take() else {
+            self.status = "no delete pending".to_string();
+            return;
+        };
+        let selected = self
+            .selected_container_info()
+            .map(|container| container.name.clone());
+        if selected.as_deref() != Some(name.as_str()) {
+            self.status = format!("selection changed; cancelled delete of '{name}'");
+            return;
+        }
+        self.delete_selected_container(false);
     }
 
     pub fn delete_selected_game(&mut self) {
@@ -1435,13 +1493,16 @@ impl GuiState {
 
     /// Import a component directory / archive, or auto-scan when `path` is None.
     pub fn start_discovery(&mut self, path: Option<String>) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
         let paths = self.paths.clone();
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.status = "a background task is already running".to_string();
+            return;
+        };
         let (tx, rx) = mpsc::channel();
-        self.task_busy = true;
         self.task_failed = false;
         self.clear_download_progress();
         self.task_rx = Some(rx);
@@ -1449,6 +1510,7 @@ impl GuiState {
         self.status = "scanning for components...".to_string();
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let log_tx = tx.clone();
             let log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
@@ -1493,7 +1555,7 @@ impl GuiState {
 
     /// Download a hub entry by builtin name, `owner/repo` or direct URL.
     pub fn start_download(&mut self, query: String, kind: HubKind) {
-        if self.task_busy {
+        if self.task_busy() {
             self.status = "a background task is already running".to_string();
             return;
         }
@@ -1505,8 +1567,11 @@ impl GuiState {
 
         let paths = self.paths.clone();
         let sources = self.hub_sources.clone();
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.status = "a background task is already running".to_string();
+            return;
+        };
         let (tx, rx) = mpsc::channel();
-        self.task_busy = true;
         self.task_failed = false;
         self.clear_download_progress();
         self.task_label = format!("hub: {query}");
@@ -1517,6 +1582,7 @@ impl GuiState {
         self.status = format!("resolving {query}...");
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let log_tx = tx.clone();
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
@@ -1657,7 +1723,7 @@ impl GuiState {
 
     /// Fetch up to 15 releases for the selected source on a worker thread.
     pub fn fetch_hub_versions(&mut self) {
-        if self.task_busy {
+        if self.task_busy() {
             self.hub_error = Some("a background task is already running".to_string());
             return;
         }
@@ -1666,8 +1732,11 @@ impl GuiState {
             return;
         };
         let paths = self.paths.clone();
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.hub_error = Some("a background task is already running".to_string());
+            return;
+        };
         let (tx, rx) = mpsc::channel();
-        self.task_busy = true;
         self.task_failed = false;
         self.clear_download_progress();
         self.task_label = format!("hub versions: {}", source.name);
@@ -1677,6 +1746,7 @@ impl GuiState {
         self.log(format!("-- hub versions: {} --", source.name));
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let log_tx = tx.clone();
             let log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
@@ -1709,7 +1779,7 @@ impl GuiState {
 
     /// Install the highlighted release of the selected source.
     pub fn install_selected_hub_version(&mut self) {
-        if self.task_busy {
+        if self.task_busy() {
             self.hub_error = Some("a background task is already running".to_string());
             return;
         }
@@ -1724,13 +1794,16 @@ impl GuiState {
 
     /// Shared background worker for pinned and latest hub installs.
     fn start_hub_install(&mut self, source: HubSource, version: Option<String>) {
-        if self.task_busy {
+        if self.task_busy() {
             self.hub_error = Some("a background task is already running".to_string());
             return;
         }
         let paths = self.paths.clone();
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.hub_error = Some("a background task is already running".to_string());
+            return;
+        };
         let (tx, rx) = mpsc::channel();
-        self.task_busy = true;
         self.task_failed = false;
         self.clear_download_progress();
         self.task_label = format!("hub: {}", source.name);
@@ -1741,6 +1814,7 @@ impl GuiState {
         self.log(format!("-- hub: {} ({version_label}) --", source.name));
 
         std::thread::spawn(move || {
+            let _guard = guard;
             let log_tx = tx.clone();
             let mut log = move |line: &str| {
                 let _ = log_tx.send(TaskEvent::Log(line.to_string()));
@@ -1906,7 +1980,7 @@ impl GuiState {
                 }
                 TaskEvent::Done(result) => {
                     done = true;
-                    self.task_busy = false;
+                    self.task_lock.force_unlock();
                     let hub_task = self.task_label.starts_with("hub");
                     let failed = result.is_err();
                     match result {
@@ -1946,7 +2020,7 @@ impl GuiState {
             let hub_task = self.task_label.starts_with("hub");
             self.task_label.clear();
             if disconnected && !done {
-                self.task_busy = false;
+                self.task_lock.force_unlock();
                 self.task_failed = true;
                 self.clear_download_progress();
                 self.log("background worker stopped unexpectedly");
@@ -2340,6 +2414,84 @@ mod tests {
     }
 
     #[test]
+    fn confirming_container_delete_moves_games_to_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "legacy", WineArch::Win64).unwrap();
+        let mut game = GameConfig::sample("demo");
+        game.container = "legacy".to_string();
+        save_game(&paths.games_dir(), &game).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "legacy")
+            .unwrap();
+        state.select_container(index);
+
+        state.request_delete_selected_container();
+        assert_eq!(state.delete_confirm.as_deref(), Some("legacy"));
+        state.confirm_delete_selected_container();
+        assert!(state.delete_confirm.is_none());
+        assert!(!state.paths.containers_dir().join("legacy").exists());
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == "demo").unwrap();
+        assert_eq!(game.container, "default");
+    }
+
+    #[test]
+    fn cancelling_container_delete_keeps_the_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "legacy", WineArch::Win64).unwrap();
+        let mut game = GameConfig::sample("demo");
+        game.container = "legacy".to_string();
+        save_game(&paths.games_dir(), &game).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "legacy")
+            .unwrap();
+        state.select_container(index);
+
+        state.request_delete_selected_container();
+        assert_eq!(state.delete_confirm.as_deref(), Some("legacy"));
+        state.cancel_delete_selected_container();
+        assert!(state.delete_confirm.is_none());
+        assert!(state.paths.containers_dir().join("legacy").is_dir());
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        let game = games.iter().find(|game| game.id == "demo").unwrap();
+        assert_eq!(game.container, "legacy");
+    }
+
+    #[test]
+    fn selecting_another_container_clears_a_pending_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "one", WineArch::Win64).unwrap();
+        create_container(&paths, "two", WineArch::Win64).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let one = state
+            .containers
+            .iter()
+            .position(|container| container.name == "one")
+            .unwrap();
+        let two = state
+            .containers
+            .iter()
+            .position(|container| container.name == "two")
+            .unwrap();
+        state.select_container(one);
+        state.request_delete_selected_container();
+        state.select_container(two);
+        assert!(state.delete_confirm.is_none());
+    }
+
+    #[test]
     fn new_container_modal_exposes_driver_and_runner_defaults() {
         let (_tmp, mut state) = state_with_games(&[]);
         state.open_modal(FormKind::NewContainer);
@@ -2476,13 +2628,13 @@ mod tests {
         std::fs::write(driver.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
 
         state.start_discovery(Some(driver.display().to_string()));
-        assert!(state.task_busy);
+        assert!(state.task_busy());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while state.task_busy && Instant::now() < deadline {
+        while state.task_busy() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
             state.poll_launch();
         }
-        assert!(!state.task_busy, "discovery worker did not finish");
+        assert!(!state.task_busy(), "discovery worker did not finish");
         assert!(state
             .drivers
             .iter()
@@ -2492,6 +2644,19 @@ mod tests {
             .drivers_dir()
             .join("turnip-test/lib/libvulkan_freedreno.so")
             .is_file());
+    }
+
+    #[test]
+    fn panicking_worker_cannot_leave_the_task_lock_held() {
+        let lock = tdeck_core::TaskLock::new();
+        let guard = lock.try_lock().expect("task lock acquired");
+        std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("boom");
+        })
+        .join()
+        .expect_err("worker panicked");
+        assert!(!lock.is_busy());
     }
 
     #[test]
@@ -2513,7 +2678,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("unknown hub kind"));
-        assert!(!state.task_busy);
+        assert!(!state.task_busy());
     }
 
     #[test]
@@ -3072,6 +3237,81 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_container_reloads_defaults_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "alpha", WineArch::Win64).unwrap();
+        create_container(&paths, "beta", WineArch::Win64).unwrap();
+        set_container_defaults(
+            &paths,
+            "alpha",
+            &ContainerDefaults {
+                driver: Some("purple-turnip".to_string()),
+                dxvk: Some("2.5.3".to_string()),
+                ..ContainerDefaults::default()
+            },
+        )
+        .unwrap();
+        set_container_runner(&paths, "alpha", Some("hangover-termux")).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let alpha = state
+            .containers
+            .iter()
+            .position(|container| container.name == "alpha")
+            .unwrap();
+        let beta = state
+            .containers
+            .iter()
+            .position(|container| container.name == "beta")
+            .unwrap();
+
+        state.select_container(alpha);
+        assert_eq!(
+            state.launch_options.runner.as_deref(),
+            Some("hangover-termux")
+        );
+        assert_eq!(
+            state.launch_options.driver.as_deref(),
+            Some("purple-turnip")
+        );
+        assert_eq!(state.launch_options.dxvk.as_deref(), Some("2.5.3"));
+
+        // Rewrite alpha's defaults directly on disk, bypassing the GUI.
+        set_container_defaults(
+            &state.paths,
+            "alpha",
+            &ContainerDefaults {
+                driver: Some("new-driver".to_string()),
+                dxvk: Some("9.9.9".to_string()),
+                resolution: Some("1920x1080".to_string()),
+                ..ContainerDefaults::default()
+            },
+        )
+        .unwrap();
+        set_container_runner(&state.paths, "alpha", Some("box64-termux")).unwrap();
+
+        state.select_container(beta);
+        assert!(state.launch_options.runner.is_none());
+        assert!(state.launch_options.driver.is_none());
+        assert!(state.launch_options.dxvk.is_none());
+
+        state.select_container(alpha);
+        assert_eq!(state.launch_options.runner.as_deref(), Some("box64-termux"));
+        assert_eq!(state.launch_options.driver.as_deref(), Some("new-driver"));
+        assert_eq!(state.launch_options.dxvk.as_deref(), Some("9.9.9"));
+        assert_eq!(
+            state.launch_options.resolution.as_deref(),
+            Some("1920x1080")
+        );
+
+        // Beta still displays the system defaults.
+        state.select_container(beta);
+        assert!(state.launch_options.runner.is_none());
+        assert!(state.launch_options.driver.is_none());
+    }
+
+    #[test]
     fn hub_sources_always_include_builtins() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
@@ -3096,12 +3336,10 @@ mod tests {
         for name in [
             "purple-turnip",
             "termux-desktop-turnip",
-            "proton-wine",
             "hangover-termux",
-            "wine-builds",
+            "box64-termux",
             "dxvk",
             "dxvk-sarek",
-            "box64",
         ] {
             assert!(
                 state
@@ -3109,6 +3347,15 @@ mod tests {
                     .iter()
                     .any(|source| source.name.eq_ignore_ascii_case(name)),
                 "missing hub source {name}"
+            );
+        }
+        for removed in ["proton-wine", "wine-builds", "box64"] {
+            assert!(
+                !state
+                    .hub_sources
+                    .iter()
+                    .any(|source| source.name.eq_ignore_ascii_case(removed)),
+                "hub source {removed} should be gone"
             );
         }
         assert!(state
@@ -3201,15 +3448,15 @@ mod tests {
         state.session.display = Some(":0".to_string());
 
         state.launch_selected_container_desktop();
-        assert!(state.task_busy);
+        assert!(state.task_busy());
         assert!(state.task_label.starts_with("container:"));
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while state.task_busy && Instant::now() < deadline {
+        while state.task_busy() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
             state.poll_launch();
         }
-        assert!(!state.task_busy, "container launch worker did not finish");
+        assert!(!state.task_busy(), "container launch worker did not finish");
         assert!(state.task_label.is_empty());
     }
 
@@ -3255,16 +3502,16 @@ mod tests {
     #[test]
     fn hub_version_selection_drives_the_install_request() {
         let (_tmp, mut state) = state_with_games(&[]);
-        state.select_hub_source("wine-builds");
+        state.select_hub_source("hangover-termux");
         state.hub_versions = vec![
-            release("11.23", &["wine-builds-11.23.tar.zst"]),
-            release("11.22", &["wine-builds-11.22.tar.zst"]),
+            release("11.23", &["hangover-termux.tar.xz"]),
+            release("11.22", &["hangover-termux-11.22.tar.xz"]),
         ];
 
         state.select_hub_version(1);
         assert_eq!(state.selected_hub_tag(), Some("11.22"));
         let (source, tag) = state.selected_hub_install_request().unwrap();
-        assert_eq!(source.name, "wine-builds");
+        assert_eq!(source.name, "hangover-termux");
         assert_eq!(tag, "11.22");
 
         // Out-of-range indices clamp to the last release.

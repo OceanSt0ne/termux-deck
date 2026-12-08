@@ -88,6 +88,14 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
+    if app.pending_delete.is_some() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_delete_container(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.cancel_delete_container(),
+            _ => app.cancel_delete_container(),
+        }
+        return;
+    }
     if app.version_picker_open() {
         app.handle_version_key(key);
         return;
@@ -129,6 +137,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('R') if containers => app.cycle_container_runner(false),
         KeyCode::Char('x') if containers => app.cycle_container_dxvk(true),
         KeyCode::Char('X') if containers => app.cycle_container_dxvk(false),
+        KeyCode::Delete | KeyCode::Backspace if containers => {
+            app.request_delete_selected_container()
+        }
         KeyCode::Char('/') if hub => app.open_modal(FormKind::Hub),
         KeyCode::Char('v') if hub => app.open_version_picker(),
         KeyCode::Char('i') if hub => app.install_selected_hub_source(),

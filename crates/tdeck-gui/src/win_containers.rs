@@ -1,6 +1,6 @@
 //! Hangar window: containers list, launch defaults, drive maps and overrides.
 
-use imgui::{Condition, StyleColor, Ui, WindowFlags};
+use imgui::{Condition, Key, StyleColor, Ui, WindowFlags};
 
 use crate::launch_selectors;
 use crate::state::{FormKind, GuiState};
@@ -9,6 +9,9 @@ use tdeck_core::tweaks::{ENGINE_PRESETS, WINDOWS_VERSIONS};
 use tdeck_core::{ContainerDefaults, ContainerTool, PerfPreset};
 
 pub fn draw(ui: &Ui, state: &mut GuiState) {
+    if ui.is_key_pressed(Key::Escape) {
+        state.delete_confirm = None;
+    }
     ui.window("Hangar - Containers & Overrides")
         .position([16.0, 70.0], Condition::FirstUseEver)
         .size([820.0, 560.0], Condition::FirstUseEver)
@@ -32,7 +35,7 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
             // One wrapped footer: the status used to sit in two clipped places.
             let status_color = if state.task_failed {
                 theme::DANGER
-            } else if state.task_busy {
+            } else if state.task_busy() {
                 theme::WARN
             } else {
                 theme::MUTED
@@ -64,15 +67,11 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
         state.clone_selected_container(&target);
     }
     ui.same_line();
-    let delete_blocked = state
-        .containers
-        .get(state.selected_container)
-        .map(|container| container.game_count > 0)
-        .unwrap_or(true);
+    let delete_blocked = state.selected_container_info().is_none();
     {
         let _disabled = ui.begin_disabled(delete_blocked);
         if ui.button("Delete") {
-            state.delete_selected_container(false);
+            state.request_delete_selected_container();
         }
     }
 
@@ -135,35 +134,65 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
 }
 
 fn draw_actions(ui: &Ui, state: &mut GuiState) {
-    let has_selected = state.selected_container_info().is_some();
+    let selected_name = state
+        .selected_container_info()
+        .map(|container| container.name.clone());
+    let has_selected = selected_name.is_some();
+    let pending = matches!(
+        (&state.delete_confirm, &selected_name),
+        (Some(pending), Some(selected)) if pending == selected
+    );
     {
         let _disabled = ui.begin_disabled(!has_selected);
-        if ui.button_with_size("Launch Desktop", [160.0, 30.0]) {
+        if ui.button_with_size("Launch Desktop", [150.0, 30.0]) {
             state.launch_selected_container_desktop();
         }
         ui.same_line();
-        if ui.button_with_size("File Manager", [130.0, 30.0]) {
+        if ui.button_with_size("File Manager", [120.0, 30.0]) {
             state.launch_selected_container_tool(ContainerTool::FileManager);
         }
         ui.same_line();
-        if ui.button_with_size("WineCfg", [110.0, 30.0]) {
+        if ui.button_with_size("WineCfg", [100.0, 30.0]) {
             state.launch_selected_container_tool(ContainerTool::WineCfg);
         }
         ui.same_line();
-        if ui.button_with_size("Regedit", [110.0, 30.0]) {
+        if ui.button_with_size("Regedit", [100.0, 30.0]) {
             state.launch_selected_container_tool(ContainerTool::Regedit);
         }
         ui.same_line();
         {
             let _danger = ui.push_style_color(StyleColor::Button, theme::DANGER);
-            if ui.button_with_size("Kill Prefix", [130.0, 30.0]) {
+            if ui.button_with_size("Kill Prefix", [120.0, 30.0]) {
                 state.kill_selected_container();
             }
+        }
+        ui.same_line();
+        {
+            let _danger = ui.push_style_color(StyleColor::Button, theme::DANGER);
+            if ui.button_with_size("Delete Container", [170.0, 30.0]) {
+                state.request_delete_selected_container();
+            }
+        }
+    }
+    if pending {
+        let label = format!(
+            "Confirm Delete '{}'",
+            selected_name.as_deref().unwrap_or_default()
+        );
+        {
+            let _danger = ui.push_style_color(StyleColor::Button, theme::DANGER);
+            if ui.button_with_size(&label, [240.0, 30.0]) {
+                state.confirm_delete_selected_container();
+            }
+        }
+        ui.same_line();
+        if ui.button_with_size("Cancel", [100.0, 30.0]) {
+            state.cancel_delete_selected_container();
         }
     }
     // Status lives in the wrapped footer at the bottom of the window; only the
     // short task label stays next to the action buttons.
-    if state.task_busy && !state.task_label.is_empty() {
+    if state.task_busy() && !state.task_label.is_empty() {
         ui.text_disabled(&state.task_label);
     }
 }

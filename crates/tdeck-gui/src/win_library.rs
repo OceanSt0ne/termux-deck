@@ -168,7 +168,7 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
 
 fn draw_status(ui: &Ui, state: &GuiState) {
     ui.separator();
-    if state.task_busy {
+    if state.task_busy() {
         let label = if state.task_label.trim().is_empty() {
             "background task"
         } else {
@@ -181,7 +181,7 @@ fn draw_status(ui: &Ui, state: &GuiState) {
         ui.same_line();
     }
 
-    if state.task_busy || state.launching {
+    if state.task_busy() || state.launching {
         ui.text_colored(ACCENT, &state.status);
     } else {
         ui.text_disabled(&state.status);

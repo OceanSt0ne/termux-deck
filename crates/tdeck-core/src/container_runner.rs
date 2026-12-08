@@ -308,6 +308,10 @@ fn launch_container(
             if launch::is_box64_missing(&err) {
                 launch::log_box64_hint(log);
             }
+            if let Some(guard) = x11.take() {
+                log("stopping the X11 session");
+                guard.stop(log);
+            }
             return Err(err);
         }
     };
@@ -334,6 +338,7 @@ fn launch_container(
         }
     ));
     log(&format!("exec: {}", plan.describe()));
+    launch::log_session_env(&plan, log);
 
     launch::initialize_prefix(&plan, log);
     let result = launch::execute(&plan, log);
@@ -346,7 +351,8 @@ fn launch_container(
     };
     launch::wait_for_wineserver(&plan, log);
     launch::shutdown_wineserver(&plan, log);
-    if let Some(x11) = x11 {
+    if let Some(x11) = x11.take() {
+        log("stopping the X11 session");
         x11.stop(log);
     }
     result

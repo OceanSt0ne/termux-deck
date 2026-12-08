@@ -115,9 +115,13 @@ pkg install curl tar unzip zstd xz binutils   # discovery / Remote Hub helpers
 `not found`).
 
 Box64 и FEX-Emu — трансляторы CPU. Для x86/x86_64 Wine Box64 обязателен,
-native aarch64 Wine работает без него. `box64` ставится из Remote Hub, FEX-Emu
-устанавливается отдельно; сборку можно положить в `runners/` (см. раздел
-«Раннеры»).
+native aarch64 Wine работает без него. Рекомендуемый порядок: сначала системные
+Termux Wine и Box64 (`pkg install x11-repo tur-repo && pkg install wine-stable box64`),
+затем native Hangover/box64-termux из Remote Hub
+(`tdeck hub install hangover-termux && tdeck hub install box64-termux`), либо
+сборка в `runners/` (см. раздел «Раннеры»). `tdeck doctor` печатает статус
+`x11-repo` и `tur-repo`, а когда Wine или Box64 нет — те же строки `hint` и
+`no-pkg`.
 
 Новых пакетов для кокпита и телеметрии не требуется. Телеметрия работает по
 лучшему усилию: она читает `/proc` и `/sys` без root, а на части ядер нужных
@@ -191,23 +195,24 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 
 ## Remote Hub
 
-Каталог источников — `hub.toml` в корне данных. Встроены
-`K11MCH1/AdrenoToolsDrivers` (Turnip), `doitsujin/dxvk`,
-`HansKristian-Work/vkd3d-proton`, `ptitSeb/box64`,
-`wirawira941/box64-termux` и `GloriousEggroll/wine-ge-custom`. К ним добавлены:
+Каталог источников — `hub.toml` в корне данных; если файла нет, используется
+встроенный каталог. Встроенный каталог содержит только native-источники для
+Bionic/Termux, в таком порядке:
 
-* `MrPurple666/purple-turnip` — драйвер; AdrenoTools `meta.json` + `vulkan.*.so`,
-  `.zip`, `.adpkg` и `.tar.*`; распаковывает всё дерево в
-  `drivers/purple-turnip-<tag>/lib/` и генерирует `icd.json`.
-* `sabamdarif/termux-desktop` — драйвер; ассеты `mesa-freedreno` и `turnip`
-  для `arm64` и `aarch64`.
-* `GameNative/proton-wine` — раннер; `arm64ec`; `.wcp`, `.wcp.xz` и `.tar.xz`
-  в `runners/proton-wine-<tag>/`.
-* `alexvorxx/hangover-termux` — native Termux Bionic Wine без proot.
-* `wirawira941/box64-termux` — готовый box64 для Termux ARM64; `ptitSeb/box64`
-  остаётся запасной сборкой из исходников.
-* `Kron4ek/Wine-Builds` — Wine Staging/Proton `amd64`/`amd64-wow64` для Box64.
-* `pythonlover02/DXVK-Sarek` — DXVK для Vulkan 1.1/1.2.
+| Источник | Вид | Что даёт |
+|---|---|---|
+| `hangover-termux` (`alexvorxx/hangover-termux`) | runner | native Hangover Wine для Termux Bionic без proot — рекомендуется; ассет `hangover` |
+| `box64-termux` (`wirawira941/box64-termux`) | runner | готовый Box64 для Termux ARM64 — рекомендуется; ассет `termux_arm64` |
+| `purple-turnip` (`MrPurple666/purple-turnip`) | driver | драйвер Purple Turnip Vulkan для Adreno; ассет `turnip` |
+| `termux-desktop-turnip` (`sabamdarif/termux-desktop`) | driver | Mesa Freedreno/Turnip для Termux ARM64; ассет `mesa-freedreno` |
+| `DXVK` (`doitsujin/dxvk`) | DXVK | Direct3D 9/10/11 → Vulkan |
+| `dxvk-sarek` (`pythonlover02/DXVK-Sarek`) | DXVK | DXVK-Sarek для Vulkan 1.1/1.2; ассет `sarek` |
+
+Proton-сборки `.wcp` из GameNative/Winlator не содержат X11-драйвер
+(`winex11.drv`), поэтому под Termux:X11 работают без окна, а сборки Kron4ek —
+glibc, поэтому на Bionic падают с `dlopen(ntdll.so)`. В встроенный каталог они
+не входят. Экспериментально установить их можно только явным запросом
+`owner/repo`, например `tdeck hub install <owner>/<repo> --kind runner`.
 
 Источник задаётся именем из каталога, строкой `owner/repo` или прямой ссылкой
 на архив. Для `owner/repo` по умолчанию берётся последний релиз через GitHub
@@ -216,17 +221,16 @@ API, но релиз можно закрепить: `tdeck hub versions <id_or_r
 `(source build)`, когда подходящего бинарника в релизе нет (в частности, у
 сборок Box64 из исходников). Выбор ассета зависит от источника. Файлы только с
 контрольными суммами или исходниками отклоняются. Для Termux Desktop нужен
-ассет `arm64`/`aarch64`, Purple Turnip предпочитает
-ARM-сборки, `proton-wine` требует `arm64ec`, Hangover принимает Termux-сборку
-`bionic`, Box64 требует `aarch64`/`arm64`, Kron4ek требует `amd64` с
-предпочтением `amd64-wow64`, DXVK-Sarek требует `sarek`. Официальный DXVK
-берётся из своего `.tar.gz` с DLL x64/x32.
+ассет `arm64`/`aarch64`, Purple Turnip предпочитает ARM-сборки, Hangover
+принимает Termux-сборку `bionic` с ассетом `hangover`, Box64 требует
+`aarch64`/`arm64` с ассетом `termux_arm64`, DXVK-Sarek требует `sarek`.
+Официальный DXVK берётся из своего `.tar.gz` с DLL x64/x32.
 
 `tdeck hub install <id_or_repo> [--kind driver|runner|dxvk] [--version <tag>]
 [--asset <name>]` без флагов по-прежнему ставит последний релиз; `--version`
 берёт конкретный тег, а `--asset` — точное имя ассета из этого релиза.
 Установленный каталог получает тег: строчное имя источника плюс тег, например
-`runners/wine-builds-11.23`, `drivers/purple-turnip-v26.1.0` или
+`runners/hangover-termux-11.23`, `drivers/purple-turnip-v26.1.0` или
 `dxvk/dxvk-2.5.3`. Так несколько версий одного раннера, драйвера или DXVK живут
 рядом. Box64 остаётся в `runners/box64-<tag>/bin/box64`.
 
@@ -256,9 +260,9 @@ stderr, а отдельный монитор каждые 150 мс читает 
 [[sources]]
 name = "turnip-main"
 kind = "driver"
-repo = "K11MCH1/AdrenoToolsDrivers"
+repo = "MrPurple666/purple-turnip"
 asset = "turnip"
-description = "Turnip Vulkan driver for Adreno"
+description = "Purple Turnip Vulkan driver for Adreno"
 
 [[sources]]
 name = "dxvk-latest"
@@ -319,7 +323,14 @@ Remote Hub и Edit. Тема: глубокая тактическая подло
 Видимые действия: `Launch Desktop` (`explorer /desktop=TermuxDeck,<resolution>`),
 `File Manager`, `WineCfg`, `Regedit`, `Kill Prefix`
 (`wineserver -k` в пределах `WINEPREFIX`), `+ New Container`, клонирование и
-удаление. `File Manager` сначала запускает `winefile`, а после неудачного выхода
+красная кнопка `Delete Container`. Первый клик взводит её в
+`Confirm Delete '<name>'`, второй удаляет контейнер, а `Cancel` или `Esc`
+отменяет. Игры, которые использовали контейнер, переводятся в контейнер
+`default`, их профили сохраняются. В коде
+`tdeck_core::containers::delete_container(paths, name, force, games)` удаляет
+каталог; при `force == false` сначала отвязывает игры к `default`, при
+`force == true` не трогает профили игр. `File Manager` сначала запускает
+`winefile`, а после неудачного выхода
 повторяет тот же план с `explorer.exe`. Под кнопками действий есть короткая
 строка статуса, а stdout/stderr и ошибки запуска идут в Avionics Telemetry →
 `LIVE LOG`.
@@ -328,7 +339,8 @@ Remote Hub и Edit. Тема: глубокая тактическая подло
 системного `PATH`) и список `X11 Client` (`Auto`, `termux-x11-extra`,
 `termux-x11`); выбор сохраняется вместе с параметрами контейнера. В списке
 `Runner` установленные версии подписаны архитектурой и подсказкой Box64,
-например `wine-builds-11.23 [x86_64 -> box64]`, но сохраняется сырое имя
+например `hangover-termux-11.23 [aarch64]` (импортированный x86_64-раннер
+показывает `[x86_64 -> box64]`), но сохраняется сырое имя
 раннера. Выпадающие списки драйверов в кокпите показывают полные
 версионированные имена, например `purple-turnip-v26.1.0`. `Launch Desktop`,
 `File Manager`, `WineCfg` и `Regedit` берут текущие несохранённые значения
@@ -496,7 +508,7 @@ WINEDEBUG = "-all"
 | `tdeck hub list` | печатает все источники Remote Hub |
 | `tdeck hub versions <id_or_repo>` | печатает до 15 тегов релизов, дату публикации, подходящие ассеты и `(source build)`, если подходящего бинарника нет |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | скачивает и устанавливает источник; без флагов берёт последний релиз, `--version` закрепляет тег, `--asset` выбирает точное имя ассета, а `--kind` нужен для прямого URL и источника вне каталога |
-| `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, пути инструментов и `/dev/shm` |
+| `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, оба X11-клиента, пути инструментов, статус `x11-repo`/`tur-repo`, строки `hint` и `no-pkg`, когда Wine или Box64 нет, и `/dev/shm` |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
 `--root` глобальный и работает с любой подкомандой. `--tui` и `--gui`
@@ -533,12 +545,14 @@ TUI доступен всегда. В живой сессии Wayland или X11
 | `n` | новый контейнер (Library или Containers) |
 | `t` | Tweaks / Mod Menu для выбранной игры (Library) или значений контейнера (Containers) |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
+| `Delete` / `Backspace` | удалить выбранный контейнер (Containers); запрос `delete '<name>'? y = yes, n/Esc = cancel`, `y` удаляет и переводит игры в `default`, `n`/`Esc` отменяет |
 | `/` | форма своего источника (Remote Hub) |
 | `q` / `Esc` | выход; `Esc` также закрывает выбор версии Remote Hub |
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
-ввод редактируют значение. В форме нового контейнера есть выбор Driver и
+ввод редактируют значение. Вне запроса удаления `x` по-прежнему переключает
+DXVK в Containers. В форме нового контейнера есть выбор Driver и
 Runner; `←` / `→` переключает активное поле выбора. В редакторе Tweaks
 `Up` / `Down` / `Tab` переводят между строками, `PageUp` / `PageDown`
 прокручивают, `Enter` сохраняет, `Esc` отменяет. Длинные пути префиксов в
@@ -590,6 +604,14 @@ TermuxDeck ищет живой сокет дисплея в `$XDG_RUNTIME_DIR`, 
   `wineboot -u`. После выхода основного процесса TermuxDeck ждёт
   `wineserver -w` до 60 секунд, затем выполняет `wineserver -k` и
   останавливает только тот X-сервер, который запустил сам TermuxDeck.
+
+Фоновые задачи GUI и TUI защищены `tdeck_core::TaskLock`: воркер держит guard
+всё время работы, а `Drop` снимает флаг занятости даже при панике или
+отключении фронтенда, поэтому `a background task is already running` не
+залипает. После `Kill Prefix` или `KILL ALL WINE` ожидание `wineserver -w`
+завершается, как только в префиксе не остаётся процессов, а не блокирует 60
+секунд. Снос X11 логируется строкой `stopping the X11 session` и всегда
+выполняется после сессии рабочего стола или утилиты.
 
 Клиент X11 задаётся флагом `--x11-backend`, затем сохранённым значением:
 `x11_backend` профиля игры или `default_x11_backend` контейнера в
@@ -649,7 +671,7 @@ Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json
   Если его нет, TermuxDeck детерминированно берёт первый подходящий
   установленный каталог в `runners/`, а не жёстко заданное имя. Если не найдено
   ничего, запуск завершается понятной ошибкой с подсказкой скачать раннер из
-  Remote Hub, например `tdeck hub install proton-wine`.
+  Remote Hub, например `tdeck hub install hangover-termux`.
 * `--runner proton` (или `system-proton`) — ищет launcher `proton` в `PATH` и
   берёт его Wine из `files/bin` или `dist/bin`.
 * любое другое имя — каталог `runners/<name>/`. TermuxDeck ищет `bin/wine`,
@@ -663,7 +685,7 @@ Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json
 DXVK. Значения по умолчанию: драйвер `system`, раннер `wine`, DXVK выключен,
 разрешение `1280x720`.
 
-Импорт Proton-Wine/ARM64EC сохраняет всё дерево (`bin/`,
+Импортированное дерево раннера сохраняет полную раскладку (`bin/`,
 `lib/wine/aarch64-windows/`, `lib/wine/i386-windows/`, `share/wine/` и файлы
 FEX), а при запуске выставляет `WINEDLLPATH` и добавляет каталоги `lib`/`lib64`
 раннера в начало `LD_LIBRARY_PATH`, не теряя пути драйвера.
@@ -679,9 +701,8 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 установленный `$PREFIX/bin/box64` автоматически регистрируется как
 `runners/box64-system/bin/box64`.
 Когда Box64 нужен, через него запускаются оба бинарника: `box64 wine ...` и
-`box64 wineserver -k`. Native aarch64 Wine (например, Hangover и arm64ec
-proton-wine) запускается напрямую и не оборачивается в Box64, даже если тот
-установлен.
+`box64 wineserver -k`. Native aarch64 Wine (например, Hangover) запускается
+напрямую и не оборачивается в Box64, даже если тот установлен.
 
 `KILL ALL WINE` и `Kill Prefix` гасят Wine через собственный `wineserver`
 контейнерного раннера — под `box64`, если раннер x86_64, — а затем добивают
@@ -717,7 +738,7 @@ proton-wine) запускается напрямую и не оборачива�
 самодостаточное окружение вместо окружения хоста. `BOX64_PATH` указывает на
 каталог `bin` с Wine, а `BOX64_LD_LIBRARY_PATH` ставит `lib/wine/x86_64-unix`
 и `lib/wine/i386-unix` раннера перед его `lib`/`lib64`. Без этих unix-каталогов
-Kron4ek/Wine-Builds под Box64 падает с `could not load ntdll.so`. Выставлен
+x86_64-сборка Wine под Box64 падает с `could not load ntdll.so`. Выставлен
 `BOX64_MMAP32=1`, остальные значения `BOX64_*` по умолчанию не засоряют лог
 отладочным выводом. Сессия получает `TMPDIR` и `XDG_RUNTIME_DIR` в
 `$PREFIX/tmp`, `DISPLAY` обнаруженной сессии (`:0` в headless) и
@@ -768,7 +789,7 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
 ~/.local/share/termux-deck/
 ├── drivers/<name>/lib/*.so + icd.json
 ├── runners/<name>/            # Wine, Proton-GE, Box64, FEX-Emu
-├── dxvk/<name>/x64/ + x32/    # DXVK / VKD3D-Proton DLLs
+├── dxvk/<name>/x64/ + x32/    # DXVK / VKD3D DLLs
 ├── containers/<name>/         # a full WINEPREFIX
 ├── games/<id>.toml            # one profile per game
 ├── cache/                     # downloads and extracted archives
@@ -826,7 +847,7 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
   доступные. Для `wine`/`system` TermuxDeck берёт системный `wine` из `PATH`,
   затем первый подходящий установленный каталог в `runners/`; если нет ни того,
   ни другого, запуск падает до старта с подсказкой установить раннер из Remote
-  Hub, например `tdeck hub install proton-wine`. Отсутствующий именованный
+  Hub, например `tdeck hub install hangover-termux`. Отсутствующий именованный
   раннер завершает запуск ошибкой.
 * **`tdeck container kill <name>` не трогает другие контейнеры** — он выполняет
   `wineserver -k` только в пределах `WINEPREFIX` этого контейнера.

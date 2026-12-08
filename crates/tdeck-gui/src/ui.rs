@@ -479,7 +479,7 @@ fn draw_hub_modal(ui: &Ui, state: &mut GuiState) {
     let mut version_index = state.hub_version_index;
     let hub_status = state.hub_status.clone();
     let hub_error = state.hub_error.clone();
-    let task_busy = state.task_busy;
+    let task_busy = state.task_busy();
     let task_label = state.task_label.clone();
     let download_progress = state.download_progress.clone();
 

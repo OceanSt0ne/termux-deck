@@ -134,39 +134,22 @@ pub fn hub_path(paths: &DeckPaths) -> PathBuf {
 }
 
 /// Catalogue shipped with TermuxDeck (aarch64 Android focus).
+///
+/// Only native Bionic/Termux runners and drivers are shipped. Winlator /
+/// GameNative `.wcp` Proton builds and glibc Kron4ek builds are unsupported
+/// under Termux:X11 (no `winex11.drv` / glibc), so they are not builtins: they
+/// install only through an explicit `owner/repo` query.
 pub fn builtin_sources() -> Vec<HubSource> {
     vec![
         HubSource {
-            name: "Turnip".to_string(),
-            kind: HubKind::Driver,
-            repo: Some("K11MCH1/AdrenoToolsDrivers".to_string()),
-            url: None,
-            asset: None,
-            description: Some("Turnip / Mesa Vulkan driver for Adreno GPUs".to_string()),
-        },
-        HubSource {
-            name: "DXVK".to_string(),
-            kind: HubKind::Dxvk,
-            repo: Some("doitsujin/dxvk".to_string()),
-            url: None,
-            asset: None,
-            description: Some("Direct3D 9/10/11 to Vulkan translation".to_string()),
-        },
-        HubSource {
-            name: "VKD3D-Proton".to_string(),
-            kind: HubKind::Dxvk,
-            repo: Some("HansKristian-Work/vkd3d-proton".to_string()),
-            url: None,
-            asset: None,
-            description: Some("Direct3D 12 to Vulkan translation".to_string()),
-        },
-        HubSource {
-            name: "Box64".to_string(),
+            name: "hangover-termux".to_string(),
             kind: HubKind::Runner,
-            repo: Some("ptitSeb/box64".to_string()),
+            repo: Some("alexvorxx/hangover-termux".to_string()),
             url: None,
-            asset: None,
-            description: Some("x86_64 emulator for ARM64".to_string()),
+            asset: Some("hangover".to_string()),
+            description: Some(
+                "Native Hangover Wine for Termux Bionic (no proot) — recommended".to_string(),
+            ),
         },
         HubSource {
             name: "box64-termux".to_string(),
@@ -174,15 +157,7 @@ pub fn builtin_sources() -> Vec<HubSource> {
             repo: Some("wirawira941/box64-termux".to_string()),
             url: None,
             asset: Some("termux_arm64".to_string()),
-            description: Some("Prebuilt box64 for Termux ARM64".to_string()),
-        },
-        HubSource {
-            name: "Wine-GE".to_string(),
-            kind: HubKind::Runner,
-            repo: Some("GloriousEggroll/wine-ge-custom".to_string()),
-            url: None,
-            asset: None,
-            description: Some("Wine-GE Proton build".to_string()),
+            description: Some("Prebuilt Box64 for Termux ARM64 — recommended".to_string()),
         },
         HubSource {
             name: "purple-turnip".to_string(),
@@ -201,28 +176,12 @@ pub fn builtin_sources() -> Vec<HubSource> {
             description: Some("Mesa Freedreno/Turnip builds for Termux ARM64".to_string()),
         },
         HubSource {
-            name: "proton-wine".to_string(),
-            kind: HubKind::Runner,
-            repo: Some("GameNative/proton-wine".to_string()),
+            name: "DXVK".to_string(),
+            kind: HubKind::Dxvk,
+            repo: Some("doitsujin/dxvk".to_string()),
             url: None,
-            asset: Some("arm64ec".to_string()),
-            description: Some("ARM64EC Proton/Wine builds".to_string()),
-        },
-        HubSource {
-            name: "hangover-termux".to_string(),
-            kind: HubKind::Runner,
-            repo: Some("alexvorxx/hangover-termux".to_string()),
-            url: None,
-            asset: Some("hangover".to_string()),
-            description: Some("Native Hangover Wine for Termux Bionic (no proot)".to_string()),
-        },
-        HubSource {
-            name: "wine-builds".to_string(),
-            kind: HubKind::Runner,
-            repo: Some("Kron4ek/Wine-Builds".to_string()),
-            url: None,
-            asset: Some("amd64".to_string()),
-            description: Some("Wine Staging/Proton amd64 builds for Box64".to_string()),
+            asset: None,
+            description: Some("Direct3D 9/10/11 to Vulkan translation".to_string()),
         },
         HubSource {
             name: "dxvk-sarek".to_string(),
@@ -2359,34 +2318,37 @@ mod tests {
         for kind in [HubKind::Driver, HubKind::Runner, HubKind::Dxvk] {
             assert!(sources.iter().any(|source| source.kind == kind));
         }
-        assert!(sources.iter().any(|source| source
-            .repo
-            .as_deref()
-            .map(|repo| repo.contains("AdrenoToolsDrivers"))
-            .unwrap_or(false)));
     }
 
     #[test]
-    fn builtins_include_requested_sources() {
+    fn builtins_ship_only_bionic_termux_sources() {
         let sources = builtin_sources();
-        for repo in [
+        assert_eq!(sources.len(), 6);
+        for (index, repo) in [
+            "alexvorxx/hangover-termux",
+            "wirawira941/box64-termux",
             "MrPurple666/purple-turnip",
             "sabamdarif/termux-desktop",
-            "GameNative/proton-wine",
-            "alexvorxx/hangover-termux",
-            "Kron4ek/Wine-Builds",
-            "pythonlover02/DXVK-Sarek",
             "doitsujin/dxvk",
-            "ptitSeb/box64",
-            "wirawira941/box64-termux",
-        ] {
+            "pythonlover02/DXVK-Sarek",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                sources[index].repo.as_deref(),
+                Some(*repo),
+                "unexpected builtin at position {index}"
+            );
+        }
+        for repo in ["GameNative/proton-wine", "Kron4ek/Wine-Builds"] {
             assert!(
-                sources.iter().any(|source| source
+                !sources.iter().any(|source| source
                     .repo
                     .as_deref()
                     .map(|value| value.eq_ignore_ascii_case(repo))
                     .unwrap_or(false)),
-                "missing builtin {repo}"
+                "unsupported builtin {repo} must not ship"
             );
         }
     }

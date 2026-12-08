@@ -56,7 +56,7 @@ fn combo_str(ui: &Ui, label: &str, options: &[&str], current: &mut String) -> bo
 /// One-line busy indicator plus the last status message.
 fn draw_task_status(ui: &Ui, state: &GuiState) {
     ui.separator();
-    if state.task_busy {
+    if state.task_busy() {
         let label = if state.task_label.is_empty() {
             "busy".to_string()
         } else {

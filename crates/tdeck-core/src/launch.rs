@@ -308,6 +308,10 @@ pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
 /// How long [`wait_for_wineserver`] waits before killing `wineserver -w`.
 pub const WINESERVER_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Marker set on the `wineserver -w` waiter so it is not mistaken for a real
+/// Wine process when polling the prefix.
+const WINESERVER_WAIT_MARKER: &str = "TERMUXDECK_WINESERVER_WAIT";
+
 /// Build the `wineserver -w` argument list for a plan.
 ///
 /// Mirrors [`shutdown_wineserver`]: a Box64/FEX wrapper stays in front
@@ -349,6 +353,7 @@ pub fn wait_for_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
         .current_dir(&plan.cwd)
         .env_clear()
         .envs(&plan.env)
+        .env(WINESERVER_WAIT_MARKER, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -360,7 +365,9 @@ pub fn wait_for_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
         }
     };
 
+    let prefix = plan.env.get("WINEPREFIX").map(PathBuf::from);
     let start = Instant::now();
+    let mut empty_polls = 0u32;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -373,6 +380,31 @@ pub fn wait_for_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
                 return;
             }
         }
+
+        // After a Kill Prefix the wineserver can keep waiting even though no
+        // Wine process is left. Two empty polls are enough to stop instead of
+        // blocking the launcher for the full timeout. The waiter itself holds
+        // WINEPREFIX, so exclude the marker-carrying processes we spawned.
+        if let Some(prefix) = &prefix {
+            let live = crate::telemetry::prefix_process_ids(prefix)
+                .into_iter()
+                .filter(|pid| {
+                    !crate::telemetry::process_environ_has(*pid, WINESERVER_WAIT_MARKER)
+                })
+                .count();
+            if live == 0 {
+                empty_polls += 1;
+            } else {
+                empty_polls = 0;
+            }
+            if empty_polls >= 2 {
+                let _ = child.kill();
+                let _ = child.wait();
+                log("no Wine processes left; stopping the wineserver wait");
+                return;
+            }
+        }
+
         if start.elapsed() >= WINESERVER_WAIT_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
@@ -382,8 +414,25 @@ pub fn wait_for_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
             ));
             return;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Log the display/runtime wiring of a built plan without leaking secrets.
+pub(crate) fn log_session_env(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
+    let value = |key: &str| plan.env.get(key).map(String::as_str).unwrap_or("unset");
+    let preload = if plan.env.contains_key("LD_PRELOAD") {
+        "set"
+    } else {
+        "unset"
+    };
+    log(&format!(
+        "session env: DISPLAY={} XDG_RUNTIME_DIR={} TMPDIR={} LD_PRELOAD={}",
+        value("DISPLAY"),
+        value("XDG_RUNTIME_DIR"),
+        value("TMPDIR"),
+        preload
+    ));
 }
 
 /// Kill the wineserver of this prefix after the game exits. Best effort.
@@ -560,6 +609,7 @@ pub fn launch_game_with_x11_backend(
         }
     ));
     log(&format!("exec: {}", plan.describe()));
+    log_session_env(&plan, log);
 
     initialize_prefix(&plan, log);
     let result = execute(&plan, log);
@@ -901,6 +951,51 @@ mod tests {
     #[test]
     fn wineserver_wait_timeout_is_bounded() {
         assert_eq!(WINESERVER_WAIT_TIMEOUT.as_secs(), 60);
+    }
+
+    #[test]
+    fn wait_for_wineserver_stops_when_only_the_waiter_holds_the_prefix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let script = tmp.path().join("wineserver");
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "WINEPREFIX".to_string(),
+            prefix.to_string_lossy().to_string(),
+        );
+        let plan = LaunchPlan {
+            program: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+            env,
+            cwd: tmp.path().to_path_buf(),
+            mode: SessionMode::HeadlessTermux,
+            display: Some(":0".to_string()),
+            virtual_desktop: true,
+            wineserver: Some(script),
+            wineserver_wrapper: None,
+        };
+
+        let mut lines = Vec::new();
+        let start = Instant::now();
+        wait_for_wineserver(&plan, &mut |line| lines.push(line.to_string()));
+        let elapsed = start.elapsed();
+        println!("wait_for_wineserver returned after {elapsed:?}");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "waiter held the prefix for {elapsed:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("no Wine processes left; stopping the wineserver wait")));
     }
 
     #[test]

@@ -354,7 +354,7 @@ impl X11Session {
             "the Wayland session has no usable X11 display, and Wine requires X11. \
              Install Xwayland or termux-x11 (for example: pkg install xwayland \
              termux-x11-nightly), and/or install a Remote Hub runner \
-             (tdeck hub install proton-wine)."
+             (tdeck hub install hangover-termux)."
                 .to_string(),
         ))
     }
@@ -375,7 +375,7 @@ impl X11Session {
 
     fn terminate(&mut self, log: &mut dyn FnMut(&str)) {
         if let Some(mut child) = self.child.take() {
-            log(&format!("stopping {}", self.label));
+            log(&format!("stopping {} on {}", self.label, self.display));
             let _ = child.kill();
             let _ = child.wait();
         }

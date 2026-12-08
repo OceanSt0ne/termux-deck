@@ -20,6 +20,7 @@ pub mod models;
 pub mod paths;
 pub mod runners;
 pub mod session;
+pub mod task;
 pub mod telemetry;
 pub mod tweaks;
 pub mod util;
@@ -33,8 +34,8 @@ pub use container_runner::{
     ContainerTool, WineKillSummary,
 };
 pub use containers::{
-    set_container_defaults, set_container_env, set_container_runner, set_container_tweaks,
-    ContainerDefaults,
+    delete_container, set_container_defaults, set_container_env, set_container_runner,
+    set_container_tweaks, ContainerDefaults,
 };
 pub use discover::{
     auto_discover, auto_discover_in, import_path, ComponentKind, DiscoverReport, Discovered,
@@ -53,6 +54,7 @@ pub use models::{
 pub use paths::DeckPaths;
 pub use runners::{detect_binary_arch, scan_runner_info, BinaryArch, RunnerInfo};
 pub use session::{SessionInfo, SessionMode};
+pub use task::{TaskLock, TaskLockGuard};
 pub use telemetry::{collect as collect_telemetry, TelemetrySnapshot};
 pub use tweaks::{
     Box64Tweaks, DllOverride, GraphicsTweaks, PerfPreset, ServicesMode, Tweaks, WineTweaks,

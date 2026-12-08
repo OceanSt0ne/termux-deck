@@ -4,11 +4,13 @@
 //! gets the on-disk layout and the default Wine container without requiring an
 //! explicit `tdeck init`.
 
+use std::path::{Path, PathBuf};
+
 use crate::containers::{create_container, META_FILE};
 use crate::error::Result;
 use crate::models::WineArch;
-use crate::paths::DeckPaths;
-use crate::runners::adopt_system_box64;
+use crate::paths::{prefix_dir, DeckPaths};
+use crate::runners::{adopt_system_box64, which};
 
 /// What [`auto_bootstrap`] actually created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,84 @@ pub fn auto_bootstrap(paths: &DeckPaths) -> Result<BootstrapReport> {
         created_root,
         created_container,
     })
+}
+
+/// Host-level availability of the Bionic/Termux runner pieces.
+///
+/// Detected from the apt repositories and `$PATH`, never from a running prefix,
+/// so it can answer before anything is launched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemRunnerStatus {
+    pub x11_repo: bool,
+    pub tur_repo: bool,
+    pub wine: bool,
+    pub wineserver: bool,
+    pub box64: bool,
+}
+
+impl SystemRunnerStatus {
+    /// System Wine and Box64 are both runnable.
+    pub fn ready(&self) -> bool {
+        self.wine && self.wineserver && self.box64
+    }
+
+    /// Termux command line that installs what is missing, or `None` when ready.
+    ///
+    /// e.g. `pkg install x11-repo tur-repo && pkg install wine-stable box64`
+    pub fn install_hint(&self) -> Option<String> {
+        if self.ready() {
+            return None;
+        }
+
+        let mut parts = Vec::new();
+        let mut repos = Vec::new();
+        if !self.x11_repo {
+            repos.push("x11-repo");
+        }
+        if !self.tur_repo {
+            repos.push("tur-repo");
+        }
+        if !repos.is_empty() {
+            parts.push(format!("pkg install {}", repos.join(" ")));
+        }
+
+        let mut packages = Vec::new();
+        if !self.wine || !self.wineserver {
+            packages.push("wine-stable");
+        }
+        if !self.box64 {
+            packages.push("box64");
+        }
+        if !packages.is_empty() {
+            parts.push(format!("pkg install {}", packages.join(" ")));
+        }
+
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" && "))
+        }
+    }
+}
+
+/// Detect the system Wine/Box64 pieces in the live Termux prefix.
+pub fn system_runner_status() -> SystemRunnerStatus {
+    system_runner_status_in(&prefix_dir(), &|program| which(program))
+}
+
+/// Testable [`system_runner_status`]: an explicit prefix and executable lookup.
+pub fn system_runner_status_in(
+    prefix: &Path,
+    lookup: &dyn Fn(&str) -> Option<PathBuf>,
+) -> SystemRunnerStatus {
+    let sources = prefix.join("etc/apt/sources.list.d");
+    SystemRunnerStatus {
+        x11_repo: sources.join("x11.list").is_file(),
+        tur_repo: sources.join("tur.list").is_file(),
+        wine: lookup("wine").is_some(),
+        wineserver: lookup("wineserver").is_some(),
+        box64: lookup("box64").is_some(),
+    }
 }
 
 #[cfg(test)]
@@ -85,5 +165,72 @@ mod tests {
         let report = auto_bootstrap(&paths).unwrap();
         assert!(!report.created_root);
         assert!(report.created_container);
+    }
+
+    #[test]
+    fn system_runner_status_reports_repos_and_missing_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let sources = prefix.join("etc/apt/sources.list.d");
+        std::fs::create_dir_all(&sources).unwrap();
+        std::fs::write(sources.join("x11.list"), b"deb ...\n").unwrap();
+
+        let lookup = |name: &str| match name {
+            "wine" => Some(PathBuf::from("/usr/bin/wine")),
+            "box64" => Some(PathBuf::from("/usr/bin/box64")),
+            _ => None,
+        };
+        let status = system_runner_status_in(prefix, &lookup);
+        assert!(status.x11_repo);
+        assert!(!status.tur_repo);
+        assert!(status.wine);
+        assert!(!status.wineserver);
+        assert!(status.box64);
+        assert!(!status.ready());
+
+        let hint = status.install_hint().expect("missing pieces need a hint");
+        assert!(hint.contains("tur-repo"));
+        assert!(!hint.contains("x11-repo"));
+        assert!(hint.contains("wine-stable"));
+        assert!(!hint.contains("box64"));
+    }
+
+    #[test]
+    fn system_runner_status_ready_has_no_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let sources = prefix.join("etc/apt/sources.list.d");
+        std::fs::create_dir_all(&sources).unwrap();
+        std::fs::write(sources.join("x11.list"), b"").unwrap();
+        std::fs::write(sources.join("tur.list"), b"").unwrap();
+
+        let lookup = |name: &str| match name {
+            "wine" | "wineserver" | "box64" => Some(PathBuf::from(format!("/usr/bin/{name}"))),
+            _ => None,
+        };
+        let status = system_runner_status_in(prefix, &lookup);
+        assert_eq!(
+            status,
+            SystemRunnerStatus {
+                x11_repo: true,
+                tur_repo: true,
+                wine: true,
+                wineserver: true,
+                box64: true,
+            }
+        );
+        assert!(status.ready());
+        assert_eq!(status.install_hint(), None);
+    }
+
+    #[test]
+    fn system_runner_status_empty_prefix_lists_the_full_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = system_runner_status_in(tmp.path(), &|_| None);
+        assert!(!status.ready());
+        assert_eq!(
+            status.install_hint().as_deref(),
+            Some("pkg install x11-repo tur-repo && pkg install wine-stable box64")
+        );
     }
 }

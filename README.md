@@ -103,8 +103,13 @@ package. Both binaries live in `$PREFIX/bin` as
 `x11 standard` and `x11 extra`, with `found: <path>` or `not found`.
 
 Box64 or FEX-Emu are optional CPU translators. Box64 is required only for
-x86/x86_64 Wine builds; install it from Remote Hub or put a build under
-`runners/` (see [Runners](#runners)).
+x86/x86_64 Wine builds. Recommended order: system Termux Wine and Box64 first
+(`pkg install x11-repo tur-repo && pkg install wine-stable box64`), then native
+Hangover/box64-termux from the Hub
+(`tdeck hub install hangover-termux && tdeck hub install box64-termux`), or put a
+build under `runners/` (see [Runners](#runners)). `tdeck doctor` prints
+`x11-repo` and `tur-repo` status plus those same `hint` and `no-pkg` lines when
+Wine or Box64 is missing.
 
 Tweaks and the cockpit need no new packages. Telemetry is best effort: it reads
 `/proc` and `/sys` without root, and some kernels omit parts of it.
@@ -168,31 +173,32 @@ root. Entry points: TUI `i`; cockpit Flight Deck **Import / Scan**.
 ## Remote Hub
 
 The Remote Hub reads a catalogue from `hub.toml` in the data root; when the file
-is absent it uses the built-in catalogue. Built-in sources:
+is absent it uses the built-in catalogue. The built-in catalogue ships only
+native Bionic/Termux-compatible sources, in this order:
 
 | Source | Kind | What it brings |
 |---|---|---|
-| `K11MCH1/AdrenoToolsDrivers` | driver | Turnip / Mesa Vulkan driver for Adreno |
-| `MrPurple666/purple-turnip` | driver | Purple Turnip; AdrenoTools `meta.json` + `vulkan.*.so`, `.zip`, `.adpkg` and `.tar.*` |
-| `sabamdarif/termux-desktop` | driver | Mesa Freedreno/Turnip `mesa-freedreno`/`turnip` assets for `arm64`/`aarch64` |
-| `doitsujin/dxvk` | DXVK | Direct3D 9/10/11 to Vulkan |
-| `pythonlover02/DXVK-Sarek` | DXVK | DXVK-Sarek for Vulkan 1.1/1.2 |
-| `HansKristian-Work/vkd3d-proton` | DXVK | Direct3D 12 to Vulkan |
-| `ptitSeb/box64` | runner | x86_64 emulator for ARM64; source build when the release has no binary |
-| `wirawira941/box64-termux` | runner | prebuilt box64 for Termux ARM64 |
-| `GameNative/proton-wine` | runner | ARM64EC Proton/Wine; `.wcp`, `.wcp.xz` and `.tar.xz` into `runners/` |
-| `alexvorxx/hangover-termux` | runner | native Hangover Wine for Termux Bionic, no proot |
-| `Kron4ek/Wine-Builds` | runner | Wine Staging/Proton `amd64`/`amd64-wow64` for Box64 |
-| `GloriousEggroll/wine-ge-custom` | runner | Wine-GE Proton build |
+| `hangover-termux` (`alexvorxx/hangover-termux`) | runner | native Hangover Wine for Termux Bionic, no proot — recommended; asset `hangover` |
+| `box64-termux` (`wirawira941/box64-termux`) | runner | prebuilt Box64 for Termux ARM64 — recommended; asset `termux_arm64` |
+| `purple-turnip` (`MrPurple666/purple-turnip`) | driver | Purple Turnip Vulkan driver for Adreno; asset `turnip` |
+| `termux-desktop-turnip` (`sabamdarif/termux-desktop`) | driver | Mesa Freedreno/Turnip for Termux ARM64; asset `mesa-freedreno` |
+| `DXVK` (`doitsujin/dxvk`) | DXVK | Direct3D 9/10/11 to Vulkan |
+| `dxvk-sarek` (`pythonlover02/DXVK-Sarek`) | DXVK | DXVK-Sarek for Vulkan 1.1/1.2; asset `sarek` |
+
+GameNative/Winlator `.wcp` Proton builds lack the X11 driver (`winex11.drv`), so
+they run headless under Termux:X11, and Kron4ek builds are glibc, so they fail
+with `dlopen(ntdll.so)` on Bionic. Neither is a builtin. They can still be
+installed only through an explicit `owner/repo` query as an experimental path,
+for example `tdeck hub install <owner>/<repo> --kind runner`.
 
 ```toml
 # ~/.local/share/termux-deck/hub.toml
 [[sources]]
 name = "turnip-main"
 kind = "driver"
-repo = "K11MCH1/AdrenoToolsDrivers"
+repo = "MrPurple666/purple-turnip"
 asset = "turnip"
-description = "Turnip Vulkan driver for Adreno"
+description = "Purple Turnip Vulkan driver for Adreno"
 
 [[sources]]
 name = "dxvk-latest"
@@ -213,17 +219,17 @@ tags, the publication date when available, suitable asset names, and
 `--version <tag>` pins a release and `--asset <name>` selects an exact asset.
 Checksum and source-only files are rejected. Termux Desktop
 requires an `arm64`/`aarch64` asset, Purple Turnip prefers ARM builds,
-`proton-wine` requires `arm64ec`, Hangover accepts the Termux `bionic` build,
-Box64 requires `aarch64`/`arm64`, Kron4ek requires `amd64` and prefers
-`amd64-wow64`, DXVK-Sarek requires `sarek`, and official DXVK uses the
-`.tar.gz` x64/x32 DLLs. Downloads go through `curl`; `.adpkg`, `.deb`, `.wcp`,
+Hangover accepts the Termux `bionic` build with asset `hangover`, Box64 requires
+`aarch64`/`arm64` with asset `termux_arm64`, DXVK-Sarek requires `sarek`, and
+official DXVK uses the `.tar.gz` x64/x32 DLLs. Downloads go through `curl`;
+`.adpkg`, `.deb`, `.wcp`,
 `.wcp.xz`, `.tar.bz2` and plain `.tar` are recognised by extension or magic and
 extracted. `.deb` packages are unpacked with `ar x` followed by their
 `data.tar.*` payload. Progress does not parse curl's stderr: a monitor polls the
 partial file size and the `Content-Length` header every 150 ms, so percentage,
 transferred/total size and speed update smoothly. Installed folder names include the tag — the lowercased source name
 plus tag — so versions sit side by side, for example
-`runners/wine-builds-11.23`, `drivers/purple-turnip-v26.1.0` and
+`runners/hangover-termux-11.23`, `drivers/purple-turnip-v26.1.0` and
 `dxvk/dxvk-2.5.3`. Driver archives land under `drivers/<name>/lib/` with a
 generated `icd.json`; runner archives land under `runners/<name>/`.
 
@@ -285,7 +291,8 @@ preset. **LAUNCH DEFAULTS** adds a `Runner` dropdown sourced from `runners/` plu
 the system `PATH`, and an `X11 Client` combo with `Auto`, `termux-x11-extra` and
 `termux-x11`, saved with the rest of the container defaults. The `Runner`
 dropdown shows installed versions with architecture/Box64 hints such as
-`wine-builds-11.23 [x86_64 -> box64]`; the saved value remains the raw runner
+`hangover-termux-11.23 [aarch64]` (an imported x86_64 runner shows
+`[x86_64 -> box64]`); the saved value remains the raw runner
 name. Driver choices show full versioned names such as
 `purple-turnip-v26.1.0`. A short status line under the action buttons reports the
 last action.
@@ -293,9 +300,17 @@ last action.
 Visible actions are **Launch Desktop**
 (`explorer /desktop=TermuxDeck,<resolution>`), **File Manager**, **WineCfg**,
 **Regedit**, **Kill Prefix** (`wineserver -k` scoped by `WINEPREFIX`),
-**+ New Container**, clone and delete. These actions use the current unsaved UI
+**+ New Container**, clone and a red **Delete Container** button. The first
+**Delete Container** click arms it as `Confirm Delete '<name>'`; the second
+click deletes the container, while **Cancel** or `Esc` aborts. Games that used
+the container are moved to the `default` container and their profiles are
+saved. These actions use the current unsaved UI
 values for driver, runner, DXVK, resolution and X11 client, so you can try a
-combination without saving it. **File Manager** runs `winefile` first and, if
+combination without saving it. From code,
+`tdeck_core::containers::delete_container(paths, name, force, games)` deletes
+the directory; with `force == false` it detaches games to `default` first, with
+`force == true` it leaves game profiles untouched. **File Manager** runs
+`winefile` first and, if
 that command exits with a failure, retries the same launch plan with
 `explorer.exe`. Launch stdout, stderr and errors stream into Avionics Telemetry
 → `LIVE LOG`. Window glyphs are plain ASCII (`|`, `>`, `-`, `*`) so they render
@@ -451,7 +466,7 @@ WINEDEBUG = "-all"
 | `tdeck init [--sample]` | create the layout, `default` container and optional example |
 | `tdeck import-driver <name> <dir> [--force]` | copy a driver and generate `icd.json` |
 | `tdeck list` | print every profile with container, driver, DXVK and resolution |
-| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations and `/dev/shm` |
+| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, and `/dev/shm` |
 | `tdeck hub list` | print the built-in and `hub.toml` sources with id, kind and repository |
 | `tdeck hub versions <id_or_repo>` | print up to 15 release tags, dates and suitable assets; source-build releases are marked `(source build)` |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | download and install one Remote Hub source; latest by default, or pin a release tag or exact asset |
@@ -491,6 +506,7 @@ Terminal keys:
 | `c` / `C` | next / previous container (Library) |
 | `m` | open Remote Hub from the Library |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
+| `Delete` / `Backspace` | delete the selected container (Containers); prompts `delete '<name>'? y = yes, n/Esc = cancel`, `y` deletes and re-homes games to `default`, `n`/`Esc` cancels |
 | `n` | new container |
 | `t` | Tweaks / Mod Menu for the selected game (Library) or container defaults (Containers) |
 | `q` / `Esc` | quit; `Esc` closes the version picker first |
@@ -501,6 +517,7 @@ seconds after `Done`.
 
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
 between fields, `Enter` submits, and `Backspace` or typing edits the value.
+Outside the delete prompt, `x` still cycles DXVK in Containers.
 The New Container form has Driver and Runner choices; `←` / `→` cycles the
 active choice field. In the Tweaks editor, `Up` / `Down` / `Tab` moves rows,
 `PageUp` / `PageDown` scrolls, `Enter` saves and `Esc` cancels. Container rows
@@ -551,6 +568,14 @@ TermuxDeck probes for a live display socket in `$XDG_RUNTIME_DIR`, then in
   before the real launch. After the main process exits TermuxDeck waits up to
   60 seconds for `wineserver -w`, then runs `wineserver -k` and stops only the
   X server it started.
+
+GUI and TUI background work is guarded by `tdeck_core::TaskLock`: a worker holds
+a guard for its whole lifetime and a `Drop` guard clears the busy flag even if
+the worker panics or the frontend disconnects, so `a background task is already
+running` cannot stick. After `Kill Prefix` or `KILL ALL WINE`, the `wineserver -w`
+wait exits as soon as no prefix process remains instead of blocking for the 60 s
+cap. X11 teardown is logged as `stopping the X11 session` and always runs after
+a desktop or tool session.
 
 Client detection checks `$PREFIX/bin/termux-x11-extra` and
 `$PREFIX/bin/termux-x11`. `X11Backend` is `Auto` by default and prefers
@@ -613,7 +638,7 @@ under `runners/`. The `runner` field selects the Wine invocation:
   Wine is absent, TermuxDeck selects the first valid installed directory under
   `runners/` deterministically, not a hard-coded name. With no installed runner
   it returns a clear error that points at Remote Hub, for example
-  `tdeck hub install proton-wine`.
+  `tdeck hub install hangover-termux`.
 * `proton` or `system-proton` — the `proton` launcher on `PATH`; TermuxDeck uses
   its `files/bin` or `dist/bin` Wine.
 * any other name — a directory under `runners/<name>/`. TermuxDeck looks for
@@ -628,13 +653,13 @@ override the defaults are driver `system`, runner `wine`, DXVK off, resolution
 `1280x720` and X11 client `auto`.
 
 Installed directories keep the release tag, so multiple versions of the same
-runner, driver or DXVK build sit side by side: `runners/wine-builds-11.23`,
+runner, driver or DXVK build sit side by side: `runners/hangover-termux-11.23`,
 `drivers/purple-turnip-v26.1.0` and `dxvk/dxvk-2.5.3`. Select the version you
 want by that directory name. Box64 stays `runners/box64-<tag>/bin/box64`.
-Proton-Wine/ARM64EC imports keep the complete extracted tree (`bin/`, `lib/wine/aarch64-windows/`,
-`lib/wine/i386-windows/`, `share/wine/` and bundled FEX files); launch exports
-`WINEDLLPATH` and prepends the runner's `lib`/`lib64` directories to
-`LD_LIBRARY_PATH` without dropping driver paths.
+Imported runner trees keep the complete extracted layout (`bin/`,
+`lib/wine/aarch64-windows/`, `lib/wine/i386-windows/`, `share/wine/` and any
+bundled FEX files); launch exports `WINEDLLPATH` and prepends the runner's
+`lib`/`lib64` directories to `LD_LIBRARY_PATH` without dropping driver paths.
 
 TermuxDeck reads the ELF `e_machine` of `wine` and `wineserver`: `0x3E` is
 x86_64, `0x03` is x86 and `0xB7` is aarch64. If either binary is x86 or
@@ -650,8 +675,7 @@ The launch log adds the system package hint
 
 When Box64 is required, both Wine and `wineserver` run through it:
 `box64 wine ...` and `box64 wineserver -k`. Native aarch64 Wine, for example
-Hangover or arm64ec proton-wine, runs directly with no Box64 wrapper even when
-Box64 is installed.
+Hangover, runs directly with no Box64 wrapper even when Box64 is installed.
 
 `KILL ALL WINE` and `Kill Prefix` shut Wine down through the container runner's
 own `wineserver` — wrapped in `box64` when the runner is x86_64 — then SIGKILL
@@ -668,7 +692,7 @@ container's `system32` and `syswow64`, records exactly which files it owns in
 `.tdeck-dxvk.toml` at the prefix root, and adds
 `WINEDLLOVERRIDES=d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b`. Switching
 builds replaces only TermuxDeck-owned DLLs; unselecting DXVK leaves the prefix
-alone. VKD3D-Proton releases use the same layout.
+alone. VKD3D builds use the same layout.
 
 ## Environment
 
@@ -687,7 +711,7 @@ The runtime follows the scheme mobox and xow64-wine use: Wine and Box64 get a
 self-contained environment instead of the host's. `BOX64_PATH` points at the
 Wine `bin` directory, and `BOX64_LD_LIBRARY_PATH` lists the runner's
 `lib/wine/x86_64-unix` and `lib/wine/i386-unix` ahead of its `lib`/`lib64`;
-without those unix directories Kron4ek/Wine-Builds fails under Box64 with
+without those unix directories an x86_64 Wine build fails under Box64 with
 `could not load ntdll.so`. `BOX64_MMAP32=1` is set and the remaining `BOX64_*`
 defaults stay quiet. The session gets `TMPDIR` and `XDG_RUNTIME_DIR` under
 `$PREFIX/tmp`, a `DISPLAY` for the detected session (`:0` when headless) and
@@ -736,7 +760,7 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 ~/.local/share/termux-deck/
 ├── drivers/<name>/lib/*.so + icd.json
 ├── runners/<name>/            # Wine, Proton-GE, Box64, FEX-Emu
-├── dxvk/<name>/x64/ + x32/    # DXVK / VKD3D-Proton DLLs
+├── dxvk/<name>/x64/ + x32/    # DXVK / VKD3D DLLs
 ├── containers/<name>/         # a full WINEPREFIX
 ├── games/<id>.toml            # one profile per game
 ├── cache/                     # downloads and extracted archives
@@ -764,7 +788,7 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
   `runners/<name>/`. With `runner = "wine"` or `"system"` and no system Wine,
   TermuxDeck uses the first valid installed `runners/` directory and, if none
   exists, stops with an error and a Remote Hub hint such as
-  `tdeck hub install proton-wine`. `tdeck doctor` lists what it can see.
+  `tdeck hub install hangover-termux`. `tdeck doctor` lists what it can see.
 * **`Syntax error: word unexpected (expecting ")")` from an `amd64`/`amd64-wow64`
   Wine build** — Box64 is missing. Install `box64` from Remote Hub, or make sure
   `runners/box64*/bin/box64` or `$PREFIX/bin/box64` exists. The launch error is
