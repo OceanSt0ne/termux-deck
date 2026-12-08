@@ -683,6 +683,12 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 proton-wine) запускается напрямую и не оборачивается в Box64, даже если тот
 установлен.
 
+`KILL ALL WINE` и `Kill Prefix` гасят Wine через собственный `wineserver`
+контейнерного раннера — под `box64`, если раннер x86_64, — а затем добивают
+через SIGKILL остатки процессов Wine в префиксе и на хосте. Системный
+`wineserver` из `PATH` для этого не нужен, поэтому ошибка
+`No such file or directory (os error 2)` больше не появляется.
+
 ## DXVK и VKD3D
 
 Положите релиз в `dxvk/<name>/` с папками `x64/` (или `x86_64/`) и, при
@@ -706,6 +712,48 @@ proton-wine) запускается напрямую и не оборачива�
 4. переменные из `[tweaks]` профиля — графика, Box64, Wine и переопределения
    DLL; переопределения DLL дополняют список DXVK;
 5. блок `[env]` профиля, который перекрывает всё перечисленное.
+
+Среда выполнения повторяет схему mobox и xow64-wine: Wine и Box64 получают
+самодостаточное окружение вместо окружения хоста. `BOX64_PATH` указывает на
+каталог `bin` с Wine, а `BOX64_LD_LIBRARY_PATH` ставит `lib/wine/x86_64-unix`
+и `lib/wine/i386-unix` раннера перед его `lib`/`lib64`. Без этих unix-каталогов
+Kron4ek/Wine-Builds под Box64 падает с `could not load ntdll.so`. Выставлен
+`BOX64_MMAP32=1`, остальные значения `BOX64_*` по умолчанию не засоряют лог
+отладочным выводом. Сессия получает `TMPDIR` и `XDG_RUNTIME_DIR` в
+`$PREFIX/tmp`, `DISPLAY` обнаруженной сессии (`:0` в headless) и
+`$PREFIX/lib/libandroid-shmem.so` в `LD_PRELOAD`, если файл существует.
+Драйвер отдаёт свои пути Vulkan и GL, а набор Zink
+(`MESA_LOADER_DRIVER_OVERRIDE`, `GALLIUM_DRIVER`, `ZINK_DESCRIPTORS`,
+`TU_DEBUG`, `MESA_VK_WSI_PRESENT_MODE`) применяется только к драйверам
+Turnip/KGSL и никогда к виртуальному `system`.
+
+```bash
+# Box64 + Wine
+BOX64_PATH="<wine-bin>"
+BOX64_LD_LIBRARY_PATH="<runner>/lib/wine/x86_64-unix:<runner>/lib/wine/i386-unix:<runner>/lib:<runner>/lib64"
+BOX64_MMAP32=1
+# other BOX64_* defaults keep box64 quiet
+
+# session
+TMPDIR="$PREFIX/tmp"
+XDG_RUNTIME_DIR="$PREFIX/tmp"
+DISPLAY=:0
+LD_PRELOAD="$PREFIX/lib/libandroid-shmem.so"
+
+# driver (Turnip/KGSL)
+VK_ICD_FILENAMES="<driver>/icd.json"
+VK_DRIVER_FILES="<driver>/icd.json"
+LD_LIBRARY_PATH="<driver>/lib:<runner>/lib:<runner>/lib64"
+LIBGL_DRIVERS_PATH="<driver>/lib"
+MESA_LOADER_DRIVER_OVERRIDE=zink
+GALLIUM_DRIVER=zink
+ZINK_DESCRIPTORS=lazy
+TU_DEBUG=noconform
+MESA_VK_WSI_PRESENT_MODE=mailbox
+```
+
+Свежий префикс создаётся через `wineboot` с
+`WINEDLLOVERRIDES=winegstreamer=disabled,mscoree=disabled`.
 
 Порядок приоритета: драйвер → DXVK → сгенерированные твики → `[env]`
 (последнее слово). Имена переменных — ASCII-буквы, цифры, `_` или `.`.

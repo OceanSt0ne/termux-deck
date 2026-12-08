@@ -100,7 +100,19 @@ fn draw_brand_row(ui: &Ui, state: &mut GuiState) {
 
     if !state.kill_status.is_empty() {
         ui.same_line();
-        ui.text_colored(theme::DANGER, &state.kill_status);
+        ui.text_colored(theme::DANGER, short_status(&state.kill_status));
+    }
+}
+
+/// Bound the kill summary so a long failure list cannot widen the brand row.
+fn short_status(status: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let mut chars = status.chars();
+    let short: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{short}...")
+    } else {
+        short
     }
 }
 

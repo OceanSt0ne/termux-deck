@@ -11,7 +11,7 @@ use tdeck_core::{ContainerDefaults, ContainerTool, PerfPreset};
 pub fn draw(ui: &Ui, state: &mut GuiState) {
     ui.window("Hangar - Containers & Overrides")
         .position([16.0, 70.0], Condition::FirstUseEver)
-        .size([820.0, 760.0], Condition::FirstUseEver)
+        .size([820.0, 560.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
         .build(|| {
             draw_containers(ui, state);
@@ -28,7 +28,17 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
             ui.separator();
             draw_env(ui, state);
             ui.separator();
-            ui.text_disabled(&state.status);
+
+            // One wrapped footer: the status used to sit in two clipped places.
+            let status_color = if state.task_failed {
+                theme::DANGER
+            } else if state.task_busy {
+                theme::WARN
+            } else {
+                theme::MUTED
+            };
+            let _status = ui.push_style_color(StyleColor::Text, status_color);
+            ui.text_wrapped(&state.status);
         });
 }
 
@@ -68,7 +78,7 @@ fn draw_containers(ui: &Ui, state: &mut GuiState) {
 
     let matches = state.filtered_containers();
     ui.child_window("##container-list")
-        .size([0.0, 250.0])
+        .size([0.0, 180.0])
         .border(true)
         .build(|| {
             if matches.is_empty() {
@@ -151,14 +161,10 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
             }
         }
     }
-    if state.task_failed {
-        ui.text_colored(theme::DANGER, &state.status);
-    } else if state.task_busy {
-        ui.text_colored(theme::WARN, &state.status);
-        ui.same_line();
+    // Status lives in the wrapped footer at the bottom of the window; only the
+    // short task label stays next to the action buttons.
+    if state.task_busy && !state.task_label.is_empty() {
         ui.text_disabled(&state.task_label);
-    } else {
-        ui.text_disabled(&state.status);
     }
 }
 

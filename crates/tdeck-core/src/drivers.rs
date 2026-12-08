@@ -42,10 +42,51 @@ impl PreparedDriver {
         let icd = self.icd_path.to_string_lossy().to_string();
         env.insert("VK_ICD_FILENAMES".into(), icd.clone());
         env.insert("VK_DRIVER_FILES".into(), icd);
-        env.insert(
-            "LD_LIBRARY_PATH".into(),
-            join_library_path(&[self.lib_dir.as_path(), &prefix.join("lib")]),
-        );
+
+        let lib = self.lib_dir.as_path();
+        let dri = self.lib_dir.join("dri");
+        let mut libgl = vec![lib];
+        if dri.is_dir() {
+            libgl.push(dri.as_path());
+        }
+        env.insert("LIBGL_DRIVERS_PATH".into(), join_library_path(&libgl));
+
+        let gbm = self.lib_dir.join("gbm");
+        let mut ld = vec![lib];
+        if gbm.is_dir() {
+            ld.push(gbm.as_path());
+        }
+        if dri.is_dir() {
+            ld.push(dri.as_path());
+        }
+        let prefix_lib = prefix.join("lib");
+        ld.push(prefix_lib.as_path());
+        env.insert("LD_LIBRARY_PATH".into(), join_library_path(&ld));
+
+        for (key, value) in [
+            ("MESA_NO_ERROR", "1"),
+            ("MESA_VK_WSI_PRESENT_MODE", "mailbox"),
+            ("TU_DEBUG", "noconform"),
+            ("LIBGL_DRI3_DISABLE", "0"),
+        ] {
+            env.entry(key.to_string())
+                .or_insert_with(|| value.to_string());
+        }
+
+        if matches!(
+            self.profile.kind,
+            DriverKind::Turnip | DriverKind::MesaKgsl | DriverKind::Zink
+        ) {
+            for (key, value) in [
+                ("GALLIUM_DRIVER", "zink"),
+                ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
+                ("ZINK_DESCRIPTORS", "lazy"),
+            ] {
+                env.entry(key.to_string())
+                    .or_insert_with(|| value.to_string());
+            }
+        }
+
         env
     }
 }
@@ -427,6 +468,50 @@ mod tests {
         assert!(ld.contains("turnip-25/lib"));
         assert!(ld.ends_with("files/usr/lib"));
         assert!(!ld.contains("::"));
+    }
+
+    #[test]
+    fn zink_defaults_only_for_accelerated_mesa_drivers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = Path::new("/data/data/com.termux/files/usr");
+        for name in ["turnip", "adreno-kgsl", "zink"] {
+            let profile = fake_driver(tmp.path(), name, "libvulkan_freedreno.so");
+            let env = driver_environment(&profile, prefix);
+            assert_eq!(env["GALLIUM_DRIVER"], "zink", "{name}");
+            assert_eq!(env["MESA_LOADER_DRIVER_OVERRIDE"], "zink", "{name}");
+            assert_eq!(env["ZINK_DESCRIPTORS"], "lazy", "{name}");
+            assert_eq!(env["MESA_NO_ERROR"], "1", "{name}");
+            assert_eq!(env["MESA_VK_WSI_PRESENT_MODE"], "mailbox", "{name}");
+            assert_eq!(env["TU_DEBUG"], "noconform", "{name}");
+            assert_eq!(env["LIBGL_DRI3_DISABLE"], "0", "{name}");
+            assert!(env["LD_LIBRARY_PATH"].ends_with("files/usr/lib"));
+        }
+
+        let swrast = fake_driver(tmp.path(), "swrast", "libvulkan_lvp.so");
+        let env = driver_environment(&swrast, prefix);
+        assert!(!env.contains_key("GALLIUM_DRIVER"));
+        assert!(!env.contains_key("MESA_LOADER_DRIVER_OVERRIDE"));
+        assert!(!env.contains_key("ZINK_DESCRIPTORS"));
+        assert_eq!(env["MESA_NO_ERROR"], "1");
+        assert_eq!(env["TU_DEBUG"], "noconform");
+    }
+
+    #[test]
+    fn driver_environment_includes_dri_and_gbm_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip", "libvulkan_freedreno.so");
+        fs::create_dir_all(profile.lib_dir.join("dri")).unwrap();
+        fs::create_dir_all(profile.lib_dir.join("gbm")).unwrap();
+        let env = driver_environment(&profile, Path::new("/prefix"));
+        let lib = profile.lib_dir.to_string_lossy().to_string();
+        let dri = profile.lib_dir.join("dri").to_string_lossy().to_string();
+        let gbm = profile.lib_dir.join("gbm").to_string_lossy().to_string();
+        assert_eq!(env["LIBGL_DRIVERS_PATH"], format!("{lib}:{dri}"));
+        let ld = env["LD_LIBRARY_PATH"].split(':').collect::<Vec<_>>();
+        assert_eq!(ld[0], lib.as_str());
+        assert_eq!(ld[1], gbm.as_str());
+        assert_eq!(ld[2], dri.as_str());
+        assert!(ld.contains(&"/prefix/lib"));
     }
 
     #[test]

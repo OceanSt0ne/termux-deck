@@ -142,7 +142,11 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         tweak_env: &tweak_env,
         game_env: &spec.game.env,
     });
-    env::apply_runner_environment(&mut child_env, &spec.runtime.wine);
+    env::apply_runtime_environment(
+        &mut child_env,
+        &spec.runtime.wine,
+        spec.runtime.wrapper.as_deref(),
+    );
 
     Ok(LaunchPlan {
         program,
@@ -253,6 +257,23 @@ fn wineboot_arguments(plan: &LaunchPlan) -> Vec<String> {
     parts
 }
 
+/// Environment for `wineboot`, with gstreamer/mscoree disabled like mobox.
+///
+/// A fresh prefix otherwise hangs waiting on those services.
+fn wineboot_environment(plan: &LaunchPlan) -> BTreeMap<String, String> {
+    const WINEBOOT_OVERRIDES: &str = "winegstreamer=disabled,mscoree=disabled";
+    let mut env = plan.env.clone();
+    let merged = match env
+        .get("WINEDLLOVERRIDES")
+        .filter(|value| !value.is_empty())
+    {
+        Some(base) => format!("{base};{WINEBOOT_OVERRIDES}"),
+        None => WINEBOOT_OVERRIDES.to_string(),
+    };
+    env.insert("WINEDLLOVERRIDES".into(), merged);
+    env
+}
+
 /// Initialize a fresh Wine prefix with `wineboot -u` before the real launch.
 ///
 /// Runs once when `system.reg` is missing. Best effort: failures are logged and
@@ -266,13 +287,14 @@ pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
     }
 
     log("initializing Wine prefix (wineboot -u)");
+    let env = wineboot_environment(plan);
     let mut parts = wineboot_arguments(plan);
     let program = parts.remove(0);
     let status = Command::new(&program)
         .args(&parts)
         .current_dir(&plan.cwd)
         .env_clear()
-        .envs(&plan.env)
+        .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -391,7 +413,27 @@ pub fn shutdown_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
     match status {
         Ok(status) if status.success() => {}
         Ok(status) => log(&format!("wineserver -k exited with {status}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            log("wineserver binary not found; killing Wine processes directly");
+        }
         Err(err) => log(&format!("wineserver -k failed: {err}")),
+    }
+
+    // Never leave Wine holding the prefix/X11 server just because `wineserver`
+    // was missing from this build.
+    if let Some(prefix) = plan.env.get("WINEPREFIX") {
+        let pids = crate::telemetry::prefix_process_ids(Path::new(prefix));
+        for pid in &pids {
+            let _ = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if !pids.is_empty() {
+            log(&format!("killed {} remaining Wine process(es)", pids.len()));
+        }
     }
 }
 
@@ -1015,6 +1057,39 @@ mod tests {
             wineboot_arguments(&wrapped),
             vec!["/usr/bin/box64", "/usr/bin/wine", "wineboot", "-u"]
         );
+    }
+
+    #[test]
+    fn wineboot_environment_disables_gstreamer_and_mscoree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(
+            wineboot_environment(&plan)["WINEDLLOVERRIDES"],
+            "winegstreamer=disabled,mscoree=disabled"
+        );
+
+        plan.env.insert(
+            "WINEDLLOVERRIDES".into(),
+            crate::env::DXVK_DLL_OVERRIDES.into(),
+        );
+        assert_eq!(
+            wineboot_environment(&plan)["WINEDLLOVERRIDES"],
+            format!(
+                "{};winegstreamer=disabled,mscoree=disabled",
+                crate::env::DXVK_DLL_OVERRIDES
+            )
+        );
+        // The plan itself keeps its own overrides for the real launch.
+        assert_eq!(plan.env["WINEDLLOVERRIDES"], crate::env::DXVK_DLL_OVERRIDES);
     }
 
     #[test]

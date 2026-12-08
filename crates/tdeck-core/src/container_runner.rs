@@ -3,7 +3,8 @@
 //! This is the Winlator-style shortcut: pick a prefix, pick a tool (or open the
 //! desktop) and start Wine with the container's recorded defaults.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use crate::containers::{ensure_container, load_container};
@@ -223,7 +224,7 @@ fn build_container_plan_for(
         tweak_env: &tweak_env,
         game_env: &game_env,
     });
-    env::apply_runner_environment(&mut child_env, &runtime.wine);
+    env::apply_runtime_environment(&mut child_env, &runtime.wine, runtime.wrapper.as_deref());
 
     Ok(LaunchPlan {
         program,
@@ -418,29 +419,145 @@ pub fn launch_container_tool_with(
     launch_container(paths, name, Some(tool), session, options, log)
 }
 
-/// Best-effort `wineserver -k` scoped to this prefix only.
-pub fn kill_container(paths: &DeckPaths, name: &str) -> Result<()> {
-    let container = load_container(paths, name)?;
-    let runner_name = trimmed(container.default_runner.as_deref()).unwrap_or("wine");
-    let Ok(runtime) = runners::resolve(paths, runner_name) else {
-        return Ok(());
-    };
-    let Some(mut command) = runtime.wineserver_command() else {
-        return Ok(());
-    };
-    let program = command.remove(0);
+/// Summary of a global `KILL ALL WINE` sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WineKillSummary {
+    pub prefixes: usize,
+    pub processes: usize,
+    pub failures: Vec<String>,
+}
 
-    let _status = Command::new(&program)
+impl WineKillSummary {
+    pub fn message(&self) -> String {
+        let mut message = format!(
+            "stopped {} prefix(es), killed {} process(es)",
+            self.prefixes, self.processes
+        );
+        if !self.failures.is_empty() {
+            message.push_str("; failed: ");
+            message.push_str(&self.failures.join(", "));
+        }
+        message
+    }
+}
+
+/// Best-effort SIGKILL of one process. Returns whether `kill` succeeded.
+fn sigkill_pid(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// SIGKILL every process whose environment points at `prefix`, then fall back
+/// to matching the prefix path in the command line.
+fn kill_prefix_processes(prefix: &Path) {
+    for pid in crate::telemetry::prefix_process_ids(prefix) {
+        let _ = sigkill_pid(pid);
+    }
+    let pattern = prefix.to_string_lossy().to_string();
+    let _ = Command::new("pkill")
+        .args(["-9", "-f", pattern.as_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Try the runner's own wrapped `wineserver -k`. Missing servers are not
+/// failures; only a real spawn error becomes a human-readable message.
+fn try_kill_wineserver(
+    paths: &DeckPaths,
+    runner_name: &str,
+    prefix: &Path,
+    label: &str,
+) -> Option<String> {
+    let runtime = runners::resolve(paths, runner_name).ok()?;
+    let mut command = runtime.wineserver_command()?;
+    let program = command.remove(0);
+    match Command::new(&program)
         .args(&command)
         .env_clear()
-        .env("WINEPREFIX", &container.path)
+        .env("WINEPREFIX", prefix)
         .env("WINEDEBUG", "-all")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|err| Error::Launch(format!("failed to start {}: {err}", program)))?;
+    {
+        Ok(_) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(format!("wineserver -k failed for '{label}'")),
+    }
+}
+
+/// Best-effort stop of one container using its own runner, never `$PATH`.
+///
+/// A missing `wineserver` must not surface as `os error 2`: every prefix
+/// process is SIGKILLed afterwards and the result is always `Ok`.
+pub fn kill_container(paths: &DeckPaths, name: &str) -> Result<()> {
+    let container = load_container(paths, name)?;
+    let runner_name = trimmed(container.default_runner.as_deref()).unwrap_or("wine");
+    let _ = try_kill_wineserver(paths, runner_name, &container.path, name);
+    kill_prefix_processes(&container.path);
     Ok(())
+}
+
+/// Stop every Wine prefix in this deck, then sweep the whole Wine family.
+///
+/// Never panics and never returns an error; the summary says what happened.
+pub fn kill_all_wine(paths: &DeckPaths) -> WineKillSummary {
+    let mut summary = WineKillSummary::default();
+    let mut killed = BTreeSet::new();
+
+    match std::fs::read_dir(paths.containers_dir()) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                summary.prefixes += 1;
+                let runner_name = load_container(paths, &name)
+                    .ok()
+                    .and_then(|container| {
+                        trimmed(container.default_runner.as_deref()).map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "wine".to_string());
+                if let Some(failure) = try_kill_wineserver(paths, &runner_name, &path, &name) {
+                    summary.failures.push(failure);
+                }
+                for pid in crate::telemetry::prefix_process_ids(&path) {
+                    if !killed.contains(&pid) && sigkill_pid(pid) {
+                        killed.insert(pid);
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            summary
+                .failures
+                .push("could not scan the containers directory".to_string());
+        }
+        Err(_) => {}
+    }
+
+    for pid in crate::telemetry::wine_process_ids() {
+        if killed.contains(&pid) {
+            continue;
+        }
+        if sigkill_pid(pid) {
+            killed.insert(pid);
+        }
+    }
+
+    summary.processes = killed.len();
+    summary
 }
 
 /// Count live Wine processes whose `WINEPREFIX` is this container.
@@ -700,7 +817,54 @@ mod tests {
         create_container(&paths, "direct", WineArch::Win64).unwrap();
 
         let result = kill_container(&paths, "direct");
-        assert!(result.is_ok() || result.is_err());
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn kill_container_reports_a_missing_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        assert!(kill_container(&paths, "ghost").is_err());
+    }
+
+    #[test]
+    fn kill_all_wine_on_empty_deck_reports_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let summary = kill_all_wine(&paths);
+        assert_eq!(summary.prefixes, 0);
+        assert!(summary.failures.is_empty());
+        assert!(summary
+            .message()
+            .starts_with("stopped 0 prefix(es), killed "));
+        assert!(!summary.message().contains("os error 2"));
+    }
+
+    #[test]
+    fn kill_all_wine_counts_every_container_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "one", WineArch::Win64).unwrap();
+        create_container(&paths, "two", WineArch::Win64).unwrap();
+        let summary = kill_all_wine(&paths);
+        assert_eq!(summary.prefixes, 2);
+        assert!(!summary.message().contains("os error 2"));
+    }
+
+    #[test]
+    fn kill_summary_message_lists_failures() {
+        let summary = WineKillSummary {
+            prefixes: 2,
+            processes: 3,
+            failures: vec!["wineserver -k failed for 'one'".into()],
+        };
+        assert_eq!(
+            summary.message(),
+            "stopped 2 prefix(es), killed 3 process(es); failed: wineserver -k failed for 'one'"
+        );
     }
 
     #[test]

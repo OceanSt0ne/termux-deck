@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use imgui::{Condition, ProgressBar, Ui, WindowFlags};
+use imgui::{Condition, ProgressBar, StyleColor, Ui, WindowFlags};
 
 use crate::state::{GuiState, LogFilter};
 use crate::theme;
@@ -69,9 +69,10 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
                 state.kill_all_wine();
             }
             if !state.kill_status.is_empty() {
-                ui.text_disabled(&state.kill_status);
+                let _muted = ui.push_style_color(StyleColor::Text, theme::MUTED);
+                ui.text_wrapped(&state.kill_status);
             }
-            ui.text_disabled(&state.status);
+            ui.text_wrapped(&state.status);
         });
 }
 

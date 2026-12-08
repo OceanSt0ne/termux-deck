@@ -178,14 +178,14 @@ pub fn process_counts() -> (usize, usize) {
     (wine, boxed)
 }
 
-/// Number of live processes whose environment has `WINEPREFIX` equal to `prefix`.
+/// Process ids whose environment has `WINEPREFIX` equal to `prefix`.
 ///
 /// Best effort: unreadable `/proc/<pid>/environ` entries are skipped.
-pub fn prefix_process_count(prefix: &Path) -> usize {
+pub fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
+    let mut ids = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return 0;
+        return ids;
     };
-    let mut count = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -194,13 +194,89 @@ pub fn prefix_process_count(prefix: &Path) -> usize {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
         if let Ok(environ) = std::fs::read(entry.path().join("environ")) {
             if environ_has_prefix(&environ, prefix) {
-                count += 1;
+                ids.push(pid);
             }
         }
     }
-    count
+    ids
+}
+
+/// Number of live processes whose environment has `WINEPREFIX` equal to `prefix`.
+pub fn prefix_process_count(prefix: &Path) -> usize {
+    prefix_process_ids(prefix).len()
+}
+
+/// Names of Wine-family processes that `KILL ALL WINE` must stop.
+const WINE_PROCESS_NAMES: &[&str] = &[
+    "wine",
+    "wine64",
+    "wine-preloader",
+    "wineserver",
+    "winedevice.exe",
+    "services.exe",
+    "plugplay.exe",
+    "svchost.exe",
+    "explorer.exe",
+];
+
+/// Process ids of the Wine family, including the Box64 wrapper around Wine.
+///
+/// `box64` only matches when its target is Wine, so unrelated Box64 games are
+/// left alone.
+pub fn wine_process_ids() -> Vec<u32> {
+    let mut ids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline_is_wine_process(&cmdline) {
+            ids.push(pid);
+        }
+    }
+    ids
+}
+
+/// Does a NUL-separated `/proc/<pid>/cmdline` name a Wine-family process?
+fn cmdline_is_wine_process(cmdline: &[u8]) -> bool {
+    let args: Vec<&[u8]> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let first = String::from_utf8_lossy(first);
+    let basename = first.rsplit('/').next().unwrap_or(&first);
+    if WINE_PROCESS_NAMES.contains(&basename) {
+        return true;
+    }
+    if basename == "box64" {
+        if let Some(target) = args.get(1) {
+            let target = String::from_utf8_lossy(target);
+            if target.contains("/wine") || target.contains("wineserver") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Does a NUL-separated environ block contain `WINEPREFIX=<prefix>`?
@@ -424,5 +500,28 @@ mod tests {
         assert!(snap.mem_total_kb >= snap.mem_used_kb);
         assert!(snap.memory_used_percent() <= 100);
         assert!(snap.timestamp_unix > 0);
+    }
+
+    #[test]
+    fn wine_cmdline_matches_names_and_box64_targets() {
+        for cmdline in [
+            b"wine\0".as_slice(),
+            b"/opt/wine/bin/wine64\0game.exe\0".as_slice(),
+            b"/usr/bin/wine-preloader\0".as_slice(),
+            b"/usr/bin/wineserver\0-k\0".as_slice(),
+            b"services.exe\0".as_slice(),
+            b"/usr/bin/box64\0/data/wine/bin/wine\0".as_slice(),
+            b"/usr/bin/box64\0/opt/wineserver\0".as_slice(),
+        ] {
+            assert!(cmdline_is_wine_process(cmdline));
+        }
+        for cmdline in [
+            b"/usr/bin/box64\0/usr/bin/some-other-app\0".as_slice(),
+            b"/usr/bin/box64\0".as_slice(),
+            b"python\0".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert!(!cmdline_is_wine_process(cmdline));
+        }
     }
 }

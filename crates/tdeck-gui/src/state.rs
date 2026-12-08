@@ -25,10 +25,11 @@ use tdeck_core::runners::scan_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
-    container_status, kill_container, launch_container_desktop_with, launch_container_tool_with,
-    set_container_defaults, set_container_runner, ContainerDefaults, ContainerLaunchOptions,
-    ContainerStatus, ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig,
-    PerfPreset, Result, RunnerInfo, RunnerKind, Tweaks, WineArch, X11Backend,
+    container_status, kill_all_wine as core_kill_all_wine, kill_container,
+    launch_container_desktop_with, launch_container_tool_with, set_container_defaults,
+    set_container_runner, ContainerDefaults, ContainerLaunchOptions, ContainerStatus,
+    ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset,
+    Result, RunnerInfo, RunnerKind, Tweaks, WineArch, X11Backend,
 };
 
 /// Tabs of the native launcher.
@@ -568,21 +569,14 @@ impl GuiState {
         self.status = message;
     }
 
-    /// Ask wineserver (and any stray Wine processes) to stop.
+    /// Ask every Wine prefix to stop using the resolved runners, never PATH.
     pub fn kill_all_wine(&mut self) {
-        let result = std::process::Command::new("wineserver").arg("-k").status();
-        let _ = std::process::Command::new("pkill")
-            .arg("-f")
-            .arg("wine")
-            .status();
-        let message = match result {
-            Ok(status) if status.success() => "wineserver stopped".to_string(),
-            Ok(status) => format!("wineserver -k exited with {status}"),
-            Err(err) => format!("wineserver -k failed: {err}"),
-        };
+        let summary = core_kill_all_wine(&self.paths);
+        let message = summary.message();
         self.kill_status = message.clone();
         self.status = message.clone();
         self.log(message);
+        self.refresh_container_statuses();
     }
 
     /// Clone the highlighted container's prefix into a new container id.
@@ -1101,6 +1095,8 @@ impl GuiState {
             }
         }
         self.refresh();
+        // The list scans /proc again so the row drops RUNNING immediately.
+        self.refresh_container_statuses();
     }
 
     pub fn selected_tweaks(&self) -> &Tweaks {
@@ -3160,6 +3156,31 @@ mod tests {
 
         state.kill_selected_container();
         assert!(!state.kill_status.is_empty());
+        assert_eq!(state.container_statuses.len(), state.containers.len());
+
+        // A deck without a resolvable wineserver must still report a summary.
+        state.kill_all_wine();
+        assert!(!state.kill_status.is_empty());
+        assert!(!state.kill_status.contains("os error 2"));
+        assert_eq!(state.container_statuses.len(), state.containers.len());
+        for status in &state.container_statuses {
+            assert!(!status.running || status.processes > 0);
+        }
+    }
+
+    #[test]
+    fn kill_all_wine_on_empty_deck_reports_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+
+        state.kill_all_wine();
+
+        assert!(!state.kill_status.is_empty());
+        assert!(!state.kill_status.contains("os error 2"));
+        assert!(!state.status.contains("os error 2"));
+        assert_eq!(state.container_statuses.len(), state.containers.len());
     }
 
     #[test]
