@@ -607,6 +607,44 @@ mod tests {
     }
 
     #[test]
+    fn wine_builds_x86_64_runner_uses_runners_box64_for_wine_and_wineserver() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Kron4ek Wine-Builds archive layout: bin/wine and bin/wineserver are
+        // x86_64 ELF binaries and need the dedicated runners/box64-* wrapper.
+        let paths = fake_runner_arch(
+            tmp.path(),
+            "wine-builds-11.23-staging-tkg",
+            Some(0x3E),
+            Some(0x3E),
+            true,
+        );
+        let box64 = paths.runners_dir().join("box64-v0.3.6/bin/box64");
+        assert!(box64.is_file());
+
+        let runtime = resolve(&paths, "wine-builds-11.23-staging-tkg").unwrap();
+        assert_eq!(runtime.arch, Some(BinaryArch::X86_64));
+        assert_eq!(runtime.wrapper.as_deref(), Some(box64.as_path()));
+        assert_eq!(
+            runtime.wineserver_wrapper.as_deref(),
+            Some(box64.as_path())
+        );
+
+        let wine = runtime.wine.to_string_lossy().to_string();
+        let wineserver = runtime
+            .wineserver
+            .as_ref()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let box64 = box64.to_string_lossy().to_string();
+        assert_eq!(runtime.command_prefix(), vec![box64.clone(), wine]);
+        assert_eq!(
+            runtime.wineserver_command().unwrap(),
+            vec![box64, wineserver]
+        );
+    }
+
+    #[test]
     fn native_aarch64_runner_stays_direct_even_with_box64() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = fake_runner_arch(tmp.path(), "purple-turnip", Some(0xB7), Some(0xB7), true);

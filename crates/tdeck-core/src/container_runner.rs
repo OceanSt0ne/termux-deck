@@ -3,7 +3,6 @@
 //! This is the Winlator-style shortcut: pick a prefix, pick a tool (or open the
 //! desktop) and start Wine with the container's recorded defaults.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -158,7 +157,10 @@ fn build_container_plan_for(
 
     let runtime = runners::resolve(paths, runner_name)?;
 
-    let mut tweaks = Tweaks::preset(preset);
+    let mut tweaks = container
+        .default_tweaks
+        .clone()
+        .unwrap_or_else(|| Tweaks::preset(preset));
     if let Some(mode) = &container.services_mode {
         tweaks.services_mode = if mode.eq_ignore_ascii_case("essential") {
             ServicesMode::Essential
@@ -188,6 +190,11 @@ fn build_container_plan_for(
         None => {
             args.push("explorer".to_string());
             args.push(format!("/desktop=TermuxDeck,{resolution}"));
+            // Without a shell command Wine's explorer exits immediately with
+            // status 0, which used to tear down wineserver/X11. Opening
+            // explorer.exe keeps the virtual desktop alive until the user
+            // closes it.
+            args.push("explorer.exe".to_string());
         }
         Some(tool) => {
             if headless_wrapped {
@@ -203,7 +210,7 @@ fn build_container_plan_for(
     let prefix = prefix_dir();
     let driver_env = driver.environment(&prefix);
     let tweak_env = tweaks.environment();
-    let game_env = BTreeMap::new();
+    let game_env = &container.default_env;
     let mut child_env = env::build(&EnvironmentSpec {
         prefix: &prefix,
         container: &container.path,
@@ -336,6 +343,7 @@ fn launch_container(
         }
         result => result,
     };
+    launch::wait_for_wineserver(&plan, log);
     launch::shutdown_wineserver(&plan, log);
     if let Some(x11) = x11 {
         x11.stop(log);
@@ -456,6 +464,8 @@ mod tests {
         create_container, load_container, set_container_defaults, set_container_runner,
         ContainerDefaults,
     };
+    use crate::containers::{set_container_env, set_container_tweaks, set_services_mode};
+    use std::collections::BTreeMap;
     use std::fs;
 
     fn session(tmp: &std::path::Path, mode: SessionMode) -> SessionInfo {
@@ -522,6 +532,8 @@ mod tests {
                 resolution: Some("1920x1080".into()),
                 perf_preset: Some(PerfPreset::Overdrive),
                 x11_backend: None,
+                tweaks: None,
+                env: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -535,10 +547,12 @@ mod tests {
         .unwrap();
         assert_eq!(plan.args[0], "explorer");
         assert_eq!(plan.args[1], "/desktop=TermuxDeck,1920x1080");
+        assert_eq!(plan.args.last().map(String::as_str), Some("explorer.exe"));
         assert!(plan.virtual_desktop);
         assert_eq!(plan.cwd, paths.containers_dir().join("direct"));
         assert_eq!(plan.env["BOX64_DYNAREC_BIGBLOCK"], "3");
         assert_eq!(plan.env["DISPLAY"], ":0");
+        assert_eq!(plan.env["TMPDIR"], format!("{}/tmp", crate::paths::prefix_dir().display()));
         assert!(plan.env["VK_ICD_FILENAMES"].ends_with("icd.json"));
     }
 
@@ -578,6 +592,70 @@ mod tests {
             .system32()
             .join("d3d11.dll")
             .exists());
+    }
+
+    #[test]
+    fn container_default_tweaks_and_env_reach_the_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let tweaks = Tweaks::preset(PerfPreset::Overdrive);
+        set_container_tweaks(&paths, "direct", Some(&tweaks)).unwrap();
+        let env = BTreeMap::from([
+            ("CUSTOM_VAR".to_string(), "hello".to_string()),
+            ("MESA_VK_WSI_PRESENT_MODE".to_string(), "immediate".to_string()),
+        ]);
+        set_container_env(&paths, "direct", &env).unwrap();
+
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_tweaks.as_ref(), Some(&tweaks));
+        assert_eq!(info.default_env, env);
+
+        let plan = plan_container_launch(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::HeadlessTermux),
+        )
+        .unwrap();
+        assert_eq!(plan.env["BOX64_DYNAREC_BIGBLOCK"], "3");
+        assert_eq!(plan.env["CUSTOM_VAR"], "hello");
+        assert_eq!(plan.env["MESA_VK_WSI_PRESENT_MODE"], "immediate");
+    }
+
+    #[test]
+    fn container_services_mode_overrides_stored_default_tweaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let mut tweaks = Tweaks::preset(PerfPreset::Balanced);
+        tweaks.services_mode = ServicesMode::Full;
+        set_container_tweaks(&paths, "direct", Some(&tweaks)).unwrap();
+        set_services_mode(&paths, "direct", "essential").unwrap();
+
+        let plan = plan_container_launch(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::Wayland),
+        )
+        .unwrap();
+        let overrides = plan
+            .env
+            .get("WINEDLLOVERRIDES")
+            .expect("service overrides");
+        for entry in ["plugplay=d", "spooler=d", "wuauserv=d"] {
+            assert!(
+                overrides.split(';').any(|part| part == entry),
+                "missing {entry} in {overrides}"
+            );
+        }
     }
 
     #[test]

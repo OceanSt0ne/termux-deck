@@ -1,10 +1,11 @@
 //! Isolated graphics drivers and Vulkan ICD manifests.
 //!
 //! A driver is a directory under `drivers/<name>/` with a `lib/` folder that
-//! owns `libvulkan_*.so` (and usually EGL/GLES libraries). TermuxDeck never
-//! writes to `$PREFIX/lib`: it generates a private `icd.json` next to the
-//! driver and points `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` and
-//! `LD_LIBRARY_PATH` at it for the game process only.
+//! owns a Vulkan ICD library (`libvulkan_*.so` or an AdrenoTools
+//! `vulkan.*.so`, and usually EGL/GLES libraries). TermuxDeck never writes to
+//! `$PREFIX/lib`: it generates a private `icd.json` next to the driver and
+//! points `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` and `LD_LIBRARY_PATH` at it for
+//! the game process only.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,29 +62,41 @@ pub fn join_library_path(parts: &[&Path]) -> String {
     seen.join(":")
 }
 
+/// Is `name` a Vulkan ICD library accepted from Mesa or AdrenoTools layouts?
+///
+/// Mesa ships `libvulkan_*.so`; AdrenoTools packages ship `vulkan.*.so` (for
+/// example `vulkan.adreno.so` or `vulkan.purple.so`). The match is
+/// case-insensitive.
+pub(crate) fn is_vulkan_library_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    (name.starts_with("libvulkan_") || name.starts_with("vulkan.")) && name.ends_with(".so")
+}
+
 /// Find the Vulkan ICD library in `lib_dir`, preferring Turnip/Freedreno.
+///
+/// Order: Turnip/Freedreno, then Adreno/Purple, then a generic ICD; an
+/// llvmpipe/swrast library is only used when nothing else is available.
 pub fn detect_vulkan_library(lib_dir: &Path) -> Option<String> {
     let mut candidates: Vec<String> = fs::read_dir(lib_dir)
         .ok()?
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("libvulkan_") && name.ends_with(".so") {
-                Some(name)
-            } else {
-                None
-            }
+            is_vulkan_library_name(&name).then_some(name)
         })
         .collect();
     candidates.sort_by_key(|name| {
-        let mut score = 0;
-        if name.contains("freedreno") || name.contains("turnip") {
-            score -= 20;
-        }
-        if name.contains("lvp") || name.contains("swrast") {
-            score -= 10;
-        }
-        (score, name.clone())
+        let lower = name.to_ascii_lowercase();
+        let score = if lower.contains("freedreno") || lower.contains("turnip") {
+            -30
+        } else if lower.contains("adreno") || lower.contains("purple") {
+            -20
+        } else if lower.contains("lvp") || lower.contains("swrast") {
+            10
+        } else {
+            0
+        };
+        (score, lower)
     });
     candidates.into_iter().next()
 }
@@ -146,7 +159,7 @@ pub fn generate_icd(profile: &DriverProfile) -> Result<PathBuf> {
         .or_else(|| detect_vulkan_library(&profile.lib_dir))
         .ok_or_else(|| {
             Error::Driver(format!(
-                "no libvulkan_*.so in {}",
+                "no Vulkan ICD library (libvulkan_*.so or vulkan.*.so) in {}",
                 profile.lib_dir.display()
             ))
         })?;
@@ -227,7 +240,7 @@ pub fn import_driver(
     if profile.vulkan_lib.is_none() {
         let _ = fs::remove_dir_all(&target);
         return Err(Error::Driver(format!(
-            "no libvulkan_*.so found in {}",
+            "no Vulkan ICD library (libvulkan_*.so or vulkan.*.so) found in {}",
             source_lib.display()
         )));
     }
@@ -272,6 +285,84 @@ mod tests {
         assert_eq!(
             detect_vulkan_library(&lib),
             Some("libvulkan_freedreno.so".into())
+        );
+    }
+
+    #[test]
+    fn recognises_mesa_and_adrenotools_library_names() {
+        for name in [
+            "libvulkan_freedreno.so",
+            "libvulkan_lvp.so",
+            "vulkan.adreno.so",
+            "vulkan.purple.so",
+            "VULKAN.Adreno.SO",
+        ] {
+            assert!(is_vulkan_library_name(name), "{name} should match");
+        }
+        for name in ["libvulkan.so.1", "notadreno_utils.so", "meta.json", "vulkan.adreno"] {
+            assert!(!is_vulkan_library_name(name), "{name} should not match");
+        }
+    }
+
+    #[test]
+    fn detects_adrenotools_library_over_generic_and_lvp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("libvulkan_lvp.so"), b"x").unwrap();
+        fs::write(lib.join("libvulkan_custom.so"), b"x").unwrap();
+        fs::write(lib.join("vulkan.adreno.so"), b"x").unwrap();
+        assert_eq!(
+            detect_vulkan_library(&lib),
+            Some("vulkan.adreno.so".into())
+        );
+    }
+
+    #[test]
+    fn imports_adrenotools_layout_and_preserves_companions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let source = tmp.path().join("Qualcomm_840_adpkg");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("meta.json"), b"{}").unwrap();
+        fs::write(source.join("vulkan.adreno.so"), b"ELF").unwrap();
+        let companions = [
+            "notadreno_utils.so",
+            "notgsl.so",
+            "notllvm-glnext.so",
+            "notllvm-qgl.so",
+        ];
+        for companion in companions {
+            fs::write(source.join(companion), b"ELF").unwrap();
+        }
+
+        let profile = import_driver(&paths, "adreno-840", &source, false).unwrap();
+        assert_eq!(profile.vulkan_lib.as_deref(), Some("vulkan.adreno.so"));
+        let target = paths.drivers_dir().join("adreno-840/lib");
+        assert!(target.join("meta.json").is_file());
+        for file in ["vulkan.adreno.so", "notadreno_utils.so", "notgsl.so", "notllvm-glnext.so", "notllvm-qgl.so"] {
+            assert!(target.join(file).is_file(), "missing {file}");
+        }
+
+        let raw = fs::read_to_string(&profile.icd_path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let library = value["ICD"]["library_path"].as_str().unwrap();
+        assert!(Path::new(library).is_absolute());
+        assert!(library.ends_with("vulkan.adreno.so"));
+    }
+
+    #[test]
+    fn detects_purple_adrenotools_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let driver_dir = tmp.path().join("drivers/purple-turnip");
+        fs::create_dir_all(driver_dir.join("lib")).unwrap();
+        fs::write(driver_dir.join("lib/meta.json"), b"{}").unwrap();
+        fs::write(driver_dir.join("lib/vulkan.purple.so"), b"ELF").unwrap();
+        let profile = load_driver(&tmp.path().join("drivers"), "purple-turnip").unwrap();
+        assert_eq!(
+            profile.vulkan_lib.as_deref(),
+            Some("vulkan.purple.so")
         );
     }
 

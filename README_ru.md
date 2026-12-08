@@ -36,7 +36,7 @@ TermuxDeck запускает Windows-игры через Wine или Proton-GE,
 
 ## Зачем TermuxDeck
 
-* **Изоляция драйверов.** Драйвер — это каталог с `libvulkan_*.so`. TermuxDeck
+* **Изоляция драйверов.** У драйвера есть Vulkan ICD (`libvulkan_*.so` или AdrenoTools `vulkan.*.so`). TermuxDeck
   генерирует приватный `icd.json` с абсолютным `library_path` и передаёт
   `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` и `LD_LIBRARY_PATH` только этой игре.
   Переключение Turnip, Mesa KGSL или программного рендеринга не ломает другие
@@ -179,7 +179,7 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 Авто-обнаружение просматривает `/sdcard/Download`, `$HOME`, `$HOME/TermuxDeck`,
 `$PREFIX/lib`, `$PREFIX/opt`, `$HOME/mesa*` и `$HOME/kgsl*`. Оно распознаёт:
 
-* каталоги драйверов с `lib/libvulkan_*.so`;
+* каталоги драйверов с `lib/libvulkan_*.so` или AdrenoTools `meta.json` + `vulkan.*.so`;
 * каталоги раннеров с `bin/wine` или `bin/wine64`;
 * каталоги с DLL DXVK.
 
@@ -196,9 +196,9 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 `HansKristian-Work/vkd3d-proton`, `ptitSeb/box64`,
 `wirawira941/box64-termux` и `GloriousEggroll/wine-ge-custom`. К ним добавлены:
 
-* `MrPurple666/purple-turnip` — драйвер; `.zip`, `.adpkg` и `.tar.*`;
-  распаковывает `libvulkan_freedreno.so` в `drivers/purple-turnip-<tag>/lib/` и
-  генерирует `icd.json`.
+* `MrPurple666/purple-turnip` — драйвер; AdrenoTools `meta.json` + `vulkan.*.so`,
+  `.zip`, `.adpkg` и `.tar.*`; распаковывает всё дерево в
+  `drivers/purple-turnip-<tag>/lib/` и генерирует `icd.json`.
 * `sabamdarif/termux-desktop` — драйвер; ассеты `mesa-freedreno` и `turnip`
   для `arm64` и `aarch64`.
 * `GameNative/proton-wine` — раннер; `arm64ec`; `.wcp`, `.wcp.xz` и `.tar.xz`
@@ -390,9 +390,12 @@ Performance, а Custom только запоминает выбор и не тр
 Контейнеры можно клонировать, а переопределения DLL и собственный `[env]`
 редактируются в окне Containers & Overrides. Параметры по умолчанию для
 контейнера хранятся отдельно от `[tweaks]` игры, в `.tdeck-container.toml`;
-прямой запуск контейнера берёт раннер, драйвер, DXVK, разрешение и пресет Box64
-из этих метаданных. Флаги CLI перекрывают их, но не перезаписывают сохранённые
-значения.
+прямой запуск контейнера берёт раннер, драйвер, DXVK, разрешение, полную таблицу
+твиков и карту `[env]` из этих метаданных. Флаги CLI перекрывают их, но не
+перезаписывают сохранённые значения. Экран `t` в TUI (Tweaks / Mod Menu)
+редактирует все твики игры, переопределения DLL и `[env]` либо сохранённые
+значения выбранного контейнера — с теми же пресетами и параметрами, что и в
+кокпите.
 
 ## Профили игр
 
@@ -528,6 +531,7 @@ TUI доступен всегда. В живой сессии Wayland или X11
 | `d` / `D`, `r` / `R`, `x` / `X` | следующий / предыдущий драйвер, раннер или DXVK выбранного контейнера (Containers) |
 | `c` / `C` | следующий / предыдущий контейнер (Library) |
 | `n` | новый контейнер (Library или Containers) |
+| `t` | Tweaks / Mod Menu для выбранной игры (Library) или значений контейнера (Containers) |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
 | `/` | форма своего источника (Remote Hub) |
 | `q` / `Esc` | выход; `Esc` также закрывает выбор версии Remote Hub |
@@ -535,7 +539,9 @@ TUI доступен всегда. В живой сессии Wayland или X11
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
 ввод редактируют значение. В форме нового контейнера есть выбор Driver и
-Runner; `←` / `→` переключает активное поле выбора. Длинные пути префиксов в
+Runner; `←` / `→` переключает активное поле выбора. В редакторе Tweaks
+`Up` / `Down` / `Tab` переводят между строками, `PageUp` / `PageDown`
+прокручивают, `Enter` сохраняет, `Esc` отменяет. Длинные пути префиксов в
 списке контейнеров сокращаются с `...`, а подсказки футера на узком экране
 отбрасываются целиком, не накладываясь друг на друга.
 
@@ -572,14 +578,18 @@ TermuxDeck ищет живой сокет дисплея в `$XDG_RUNTIME_DIR`, 
   отсутствии пакета использует
   `com.termux.x11/com.termux.x11.MainActivity`. Затем запускается бинарник
   (`termux-x11-extra` или `termux-x11`) как `<binary> :0 -ac`, и TermuxDeck
-  ждёт `.X11-unix/X0` до 15 секунд, опрашивая сокет каждые 200 мс. Досрочный
-  выход обёртки с кодом 0 не отменяет ожидание. Игра запускается как
-  `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. Утилиты
-  File Manager, WineCfg и Regedit открываются в том же виртуальном рабочем
-  столе, а Command Prompt остаётся прямым инструментом. Для нового префикса
-  один раз выполняется `wineboot -u`. После выхода процесса выполняется
-  `wineserver -k` и останавливается только тот X-сервер, который запустил сам
-  TermuxDeck.
+  ждёт `.X11-unix/X0` до 15 секунд, опрашивая сокет каждые 200 мс. И X11-сервер,
+  и Wine получают `TMPDIR`, `TEMP` и `TMP` = `$PREFIX/tmp`, а не унаследованное
+  значение хоста. Досрочный выход обёртки с кодом 0 не отменяет ожидание. Игра
+  запускается как `wine explorer /desktop=TermuxDeck,<resolution> <exe>
+  <args>`. Рабочий стол контейнера запускает
+  `explorer /desktop=TermuxDeck,<resolution> explorer.exe`, поэтому его
+  оболочка живёт до закрытия окна пользователем. Утилиты File Manager, WineCfg
+  и Regedit открываются в том же виртуальном рабочем столе, а Command Prompt
+  остаётся прямым инструментом. Для нового префикса один раз выполняется
+  `wineboot -u`. После выхода основного процесса TermuxDeck ждёт
+  `wineserver -w` до 60 секунд, затем выполняет `wineserver -k` и
+  останавливает только тот X-сервер, который запустил сам TermuxDeck.
 
 Клиент X11 задаётся флагом `--x11-backend`, затем сохранённым значением:
 `x11_backend` профиля игры или `default_x11_backend` контейнера в
@@ -599,19 +609,22 @@ tdeck container desktop witcher --x11-backend termux-x11
 
 ## Драйверы
 
-Драйвер — это каталог `drivers/<name>/` с папкой `lib/`, где лежит
-`libvulkan_*.so` (и обычно библиотеки EGL/GLES). Виртуальный драйвер `system`
-всегда стоит первым в списке и запускается без переопределения
-`VK_ICD_FILENAMES` и `LD_LIBRARY_PATH`, то есть на Vulkan и Mesa хоста. Импорт
-собственного драйвера:
+Драйвер — это каталог `drivers/<name>/` с папкой `lib/`, где лежит Vulkan ICD:
+Mesa `libvulkan_*.so` либо AdrenoTools-пакет с `meta.json` и `vulkan.*.so`
+(например, `vulkan.adreno.so` или `vulkan.purple.so`), вспомогательными `.so`
+и обычно библиотеками EGL/GLES. Виртуальный драйвер `system` всегда стоит
+первым в списке и запускается без переопределения `VK_ICD_FILENAMES` и
+`LD_LIBRARY_PATH`, то есть на Vulkan и Mesa хоста. Импорт собственного
+драйвера:
 
 ```bash
 tdeck import-driver turnip-25 ~/Downloads/turnip
 ```
 
 Источником может быть корень драйвера (с `lib/`) или сам каталог библиотек.
-TermuxDeck копирует его в `drivers/turnip-25/lib`, находит Vulkan-библиотеку
-(предпочитая Turnip / Freedreno) и пишет `drivers/turnip-25/icd.json` с
+TermuxDeck копирует всё дерево в `drivers/turnip-25/lib`, включая `meta.json`
+и вспомогательные `.so`, находит Vulkan-библиотеку (сначала Turnip /
+Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json` с
 абсолютным путём:
 
 ```json
@@ -738,8 +751,9 @@ proton-wine) запускается напрямую и не оборачива�
   останавливает такой запуск до спавна с подсказкой
   `x86_64 Wine runner requires Box64. Install 'box64' from Remote Hub first`.
 * **Авто-обнаружение ничего не находит** — проверьте корни сканирования,
-  положите распакованный драйвер с `lib/libvulkan_*.so` в один из них или
-  импортируйте его по пути через кокпит.
+  положите распакованный драйвер с `lib/libvulkan_*.so` или AdrenoTools
+  `meta.json` + `vulkan.*.so` в один из них или импортируйте его по пути через
+  кокпит.
 * **Твики не применяются** — `[env]` перекрывает сгенерированные переменные.
   Уберите конфликтующий ключ из `[env]` или задайте нужное значение там.
 * **Смена сервисов не влияет на запущенную игру** — режим `full` или
@@ -751,12 +765,15 @@ proton-wine) запускается напрямую и не оборачива�
   остальные инструменты требуют графической сессии и рабочего раннера Wine.
 * **Прямой запуск из CLI** — `tdeck container desktop` и `tdeck container tool`
   работают через `container_runner`. В `HeadlessTermux` TermuxDeck запускает
-  выбранный клиент (`termux-x11-extra` или `termux-x11`) с `:0 -ac`, ждёт
-  `.X11-unix/X0` до 15 секунд, выводит на передний план активность этого
-  клиента (для Extra — с откатом на стандартную
-  `com.termux.x11/com.termux.x11.MainActivity`), запускает рабочий стол или
-  утилиту, затем выполняет `wineserver -k` и останавливает только тот X-сервер,
-  который запустил сам.
+  выбранный клиент (`termux-x11-extra` или `termux-x11`) с `:0 -ac` и
+  `TMPDIR=$PREFIX/tmp`, ждёт `.X11-unix/X0` до 15 секунд, выводит на передний
+  план активность этого клиента (для Extra — с откатом на стандартную
+  `com.termux.x11/com.termux.x11.MainActivity`), запускает
+  `explorer /desktop=... explorer.exe` или утилиту, ждёт `wineserver -w` до
+  60 секунд, затем выполняет `wineserver -k` и останавливает только тот
+  X-сервер, который запустил сам. Экран `Not connected` обычно означает, что
+  клиент и сервер X11 разошлись по `$PREFIX/tmp` или Android-активность не
+  запущена.
 * **`--runner` не находится** — имя должно разрешаться; `tdeck runners` печатает
   доступные. Для `wine`/`system` TermuxDeck берёт системный `wine` из `PATH`,
   затем первый подходящий установленный каталог в `runners/`; если нет ни того,

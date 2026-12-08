@@ -80,10 +80,11 @@ pub fn build_with(
     };
     env.insert("PATH".into(), path);
 
-    let tmp = spec.prefix.join("tmp");
+    // The X11 app/loader and Wine must agree on `$PREFIX/tmp`, so inherited
+    // host temp values are overridden rather than used as a fallback.
+    let tmp = spec.prefix.join("tmp").to_string_lossy().to_string();
     for key in ["TMPDIR", "TEMP", "TMP"] {
-        env.entry(key.to_string())
-            .or_insert_with(|| tmp.to_string_lossy().to_string());
+        env.insert(key.to_string(), tmp.clone());
     }
 
     env.insert("PREFIX".into(), spec.prefix.to_string_lossy().to_string());
@@ -348,6 +349,40 @@ mod tests {
         assert!(!env.contains_key("WAYLAND_DISPLAY"));
         assert!(!env.contains_key("WINEDLLOVERRIDES"));
         assert_eq!(env["WINEARCH"], "win32");
+    }
+
+    #[test]
+    fn headless_overrides_a_wrong_host_tmpdir_with_prefix_tmp() {
+        let prefix = Path::new("/prefix");
+        let container = Path::new("/deck/containers/game");
+        let driver = driver_env();
+        let game_env = BTreeMap::new();
+        let tweak_env = BTreeMap::new();
+        let spec = EnvironmentSpec {
+            prefix,
+            container,
+            arch: WineArch::Win64,
+            mode: SessionMode::HeadlessTermux,
+            display: Some(":0"),
+            wayland_display: None,
+            driver_env: &driver,
+            dxvk: false,
+            tweak_env: &tweak_env,
+            game_env: &game_env,
+        };
+        let env = build_with(
+            &spec,
+            &env_lookup(&[
+                ("TMPDIR", "/wrong/tmp"),
+                ("TEMP", "/wrong/temp"),
+                ("TMP", "/wrong/tmp"),
+            ]),
+        );
+        let expected = prefix.join("tmp").to_string_lossy().to_string();
+        assert_eq!(env["DISPLAY"], ":0");
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(env[key], expected, "{key} must use $PREFIX/tmp");
+        }
     }
 
     #[test]

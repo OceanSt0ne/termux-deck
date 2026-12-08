@@ -958,13 +958,15 @@ impl GuiState {
             self.status = "no container selected".to_string();
             return;
         };
-        let defaults = ContainerDefaults {
-            driver: normalize_optional(driver),
-            dxvk: normalize_optional(dxvk),
-            resolution: normalize_optional(resolution),
-            perf_preset: preset,
-            x11_backend,
-        };
+        let mut defaults = self
+            .selected_container_info()
+            .map(ContainerDefaults::from_info)
+            .unwrap_or_default();
+        defaults.driver = normalize_optional(driver);
+        defaults.dxvk = normalize_optional(dxvk);
+        defaults.resolution = normalize_optional(resolution);
+        defaults.perf_preset = preset;
+        defaults.x11_backend = x11_backend;
         let runner = normalize_runner(runner);
         let runner_result = set_container_runner(&self.paths, &name, runner.as_deref());
         let defaults_result = set_container_defaults(&self.paths, &name, &defaults);
@@ -2157,8 +2159,8 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use tdeck_core::config::load_games_report;
-    use tdeck_core::containers::create_container;
-    use tdeck_core::{GameConfig, WineArch};
+    use tdeck_core::containers::{create_container, load_container};
+    use tdeck_core::{set_container_env, set_container_tweaks, GameConfig, WineArch};
 
     fn state_with_games(names: &[&str]) -> (tempfile::TempDir, GuiState) {
         let tmp = tempfile::tempdir().unwrap();
@@ -2944,6 +2946,42 @@ mod tests {
     }
 
     #[test]
+    fn save_container_defaults_preserves_tweaks_and_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "tuned", WineArch::Win64).unwrap();
+        let tweaks = Tweaks::preset(PerfPreset::Battery);
+        set_container_tweaks(&paths, "tuned", Some(&tweaks)).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("DXVK_HUD".to_string(), "fps".to_string());
+        env.insert("MANGOHUD".to_string(), "1".to_string());
+        set_container_env(&paths, "tuned", &env).unwrap();
+        let mut state = GuiState::new(paths).unwrap();
+        let index = state
+            .containers
+            .iter()
+            .position(|container| container.name == "tuned")
+            .unwrap();
+        state.select_container(index);
+
+        state.save_container_defaults(
+            Some("turnip".to_string()),
+            None,
+            None,
+            Some(PerfPreset::Overdrive),
+            None,
+            None,
+        );
+
+        let info = load_container(&state.paths, "tuned").unwrap();
+        assert_eq!(info.default_tweaks.as_ref(), Some(&tweaks));
+        assert_eq!(info.default_env, env);
+        assert_eq!(info.default_perf_preset, Some(PerfPreset::Overdrive));
+        assert_eq!(info.default_driver.as_deref(), Some("turnip"));
+    }
+
+    #[test]
     fn sync_launch_options_reads_the_container_x11_backend() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
@@ -2988,6 +3026,7 @@ mod tests {
                 resolution: Some("1600x720".to_string()),
                 perf_preset: Some(PerfPreset::Battery),
                 x11_backend: Some(X11Backend::TermuxX11),
+                ..ContainerDefaults::default()
             },
         )
         .unwrap();

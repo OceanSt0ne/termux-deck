@@ -5,7 +5,9 @@
 mod app;
 mod ui;
 
-pub use app::{App, Form, FormField, FormKind, Tab};
+pub use app::{
+    App, Form, FormField, FormKind, Tab, TweakField, TweakFieldKind, TweaksEditor, TweaksTarget,
+};
 
 use std::io::{self, stdout};
 use std::time::Duration;
@@ -94,6 +96,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         app.handle_modal_key(key);
         return;
     }
+    if app.tweaks_editor_open() {
+        app.handle_tweaks_key(key);
+        return;
+    }
     let library = app.tab == Tab::Library;
     let containers = app.tab == Tab::Containers;
     let hub = app.tab == Tab::Hub;
@@ -135,6 +141,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('i') if library => app.open_modal(FormKind::Import),
         KeyCode::Char('m') if library => app.open_modal(FormKind::Hub),
         KeyCode::Char('e') if library => app.open_modal(FormKind::EditGame),
+        KeyCode::Char('t') if library || containers => app.open_tweaks_editor(),
         _ => {}
     }
 }

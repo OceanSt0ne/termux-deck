@@ -4,6 +4,7 @@
 //! its own; TermuxDeck only ever scaffolds the directory and lets Wine own the
 //! registry. A small `.tdeck-container.toml` records the architecture.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +55,10 @@ struct ContainerMeta {
     pub default_resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_perf_preset: Option<crate::tweaks::PerfPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tweaks: Option<crate::tweaks::Tweaks>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_env: BTreeMap<String, String>,
 }
 
 /// Create a prefix skeleton, or return the existing one unchanged.
@@ -116,6 +121,8 @@ pub fn create_container_with(
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
+        default_tweaks: None,
+        default_env: BTreeMap::new(),
     };
     link_auto_drives(&path, &auto_drive_candidates(), &mut meta);
     write_meta(&path, &meta)?;
@@ -233,6 +240,8 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
+        default_tweaks: None,
+        default_env: BTreeMap::new(),
     });
     Ok(ContainerInfo {
         name: name.to_string(),
@@ -249,6 +258,8 @@ pub fn load_container(paths: &DeckPaths, name: &str) -> Result<ContainerInfo> {
         default_dxvk: meta.default_dxvk,
         default_resolution: meta.default_resolution,
         default_perf_preset: meta.default_perf_preset,
+        default_tweaks: meta.default_tweaks,
+        default_env: meta.default_env,
     })
 }
 
@@ -297,6 +308,8 @@ pub fn set_wine_version(paths: &DeckPaths, name: &str, version: &str) -> Result<
         default_dxvk: None,
         default_resolution: None,
         default_perf_preset: None,
+        default_tweaks: None,
+        default_env: BTreeMap::new(),
     });
     meta.wine_version = Some(version.to_string());
     write_meta(&info.path, &meta)
@@ -320,6 +333,10 @@ pub struct ContainerDefaults {
     pub perf_preset: Option<crate::tweaks::PerfPreset>,
     /// External Android X11 client; `None` uses Auto.
     pub x11_backend: Option<X11Backend>,
+    /// Full tweak set; `None` falls back to the performance preset.
+    pub tweaks: Option<crate::tweaks::Tweaks>,
+    /// Extra environment variables applied to direct launches.
+    pub env: BTreeMap<String, String>,
 }
 
 impl ContainerDefaults {
@@ -331,6 +348,8 @@ impl ContainerDefaults {
             resolution: info.default_resolution.clone(),
             perf_preset: info.default_perf_preset,
             x11_backend: info.default_x11_backend,
+            tweaks: info.default_tweaks.clone(),
+            env: info.default_env.clone(),
         }
     }
 }
@@ -371,6 +390,37 @@ pub fn set_container_defaults(
     meta.default_resolution = resolution;
     meta.default_perf_preset = defaults.perf_preset;
     meta.default_x11_backend = defaults.x11_backend;
+    meta.default_tweaks = defaults.tweaks.clone();
+    meta.default_env = defaults.env.clone();
+    write_meta(&info.path, &meta)
+}
+
+/// Store the tweaks used for direct container launches.
+///
+/// `None` clears the override so the container's performance preset applies.
+/// All other metadata is preserved.
+pub fn set_container_tweaks(
+    paths: &DeckPaths,
+    name: &str,
+    tweaks: Option<&crate::tweaks::Tweaks>,
+) -> Result<()> {
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.default_tweaks = tweaks.cloned();
+    write_meta(&info.path, &meta)
+}
+
+/// Store extra environment variables for direct container launches.
+///
+/// An empty map clears the override. All other metadata is preserved.
+pub fn set_container_env(
+    paths: &DeckPaths,
+    name: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let info = load_container(paths, name)?;
+    let mut meta = read_or_new_meta(&info);
+    meta.default_env = env.clone();
     write_meta(&info.path, &meta)
 }
 
@@ -542,6 +592,8 @@ fn read_or_new_meta(info: &ContainerInfo) -> ContainerMeta {
         default_dxvk: info.default_dxvk.clone(),
         default_resolution: info.default_resolution.clone(),
         default_perf_preset: info.default_perf_preset,
+        default_tweaks: info.default_tweaks.clone(),
+        default_env: info.default_env.clone(),
     })
 }
 
@@ -818,6 +870,8 @@ mod tests {
         assert_eq!(info.default_dxvk, None);
         assert_eq!(info.default_resolution, None);
         assert_eq!(info.default_perf_preset, None);
+        assert_eq!(info.default_tweaks, None);
+        assert!(info.default_env.is_empty());
     }
 
     #[test]
@@ -837,6 +891,8 @@ mod tests {
                 resolution: Some("1600x720".into()),
                 perf_preset: Some(crate::tweaks::PerfPreset::Battery),
                 x11_backend: Some(X11Backend::TermuxX11Extra),
+                tweaks: None,
+                env: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -1067,6 +1123,10 @@ mod tests {
             resolution: Some("1920x1080".into()),
             perf_preset: Some(crate::tweaks::PerfPreset::Overdrive),
             x11_backend: Some(X11Backend::TermuxX11Extra),
+            tweaks: Some(crate::tweaks::Tweaks::preset(
+                crate::tweaks::PerfPreset::Battery,
+            )),
+            env: BTreeMap::from([("CUSTOM_VAR".to_string(), "hello".to_string())]),
         };
         set_container_defaults(&paths, "direct", &defaults).unwrap();
 
@@ -1081,6 +1141,8 @@ mod tests {
             resolution: None,
             perf_preset: None,
             x11_backend: None,
+            tweaks: None,
+            env: BTreeMap::new(),
         };
         set_container_defaults(&paths, "direct", &cleared).unwrap();
         let info = load_container(&paths, "direct").unwrap();
@@ -1089,7 +1151,41 @@ mod tests {
         assert_eq!(info.default_resolution, None);
         assert_eq!(info.default_perf_preset, None);
         assert_eq!(info.default_x11_backend, None);
+        assert_eq!(info.default_tweaks, None);
+        assert!(info.default_env.is_empty());
         assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
+    }
+
+    #[test]
+    fn set_tweaks_and_env_preserve_other_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+        set_windows_version(&paths, "direct", "Windows 11").unwrap();
+        set_services_mode(&paths, "direct", "essential").unwrap();
+
+        let tweaks = crate::tweaks::Tweaks::preset(crate::tweaks::PerfPreset::Overdrive);
+        set_container_tweaks(&paths, "direct", Some(&tweaks)).unwrap();
+        let env = BTreeMap::from([
+            ("CUSTOM_VAR".to_string(), "hello".to_string()),
+            ("BOX64_DYNAREC_BIGBLOCK".to_string(), "3".to_string()),
+        ]);
+        set_container_env(&paths, "direct", &env).unwrap();
+
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_tweaks.as_ref(), Some(&tweaks));
+        assert_eq!(info.default_env, env);
+        assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
+        assert_eq!(info.services_mode.as_deref(), Some("essential"));
+        assert_eq!(info.arch, WineArch::Win64);
+
+        set_container_tweaks(&paths, "direct", None).unwrap();
+        set_container_env(&paths, "direct", &BTreeMap::new()).unwrap();
+        let info = load_container(&paths, "direct").unwrap();
+        assert_eq!(info.default_tweaks, None);
+        assert!(info.default_env.is_empty());
+        assert_eq!(info.windows_version.as_deref(), Some("Windows 11"));
+        assert_eq!(info.services_mode.as_deref(), Some("essential"));
     }
 
     #[test]
@@ -1125,6 +1221,8 @@ mod tests {
                 resolution: Some("1600x900".into()),
                 perf_preset: Some(crate::tweaks::PerfPreset::Battery),
                 x11_backend: None,
+                tweaks: None,
+                env: BTreeMap::new(),
             },
         )
         .unwrap();
@@ -1306,6 +1404,8 @@ mod tests {
                 resolution: Some("1600x900".into()),
                 perf_preset: Some(crate::tweaks::PerfPreset::Battery),
                 x11_backend: Some(X11Backend::TermuxX11Extra),
+                tweaks: None,
+                env: BTreeMap::new(),
             },
         )
         .unwrap();

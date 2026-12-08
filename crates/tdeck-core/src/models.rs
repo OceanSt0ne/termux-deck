@@ -237,7 +237,8 @@ pub struct DriverProfile {
     pub lib_dir: PathBuf,
     /// Generated Vulkan ICD manifest.
     pub icd_path: PathBuf,
-    /// First matching `libvulkan_*.so`, relative to `lib_dir`.
+    /// First matching Vulkan ICD library (`libvulkan_*.so` or `vulkan.*.so`),
+    /// relative to `lib_dir`.
     pub vulkan_lib: Option<String>,
     pub kind: DriverKind,
     pub api_version: String,
@@ -356,6 +357,12 @@ pub struct ContainerInfo {
     pub default_resolution: Option<String>,
     /// Performance preset used when the container is launched without a game.
     pub default_perf_preset: Option<crate::tweaks::PerfPreset>,
+    /// Tweaks used for direct launches; `None` falls back to the preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tweaks: Option<crate::tweaks::Tweaks>,
+    /// Extra environment variables for direct launches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_env: BTreeMap<String, String>,
 }
 
 impl ContainerInfo {
@@ -375,6 +382,8 @@ impl ContainerInfo {
             default_dxvk: None,
             default_resolution: None,
             default_perf_preset: None,
+            default_tweaks: None,
+            default_env: BTreeMap::new(),
         }
     }
 

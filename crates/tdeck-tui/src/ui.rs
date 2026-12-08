@@ -8,7 +8,9 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{hub_kind_label, App, Form, Tab, VersionPicker};
+use crate::app::{
+    hub_kind_label, App, Form, Tab, TweakFieldKind, TweaksEditor, VersionPicker,
+};
 use tdeck_core::hub::{DownloadProgress, HubSource, ReleaseVersion};
 
 const ACCENT: Color = Color::Cyan;
@@ -50,6 +52,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if let Some(form) = &app.modal {
         draw_modal(frame, area, form);
+    }
+    if let Some(editor) = &app.tweaks_editor {
+        draw_tweaks_editor(frame, area, editor);
     }
     if let Some(picker) = &app.version_picker {
         draw_version_picker(frame, area, picker);
@@ -239,7 +244,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, game: Option<&tdeck_co
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter launches · d cycles driver · c cycles container · Tab switches to Logs",
+        "Enter launches · e edit · t tweaks · d cycles driver · c cycles container · Tab switches to Logs",
         Style::default().fg(DIM),
     )));
 
@@ -451,6 +456,7 @@ fn draw_container_details(
         ("d", "Driver"),
         ("r", "Runner"),
         ("x", "DXVK"),
+        ("t", "Tweaks"),
         ("k", "Kill"),
         ("n", "New"),
     ];
@@ -725,6 +731,7 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("i", "import"),
             ("m", "hub"),
             ("e", "edit"),
+            ("t", "tweaks"),
             ("d/c", "driver/container"),
             ("1-4/Tab", "tabs"),
             ("q", "quit"),
@@ -739,6 +746,7 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("d/D", "driver"),
             ("r/R", "runner"),
             ("x/X", "dxvk"),
+            ("t", "tweaks"),
             ("1-4/Tab", "tabs"),
             ("q", "quit"),
         ],
@@ -1038,6 +1046,122 @@ fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Full-screen-ish editor for every Mod Menu / Engine Room knob. Only the rows
+/// that fit are rendered; the window follows the active row and PageUp/PageDown.
+fn draw_tweaks_editor(frame: &mut Frame, area: Rect, editor: &TweaksEditor) {
+    let width = ((area.width as u32 * 74) / 100)
+        .max(40)
+        .min(area.width as u32) as u16;
+    let height = ((area.height as u32 * 84) / 100)
+        .max(10)
+        .min(area.height as u32) as u16;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            format!(
+                " {} · {}/{} ",
+                editor.title,
+                editor.active + 1,
+                editor.fields.len()
+            ),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).split(inner);
+    let visible = chunks[0].height as usize;
+    let scroll = if visible == 0 || editor.fields.is_empty() {
+        editor.scroll.min(editor.fields.len())
+    } else if editor.active < editor.scroll {
+        editor.active
+    } else if editor.active >= editor.scroll + visible {
+        editor.active + 1 - visible
+    } else {
+        editor.scroll
+    };
+    let end = (scroll + visible).min(editor.fields.len());
+
+    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(scroll));
+    for (index, tweak) in editor
+        .fields
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(end.saturating_sub(scroll))
+    {
+        let active = index == editor.active;
+        let value_style = if active {
+            Style::default()
+                .bg(Color::Rgb(20, 55, 70))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let label_style = if active {
+            value_style
+        } else {
+            Style::default().fg(DIM)
+        };
+        let mut value = tweak.value.clone();
+        if tweak.kind == TweakFieldKind::Choice && value.is_empty() {
+            value = "(default)".to_string();
+        }
+        if active && tweak.kind == TweakFieldKind::Text {
+            value.push('▌');
+        }
+        let mut spans = vec![
+            Span::styled(format!("{:<22}", format!("{}:", tweak.label)), label_style),
+            Span::styled(value, value_style),
+        ];
+        if tweak.kind == TweakFieldKind::Choice {
+            let hint_style = if active {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(DIM)
+            };
+            spans.push(Span::styled("  [←/→]", hint_style));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines), chunks[0]);
+
+    let mut footer = vec![Line::from(Span::styled(
+        editor.hint.clone(),
+        Style::default().fg(DIM),
+    ))];
+    if let Some(error) = &editor.error {
+        footer.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(tweak) = editor.fields.get(editor.active) {
+        footer.push(Line::from(Span::styled(
+            tweak.hint.clone(),
+            Style::default().fg(DIM),
+        )));
+    } else {
+        footer.push(Line::from(""));
+    }
+    frame.render_widget(
+        Paragraph::new(footer).wrap(Wrap { trim: true }),
+        chunks[1],
+    );
 }
 
 #[cfg(test)]

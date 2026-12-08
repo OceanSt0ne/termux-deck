@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::config::find_game;
 use crate::containers::ensure_container;
@@ -282,6 +283,87 @@ pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
     }
 }
 
+/// How long [`wait_for_wineserver`] waits before killing `wineserver -w`.
+pub const WINESERVER_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Build the `wineserver -w` argument list for a plan.
+///
+/// Mirrors [`shutdown_wineserver`]: a Box64/FEX wrapper stays in front
+/// (`wrapper wineserver -w`); a direct wineserver yields `wineserver -w`.
+fn wineserver_wait_arguments(plan: &LaunchPlan) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(wrapper) = &plan.wineserver_wrapper {
+        parts.push(wrapper.to_string_lossy().to_string());
+    }
+    let wineserver = plan
+        .wineserver
+        .clone()
+        .or_else(|| runners::which("wineserver"))
+        .unwrap_or_else(|| PathBuf::from("wineserver"));
+    parts.push(wineserver.to_string_lossy().to_string());
+    parts.push("-w".to_string());
+    parts
+}
+
+/// Wait for the prefix's Wine session to close before killing the wineserver.
+///
+/// Only virtual-desktop sessions keep a session alive after the launched Wine
+/// process exits; a plain tool or windowed game must not block on a server the
+/// user still owns. Bounded by [`WINESERVER_WAIT_TIMEOUT`] so a stuck session
+/// can never hang the launcher.
+pub fn wait_for_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
+    if !plan.virtual_desktop {
+        return;
+    }
+    let mut parts = wineserver_wait_arguments(plan);
+    log(&format!(
+        "waiting for Wine session to close ({})",
+        parts.join(" ")
+    ));
+    let program = parts.remove(0);
+    let mut command = Command::new(&program);
+    command
+        .args(&parts)
+        .current_dir(&plan.cwd)
+        .env_clear()
+        .envs(&plan.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            log(&format!("wineserver -w failed: {err}"));
+            return;
+        }
+    };
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                log(&format!("wineserver -w exited with {status}"));
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log(&format!("wineserver -w failed: {err}"));
+                return;
+            }
+        }
+        if start.elapsed() >= WINESERVER_WAIT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            log(&format!(
+                "wineserver -w still running after {}s; killing it",
+                WINESERVER_WAIT_TIMEOUT.as_secs()
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Kill the wineserver of this prefix after the game exits. Best effort.
 pub fn shutdown_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
     let mut parts: Vec<String> = Vec::new();
@@ -439,6 +521,7 @@ pub fn launch_game_with_x11_backend(
 
     initialize_prefix(&plan, log);
     let result = execute(&plan, log);
+    wait_for_wineserver(&plan, log);
     shutdown_wineserver(&plan, log);
     if let Some(x11) = x11 {
         x11.stop(log);
@@ -700,6 +783,82 @@ mod tests {
             lines.first().map(String::as_str),
             Some("wineserver -k (/usr/bin/box64 /nonexistent/wineserver -k)")
         );
+    }
+
+    #[test]
+    fn wineserver_wait_arguments_are_wrapper_aware() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        plan.wineserver = Some(PathBuf::from("/nonexistent/wineserver"));
+        plan.wineserver_wrapper = None;
+        assert_eq!(
+            wineserver_wait_arguments(&plan),
+            vec!["/nonexistent/wineserver", "-w"]
+        );
+
+        plan.wineserver_wrapper = Some(PathBuf::from("/usr/bin/box64"));
+        assert_eq!(
+            wineserver_wait_arguments(&plan),
+            vec!["/usr/bin/box64", "/nonexistent/wineserver", "-w"]
+        );
+    }
+
+    #[test]
+    fn wait_for_wineserver_skips_non_virtual_desktop_plans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        plan.wineserver = Some(PathBuf::from("/nonexistent/wineserver"));
+        let mut lines = Vec::new();
+        wait_for_wineserver(&plan, &mut |line| lines.push(line.to_string()));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn wait_for_wineserver_logs_a_virtual_desktop_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::HeadlessTermux,
+            None,
+        ))
+        .unwrap();
+        plan.wineserver = Some(PathBuf::from("/nonexistent/wineserver"));
+        plan.wineserver_wrapper = None;
+        let mut lines = Vec::new();
+        wait_for_wineserver(&plan, &mut |line| lines.push(line.to_string()));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("waiting for Wine session to close")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("wineserver -w failed")));
+    }
+
+    #[test]
+    fn wineserver_wait_timeout_is_bounded() {
+        assert_eq!(WINESERVER_WAIT_TIMEOUT.as_secs(), 60);
     }
 
     #[test]

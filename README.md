@@ -35,7 +35,7 @@ flag.
 
 ## Why TermuxDeck
 
-* **Driver isolation.** A driver is a directory with `libvulkan_*.so`. TermuxDeck
+* **Driver isolation.** A driver has a Vulkan ICD (`libvulkan_*.so` or AdrenoTools `vulkan.*.so`). TermuxDeck
   generates a private `icd.json` with an absolute `library_path` and exports
   `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` and `LD_LIBRARY_PATH` for that game
   only. Swapping Turnip, Mesa KGSL or software rendering never breaks another
@@ -158,7 +158,7 @@ before any custom driver is imported.
 
 Auto-discovery scans `/sdcard/Download`, `$HOME`, `$HOME/TermuxDeck`,
 `$PREFIX/lib`, `$PREFIX/opt`, `$HOME/mesa*` and `$HOME/kgsl*`. It recognises
-driver directories with `lib/libvulkan_*.so`, runner directories with
+driver directories with `lib/libvulkan_*.so` or AdrenoTools `meta.json` + `vulkan.*.so`, runner directories with
 `bin/wine` or `bin/wine64`, and DXVK DLL directories. Archives in `.tar.zst`,
 `.tzst`, `.tar.xz`, `.txz`, `.tar.gz`, `.tgz`, `.zip` and `.deb` form are
 extracted into `cache/` and then imported. Discovery is idempotent, local-only,
@@ -173,7 +173,7 @@ is absent it uses the built-in catalogue. Built-in sources:
 | Source | Kind | What it brings |
 |---|---|---|
 | `K11MCH1/AdrenoToolsDrivers` | driver | Turnip / Mesa Vulkan driver for Adreno |
-| `MrPurple666/purple-turnip` | driver | Purple Turnip; `.zip`, `.adpkg` and `.tar.*` archives |
+| `MrPurple666/purple-turnip` | driver | Purple Turnip; AdrenoTools `meta.json` + `vulkan.*.so`, `.zip`, `.adpkg` and `.tar.*` |
 | `sabamdarif/termux-desktop` | driver | Mesa Freedreno/Turnip `mesa-freedreno`/`turnip` assets for `arm64`/`aarch64` |
 | `doitsujin/dxvk` | DXVK | Direct3D 9/10/11 to Vulkan |
 | `pythonlover02/DXVK-Sarek` | DXVK | DXVK-Sarek for Vulkan 1.1/1.2 |
@@ -356,8 +356,11 @@ new container only when those targets exist; any drive can be remapped.
 Containers can be cloned, and DLL overrides plus custom `[env]` entries are
 editable from the Hangar. Per-container defaults are stored in each container's
 `.tdeck-container.toml`, separately from a game's `[tweaks]`; a direct container
-launch takes the driver, runner, DXVK, resolution, X11 client and Box64 preset
-from that metadata, and CLI overrides do not rewrite it.
+launch takes the driver, runner, DXVK, resolution, X11 client, full tweak table
+and `[env]` map from that metadata, and CLI overrides do not rewrite it. The TUI
+`t` Mod Menu edits every game tweak, DLL override and `[env]` entry, or the
+selected container's stored defaults, with the same presets and knobs as the
+cockpit.
 
 ## Game profiles
 
@@ -489,6 +492,7 @@ Terminal keys:
 | `m` | open Remote Hub from the Library |
 | `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
 | `n` | new container |
+| `t` | Tweaks / Mod Menu for the selected game (Library) or container defaults (Containers) |
 | `q` / `Esc` | quit; `Esc` closes the version picker first |
 
 `[4] Logs` remains the progress pane for launches and downloads. A live Hub
@@ -498,8 +502,10 @@ seconds after `Done`.
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
 between fields, `Enter` submits, and `Backspace` or typing edits the value.
 The New Container form has Driver and Runner choices; `←` / `→` cycles the
-active choice field. Container rows also truncate long prefix paths with `...`,
-and the footer drops whole hints on narrow terminals instead of overlapping.
+active choice field. In the Tweaks editor, `Up` / `Down` / `Tab` moves rows,
+`PageUp` / `PageDown` scrolls, `Enter` saves and `Esc` cancels. Container rows
+also truncate long prefix paths with `...`, and the footer drops whole hints on
+narrow terminals instead of overlapping.
 
 Cockpit actions:
 
@@ -534,13 +540,17 @@ TermuxDeck probes for a live display socket in `$XDG_RUNTIME_DIR`, then in
   and `pm list packages`, falling back to
   `com.termux.x11/com.termux.x11.MainActivity` when the package is absent. It
   then starts the binary as `<selected binary> :0 -ac` and waits up to 15
-  seconds for `.X11-unix/X0` while polling every 200 ms. A wrapper that exits
-  with status 0 does not cancel the wait. The game runs as
-  `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`. Container
-  File Manager, WineCfg and Regedit use the same virtual desktop; Command
-  Prompt remains a direct tool. A fresh prefix runs `wineboot -u` once before
-  the real launch. When the process exits TermuxDeck runs `wineserver -k` and
-  stops only the X server it started.
+  seconds for `.X11-unix/X0` while polling every 200 ms. Both the X11 server and
+  Wine receive `TMPDIR`, `TEMP` and `TMP` set to `$PREFIX/tmp`, not an inherited
+  host value. A wrapper that exits with status 0 does not cancel the wait. The
+  game runs as `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`.
+  A container desktop starts `explorer /desktop=TermuxDeck,<resolution>
+  explorer.exe`, so its shell stays alive until the user closes the window.
+  Container File Manager, WineCfg and Regedit use the same virtual desktop;
+  Command Prompt remains a direct tool. A fresh prefix runs `wineboot -u` once
+  before the real launch. After the main process exits TermuxDeck waits up to
+  60 seconds for `wineserver -w`, then runs `wineserver -k` and stops only the
+  X server it started.
 
 Client detection checks `$PREFIX/bin/termux-x11-extra` and
 `$PREFIX/bin/termux-x11`. `X11Backend` is `Auto` by default and prefers
@@ -565,15 +575,19 @@ tdeck container desktop witcher --x11-backend termux-x11
 ## Drivers
 
 A driver is a directory under `drivers/<name>/` with a `lib/` folder that owns
-`libvulkan_*.so` (and usually EGL/GLES libraries). Import one with:
+a Vulkan ICD library: Mesa's `libvulkan_*.so` or an AdrenoTools package with
+`meta.json` and `vulkan.*.so` (for example `vulkan.adreno.so` or
+`vulkan.purple.so`), plus any companion `.so` files and usually EGL/GLES
+libraries. Import one with:
 
 ```bash
 tdeck import-driver turnip-25 ~/Downloads/turnip
 ```
 
 The source may be the driver root (containing `lib/`) or the library directory
-itself. TermuxDeck copies it to `drivers/turnip-25/lib`, detects the Vulkan
-library (preferring Turnip / Freedreno) and writes an absolute-path
+itself. TermuxDeck copies the whole tree to `drivers/turnip-25/lib`, including
+`meta.json` and every helper `.so`, detects the Vulkan library (Turnip /
+Freedreno first, then Adreno / Purple) and writes an absolute-path
 `drivers/turnip-25/icd.json`:
 
 ```json
@@ -696,8 +710,8 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
   and `binutils`; the Box64 source-build fallback also needs `cmake` and a
   compiler. Check the network and the entries in `hub.toml`.
 * **Discovery finds nothing** — check the scan roots, place an unpacked driver
-  containing `lib/libvulkan_*.so`, or use **Import / Scan** in the cockpit
-  Flight Deck. In the TUI press `i`.
+  containing `lib/libvulkan_*.so` or AdrenoTools `meta.json` + `vulkan.*.so`,
+  or use **Import / Scan** in the cockpit Flight Deck. In the TUI press `i`.
 * **`wine` not found** — install Wine (`pkg install wine`) or place a build in
   `runners/<name>/`. With `runner = "wine"` or `"system"` and no system Wine,
   TermuxDeck uses the first valid installed `runners/` directory and, if none
@@ -734,10 +748,12 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
   shows what is detected.
 * **`tdeck container desktop` or `tool` does nothing** — both are driven by
   `container_runner`. In `HeadlessTermux` TermuxDeck starts the selected X11
-  client as `<binary> :0 -ac`, focuses the resolved Android activity
-  (`com.termux.x11/com.termux.x11.MainActivity`, or the Extra activity), runs
-  the desktop or tool, then sends `wineserver -k` and stops the X server it
-  started.
+  client as `<binary> :0 -ac` with `TMPDIR=$PREFIX/tmp`, focuses the resolved
+  Android activity (`com.termux.x11/com.termux.x11.MainActivity`, or the Extra
+  activity), runs `explorer /desktop=... explorer.exe` (or the tool), waits for
+  `wineserver -w` up to 60 seconds, then sends `wineserver -k` and stops the X
+  server it started. A `Not connected` canvas usually means the X11 client and
+  server disagree about `$PREFIX/tmp` or the Android activity is not running.
 * **A `--runner` name is not found** — names must resolve; `tdeck runners` shows
   them. A missing named runner fails before launch. For `wine` or `system`,
   TermuxDeck falls back to the first installed `runners/` directory, then to a

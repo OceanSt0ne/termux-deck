@@ -1,5 +1,6 @@
 //! Mutable state of the terminal launcher.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -12,8 +13,9 @@ use tdeck_core::container_runner::{
     launch_container_tool, ContainerStatus, ContainerTool,
 };
 use tdeck_core::containers::{
-    create_container_with, scan_containers, set_container_driver, set_container_dxvk,
-    set_container_runner,
+    create_container_with, load_container, scan_containers, set_container_defaults,
+    set_container_driver, set_container_dxvk, set_container_env, set_container_runner,
+    set_container_tweaks, ContainerDefaults,
 };
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
@@ -23,8 +25,14 @@ use tdeck_core::hub::{
     ReleaseVersion,
 };
 use tdeck_core::launch::launch_game;
+use tdeck_core::models::validate_resolution;
 use tdeck_core::runners::scan_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
+use tdeck_core::tweaks::{
+    DllOverride, PerfPreset, Tweaks, AUDIO_BACKENDS, DXVK_HUD_ITEMS, ENGINE_PRESETS,
+    GLSL_VERSION_OVERRIDES, GL_VERSION_OVERRIDES, MOUSE_WARP_MODES, OFFSCREEN_MODES,
+    PRESENT_MODES, RESOLUTIONS, TU_DEBUG_FLAGS, VKD3D_OPTIONS,
+};
 use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, RunnerKind, WineArch};
 
 /// How long a completed (`Done`) progress bar stays visible before it clears.
@@ -124,6 +132,230 @@ impl Form {
     }
 }
 
+/// Which profile an open [`TweaksEditor`] writes back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TweaksTarget {
+    /// Index into the current library list.
+    Game(usize),
+    /// Container name, resolved by the core on save.
+    Container(String),
+}
+
+/// Input style for one tweak row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TweakFieldKind {
+    /// One of a fixed list, cycled with Left/Right.
+    Choice,
+    /// Free text, edited with the keyboard.
+    Text,
+}
+
+/// One editable row in the tweaks editor.
+#[derive(Debug, Clone)]
+pub struct TweakField {
+    pub label: String,
+    pub value: String,
+    pub choices: Vec<String>,
+    pub hint: String,
+    pub kind: TweakFieldKind,
+}
+
+/// Scrollable editor for every Mod Menu / Engine Room knob.
+#[derive(Debug, Clone)]
+pub struct TweaksEditor {
+    pub title: String,
+    pub target: TweaksTarget,
+    pub fields: Vec<TweakField>,
+    pub active: usize,
+    pub scroll: usize,
+    pub hint: String,
+    pub error: Option<String>,
+    /// Base tweaks used when a preset is applied.
+    tweaks: Tweaks,
+    /// Custom `[env]` entries, preserved across preset refreshes.
+    env: BTreeMap<String, String>,
+    /// Resolution choice, preserved across preset refreshes.
+    resolution: String,
+}
+
+const TWEAK_PAGE: usize = 10;
+const TWEAK_VISIBLE_ROWS: usize = 14;
+
+impl TweaksEditor {
+    fn new(
+        title: String,
+        target: TweaksTarget,
+        tweaks: Tweaks,
+        env: BTreeMap<String, String>,
+        resolution: String,
+    ) -> Self {
+        let fields = tweak_fields(&tweaks, &env, &resolution);
+        Self {
+            title,
+            target,
+            fields,
+            active: 0,
+            scroll: 0,
+            hint: "Up/Down/Tab field · ←/→ choose · type to edit · PgUp/PgDn scroll · Enter save · Esc cancel"
+                .to_string(),
+            error: None,
+            tweaks,
+            env,
+            resolution,
+        }
+    }
+
+    fn field(&self, label: &str) -> Option<&TweakField> {
+        self.fields.iter().find(|field| field.label == label)
+    }
+
+    fn get(&self, label: &str) -> Option<&str> {
+        self.field(label).map(|field| field.value.as_str())
+    }
+
+    fn field_index(&self, label: &str) -> Option<usize> {
+        self.fields.iter().position(|field| field.label == label)
+    }
+
+    fn active_label(&self) -> Option<&str> {
+        self.fields.get(self.active).map(|field| field.label.as_str())
+    }
+
+    fn active_is_text(&self) -> bool {
+        self.fields
+            .get(self.active)
+            .is_some_and(|field| field.kind == TweakFieldKind::Text)
+    }
+
+    fn move_active(&mut self, delta: isize) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let len = self.fields.len() as isize;
+        let mut next = self.active as isize + delta;
+        if next < 0 {
+            next = len - 1;
+        } else if next >= len {
+            next = 0;
+        }
+        self.active = next as usize;
+        self.ensure_visible();
+    }
+
+    fn page(&mut self, delta: isize) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let last = self.fields.len() as isize - 1;
+        let next = (self.active as isize + delta).clamp(0, last);
+        self.active = next as usize;
+        self.ensure_visible();
+    }
+
+    fn ensure_visible(&mut self) {
+        if self.active < self.scroll {
+            self.scroll = self.active;
+        } else if self.active >= self.scroll + TWEAK_VISIBLE_ROWS {
+            self.scroll = self.active + 1 - TWEAK_VISIBLE_ROWS;
+        }
+    }
+
+    /// Cycle a choice row. Returns false for text rows.
+    fn cycle_active(&mut self, forward: bool) -> bool {
+        let Some(field) = self.fields.get_mut(self.active) else {
+            return false;
+        };
+        if field.kind != TweakFieldKind::Choice || field.choices.is_empty() {
+            return false;
+        }
+        let count = field.choices.len();
+        let index = field.choices.iter().position(|choice| choice == &field.value);
+        let next = match index {
+            Some(index) if forward => (index + 1) % count,
+            Some(index) => (index + count - 1) % count,
+            None => 0,
+        };
+        field.value = field.choices[next].clone();
+        true
+    }
+
+    fn push_char(&mut self, c: char) {
+        if !self.active_is_text() {
+            return;
+        }
+        if let Some(field) = self.fields.get_mut(self.active) {
+            field.value.push(c);
+        }
+        self.error = None;
+    }
+
+    fn backspace(&mut self) {
+        if !self.active_is_text() {
+            return;
+        }
+        if let Some(field) = self.fields.get_mut(self.active) {
+            field.value.pop();
+        }
+        self.error = None;
+    }
+
+    /// Record that a knob now differs from the selected preset.
+    fn mark_custom(&mut self) {
+        self.tweaks.perf_preset = PerfPreset::Custom;
+        if let Some(index) = self.field_index("Preset") {
+            self.fields[index].value = PerfPreset::Custom.label().to_string();
+        }
+    }
+
+    /// Apply the preset currently shown in the Preset row and refresh knobs.
+    fn apply_selected_preset(&mut self) {
+        // Fold current rows into the base first, so applying the preset only
+        // rewrites the knobs that preset actually controls.
+        if let Ok((tweaks, env, resolution)) = parse_tweaks_editor(self) {
+            self.tweaks = tweaks;
+            self.env = env;
+            self.resolution = resolution;
+        }
+        let label = self.get("Preset").unwrap_or_default().to_string();
+        let Some(preset) = ENGINE_PRESETS
+            .iter()
+            .copied()
+            .find(|preset| preset.label() == label)
+        else {
+            return;
+        };
+        self.tweaks.apply_preset(preset);
+        self.tweaks.perf_preset = preset;
+        self.rebuild_knobs();
+    }
+
+    /// Regenerate preset-driven rows while keeping raw text edits intact.
+    fn rebuild_knobs(&mut self) {
+        let previous = std::mem::take(&mut self.fields);
+        let mut fields = tweak_fields(&self.tweaks, &self.env, &self.resolution);
+        for field in &mut fields {
+            if field.kind == TweakFieldKind::Text && field.label != "Frame limit" {
+                if let Some(old) = previous.iter().find(|old| old.label == field.label) {
+                    field.value = old.value.clone();
+                }
+            }
+        }
+        self.fields = fields;
+        if self.active >= self.fields.len() {
+            self.active = 0;
+        }
+        self.ensure_visible();
+    }
+
+    /// DLL overrides and extra env do not change the perf preset.
+    fn preset_sensitive(label: &str) -> bool {
+        !matches!(
+            label,
+            "Preset" | "Resolution" | "DLL overrides" | "Env variables"
+        )
+    }
+}
+
 /// Messages from a background maintenance task.
 #[derive(Debug)]
 enum TaskEvent {
@@ -192,6 +424,7 @@ pub struct App {
     pub launching: bool,
     launch_rx: Option<Receiver<LaunchEvent>>,
     pub modal: Option<Form>,
+    pub tweaks_editor: Option<TweaksEditor>,
     pub task_busy: bool,
     pub task_label: Option<String>,
     task_rx: Option<Receiver<TaskEvent>>,
@@ -263,6 +496,7 @@ impl App {
             launching: false,
             launch_rx: None,
             modal: None,
+            tweaks_editor: None,
             task_busy: false,
             task_label: None,
             task_rx: None,
@@ -908,6 +1142,190 @@ impl App {
             Err(err) => {
                 self.status = format!("could not save profile: {err}");
                 self.push_log(format!("could not save profile: {err}"));
+            }
+        }
+    }
+
+    // ── tweaks editor ───────────────────────────────────────────────────────
+
+    pub fn tweaks_editor_open(&self) -> bool {
+        self.tweaks_editor.is_some()
+    }
+
+    /// Open the full Mod Menu / Engine Room editor for the active tab.
+    pub fn open_tweaks_editor(&mut self) {
+        match self.tab {
+            Tab::Library => {
+                let Some(game) = self.selected_game().cloned() else {
+                    self.status = "nothing to tune".to_string();
+                    return;
+                };
+                self.status = format!("editing tweaks for {}", game.title);
+                self.tweaks_editor = Some(TweaksEditor::new(
+                    format!("Tweaks — {}", game.title),
+                    TweaksTarget::Game(self.selected),
+                    game.tweaks,
+                    game.env,
+                    game.resolution,
+                ));
+            }
+            Tab::Containers => {
+                let Some(container) = self.selected_container().cloned() else {
+                    self.status = "no container selected".to_string();
+                    return;
+                };
+                let tweaks = container.default_tweaks.clone().unwrap_or_else(|| {
+                    Tweaks::preset(container.default_perf_preset.unwrap_or_default())
+                });
+                let resolution = container
+                    .default_resolution
+                    .clone()
+                    .unwrap_or_else(|| "1280x720".to_string());
+                self.status = format!("editing tweaks for container '{}'", container.name);
+                self.tweaks_editor = Some(TweaksEditor::new(
+                    format!("Tweaks — container {}", container.name),
+                    TweaksTarget::Container(container.name.clone()),
+                    tweaks,
+                    container.default_env.clone(),
+                    resolution,
+                ));
+            }
+            Tab::Hub | Tab::Logs => {
+                self.status = "tweaks are available on Library and Containers".to_string();
+            }
+        }
+    }
+
+    /// Route one key press while the tweaks editor is open.
+    pub fn handle_tweaks_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.tweaks_editor = None;
+                self.status = "tweaks closed".to_string();
+                return;
+            }
+            KeyCode::Enter => {
+                self.submit_tweaks();
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(editor) = self.tweaks_editor.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => editor.move_active(-1),
+            KeyCode::Down | KeyCode::Tab => editor.move_active(1),
+            KeyCode::PageUp => editor.page(-(TWEAK_PAGE as isize)),
+            KeyCode::PageDown => editor.page(TWEAK_PAGE as isize),
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                let preset_active = editor.active_label() == Some("Preset");
+                if editor.cycle_active(forward) {
+                    if preset_active {
+                        editor.apply_selected_preset();
+                    } else if let Some(label) = editor.active_label().map(str::to_string) {
+                        if TweaksEditor::preset_sensitive(&label) {
+                            editor.mark_custom();
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                let sensitive = editor
+                    .active_label()
+                    .is_some_and(TweaksEditor::preset_sensitive);
+                editor.backspace();
+                if sensitive {
+                    editor.mark_custom();
+                }
+            }
+            KeyCode::Char(c) => {
+                let sensitive = editor
+                    .active_label()
+                    .is_some_and(TweaksEditor::preset_sensitive);
+                editor.push_char(c);
+                if sensitive {
+                    editor.mark_custom();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validate the open editor and persist it to the selected profile.
+    pub fn submit_tweaks(&mut self) {
+        let Some(mut editor) = self.tweaks_editor.take() else {
+            return;
+        };
+        let (tweaks, env, resolution) = match parse_tweaks_editor(&editor) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                editor.error = Some(message);
+                self.tweaks_editor = Some(editor);
+                return;
+            }
+        };
+        match self.persist_tweaks(&editor.target, &tweaks, &env, &resolution) {
+            Ok(message) => {
+                self.status = message.clone();
+                self.push_log(message);
+            }
+            Err(message) => {
+                editor.error = Some(message);
+                self.tweaks_editor = Some(editor);
+            }
+        }
+    }
+
+    fn persist_tweaks(
+        &mut self,
+        target: &TweaksTarget,
+        tweaks: &Tweaks,
+        env: &BTreeMap<String, String>,
+        resolution: &str,
+    ) -> std::result::Result<String, String> {
+        match target {
+            TweaksTarget::Game(index) => {
+                let Some(mut game) = self.games.get(*index).cloned() else {
+                    return Err("no game selected".to_string());
+                };
+                let resolution = resolution.trim();
+                if !resolution.is_empty() {
+                    validate_resolution(resolution)
+                        .map_err(|err| format!("Resolution: {err}"))?;
+                    game.resolution = resolution.to_string();
+                }
+                game.tweaks = tweaks.clone();
+                game.env = env.clone();
+                let title = game.title.clone();
+                save_game_profile(&self.paths.games_dir(), &game)
+                    .map_err(|err| format!("could not save profile: {err}"))?;
+                self.reload_games();
+                Ok(format!("tweaks saved to {title}"))
+            }
+            TweaksTarget::Container(name) => {
+                let info = load_container(&self.paths, name)
+                    .map_err(|err| format!("could not load container '{name}': {err}"))?;
+                let mut defaults = ContainerDefaults::from_info(&info);
+                defaults.perf_preset = Some(tweaks.perf_preset);
+                let resolution = resolution.trim();
+                if !resolution.is_empty() {
+                    validate_resolution(resolution)
+                        .map_err(|err| format!("Resolution: {err}"))?;
+                    defaults.resolution = Some(resolution.to_string());
+                }
+                // Defaults first so the GUI preset stays in sync; tweaks and
+                // env last so the explicit editor values are the final word.
+                set_container_defaults(&self.paths, name, &defaults)
+                    .map_err(|err| format!("could not save container defaults: {err}"))?;
+                set_container_tweaks(&self.paths, name, Some(tweaks))
+                    .map_err(|err| format!("could not save container tweaks: {err}"))?;
+                set_container_env(&self.paths, name, env)
+                    .map_err(|err| format!("could not save container env: {err}"))?;
+                self.refresh_components();
+                Ok(format!("tweaks saved to container '{name}'"))
             }
         }
     }
@@ -1571,6 +1989,435 @@ fn cached_statuses(
         .collect()
 }
 
+// ── tweaks field plumbing ───────────────────────────────────────────────────
+
+fn choice_field_strings(
+    label: &str,
+    value: &str,
+    choices: Vec<String>,
+    hint: &str,
+) -> TweakField {
+    let mut choices = choices;
+    if !value.is_empty() && !choices.iter().any(|choice| choice == value) {
+        choices.push(value.to_string());
+    }
+    TweakField {
+        label: label.to_string(),
+        value: value.to_string(),
+        choices,
+        hint: hint.to_string(),
+        kind: TweakFieldKind::Choice,
+    }
+}
+
+fn choice_field_static(
+    label: &str,
+    value: &str,
+    choices: &[&str],
+    hint: &str,
+) -> TweakField {
+    choice_field_strings(
+        label,
+        value,
+        choices.iter().map(|choice| choice.to_string()).collect(),
+        hint,
+    )
+}
+
+fn text_field(label: &str, value: impl Into<String>, hint: &str) -> TweakField {
+    TweakField {
+        label: label.to_string(),
+        value: value.into(),
+        choices: Vec::new(),
+        hint: hint.to_string(),
+        kind: TweakFieldKind::Text,
+    }
+}
+
+fn toggle_field(label: &str, on: bool, hint: &str) -> TweakField {
+    choice_field_static(label, if on { "on" } else { "off" }, &["on", "off"], hint)
+}
+
+fn number_choices(max: u8) -> Vec<String> {
+    (0..=max).map(|value| value.to_string()).collect()
+}
+
+fn preset_labels() -> Vec<String> {
+    ENGINE_PRESETS
+        .iter()
+        .map(|preset| preset.label().to_string())
+        .collect()
+}
+
+/// Every Mod Menu / Engine Room knob, in display order.
+fn tweak_fields(
+    tweaks: &Tweaks,
+    env: &BTreeMap<String, String>,
+    resolution: &str,
+) -> Vec<TweakField> {
+    let graphics = &tweaks.graphics;
+    let box64 = &tweaks.box64;
+    let wine = &tweaks.wine;
+    let dlls = tweaks
+        .dll_overrides
+        .iter()
+        .map(DllOverride::to_winedll)
+        .collect::<Vec<_>>()
+        .join(";");
+    let extra_env = env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(";");
+
+    vec![
+        choice_field_strings(
+            "Preset",
+            tweaks.perf_preset.label(),
+            preset_labels(),
+            "performance preset",
+        ),
+        choice_field_static("Resolution", resolution, RESOLUTIONS, "WIDTHxHEIGHT"),
+        text_field(
+            "TU_DEBUG",
+            graphics.tu_debug.join(","),
+            "comma separated Turnip debug flags",
+        ),
+        choice_field_static(
+            "WSI present",
+            &graphics.wsi_present_mode,
+            PRESENT_MODES,
+            "MESA_VK_WSI_PRESENT_MODE",
+        ),
+        toggle_field("Mesa no error", graphics.mesa_no_error, "MESA_NO_ERROR"),
+        choice_field_static(
+            "GL version",
+            &graphics.gl_version_override,
+            GL_VERSION_OVERRIDES,
+            "MESA_GL_VERSION_OVERRIDE",
+        ),
+        choice_field_static(
+            "GLSL version",
+            &graphics.glsl_version_override,
+            GLSL_VERSION_OVERRIDES,
+            "MESA_GLSL_VERSION_OVERRIDE",
+        ),
+        text_field(
+            "DXVK_HUD",
+            graphics.dxvk_hud.join(","),
+            "comma separated DXVK_HUD items",
+        ),
+        toggle_field("DXVK async", graphics.dxvk_async, "DXVK_ASYNC"),
+        toggle_field(
+            "State cache",
+            graphics.dxvk_state_cache,
+            "DXVK_STATE_CACHE",
+        ),
+        text_field(
+            "Frame limit",
+            graphics.dxvk_frame_rate.to_string(),
+            "DXVK_FRAME_RATE, 0 = unlimited",
+        ),
+        text_field(
+            "VKD3D_CONFIG",
+            graphics.vkd3d_config.join(","),
+            "comma separated VKD3D_CONFIG options",
+        ),
+        text_field("DPI", graphics.dpi.to_string(), "WINE_DPI"),
+        choice_field_static(
+            "Offscreen",
+            &graphics.offscreen_mode,
+            OFFSCREEN_MODES,
+            "WINE_OFFSCREEN_MODE",
+        ),
+        text_field(
+            "Video memory",
+            graphics.video_memory_mb.to_string(),
+            "WINE_VIDEO_MEMORY_MB",
+        ),
+        choice_field_static(
+            "Mouse warp",
+            &graphics.mouse_warp,
+            MOUSE_WARP_MODES,
+            "WINE_MOUSE_WARP",
+        ),
+        choice_field_strings(
+            "BIGBLOCK",
+            &box64.bigblock.to_string(),
+            number_choices(3),
+            "BOX64_DYNAREC_BIGBLOCK",
+        ),
+        choice_field_strings(
+            "STRONGMEM",
+            &box64.strongmem.to_string(),
+            number_choices(3),
+            "BOX64_DYNAREC_STRONGMEM",
+        ),
+        choice_field_strings(
+            "SAFEFLAGS",
+            &box64.safeflags.to_string(),
+            number_choices(2),
+            "BOX64_DYNAREC_SAFEFLAGS",
+        ),
+        toggle_field("FASTNAN", box64.fastnan, "BOX64_DYNAREC_FASTNAN"),
+        toggle_field("FASTROUND", box64.fastround, "BOX64_DYNAREC_FASTROUND"),
+        toggle_field("X87DOUBLE", box64.x87double, "BOX64_DYNAREC_X87DOUBLE"),
+        toggle_field("WAIT", box64.wait, "BOX64_DYNAREC_WAIT"),
+        toggle_field("CALLRET", box64.callret, "BOX64_DYNAREC_CALLRET"),
+        toggle_field(
+            "ALIGNED_ATOMICS",
+            box64.aligned_atomics,
+            "BOX64_DYNAREC_ALIGNED_ATOMICS",
+        ),
+        choice_field_strings(
+            "LOG",
+            &box64.log.to_string(),
+            number_choices(3),
+            "BOX64_DYNAREC_LOG",
+        ),
+        toggle_field("NOBANNER", box64.nobanner, "BOX64_NOBANNER"),
+        toggle_field("SHOWSEGV", box64.showsegv, "BOX64_SHOWSEGV"),
+        toggle_field("ESYNC", wine.esync, "WINEESYNC"),
+        toggle_field("FSYNC", wine.fsync, "WINEFSYNC"),
+        toggle_field(
+            "LARGE_ADDRESS_AWARE",
+            wine.large_address_aware,
+            "WINE_LARGE_ADDRESS_AWARE",
+        ),
+        toggle_field(
+            "STAGING_SHARED_MEMORY",
+            wine.staging_shared_memory,
+            "STAGING_SHARED_MEMORY",
+        ),
+        text_field(
+            "CPU topology",
+            wine.cpu_topology.clone(),
+            "WINE_CPU_TOPOLOGY, e.g. 4:4,5,6,7",
+        ),
+        choice_field_static(
+            "Audio backend",
+            &wine.audio_backend,
+            AUDIO_BACKENDS,
+            "WINE_AUDIO_DRIVER",
+        ),
+        text_field(
+            "Pulse latency",
+            wine.pulse_latency_ms.to_string(),
+            "PULSE_LATENCY_MSEC",
+        ),
+        text_field(
+            "DLL overrides",
+            dlls,
+            "dll=mode;dll=mode, e.g. d3d11=n,b",
+        ),
+        text_field(
+            "Env variables",
+            extra_env,
+            "KEY=VALUE;KEY=VALUE custom environment",
+        ),
+    ]
+}
+
+fn parse_choice(editor: &TweaksEditor, label: &str) -> std::result::Result<String, String> {
+    let Some(field) = editor.field(label) else {
+        return Err(format!("missing field {label}"));
+    };
+    if field.choices.iter().any(|choice| choice == &field.value) {
+        Ok(field.value.clone())
+    } else {
+        Err(format!(
+            "{label}: choose one of {} (got '{}')",
+            field.choices.join(", "),
+            field.value
+        ))
+    }
+}
+
+fn parse_toggle(editor: &TweaksEditor, label: &str) -> std::result::Result<bool, String> {
+    match editor.get(label) {
+        Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => Err(format!("{label}: expected on or off, got '{other}'")),
+        None => Err(format!("missing field {label}")),
+    }
+}
+
+fn parse_number(editor: &TweaksEditor, label: &str) -> std::result::Result<u32, String> {
+    let Some(raw) = editor.get(label) else {
+        return Err(format!("missing field {label}"));
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(format!("{label}: enter a number"));
+    }
+    raw.parse::<u32>()
+        .map_err(|_| format!("{label}: '{raw}' is not a number"))
+}
+
+fn parse_u8_range(
+    editor: &TweaksEditor,
+    label: &str,
+    max: u8,
+) -> std::result::Result<u8, String> {
+    let value = parse_number(editor, label)?;
+    if value > max as u32 {
+        return Err(format!("{label}: must be 0..={max}, got {value}"));
+    }
+    Ok(value as u8)
+}
+
+fn parse_flag_list(
+    raw: &str,
+    label: &str,
+    allowed: &[&str],
+) -> std::result::Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !allowed.iter().any(|allowed| *allowed == part) {
+            return Err(format!(
+                "{label}: unknown flag '{part}' (allowed: {})",
+                allowed.join(", ")
+            ));
+        }
+        if !values.iter().any(|value| value == part) {
+            values.push(part.to_string());
+        }
+    }
+    Ok(values)
+}
+
+fn parse_dll_overrides(raw: &str) -> std::result::Result<Vec<DllOverride>, String> {
+    let mut entries: Vec<DllOverride> = Vec::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((dll, mode)) = part.split_once('=') else {
+            return Err(format!("DLL overrides: '{part}' must look like dll=mode"));
+        };
+        let entry = DllOverride {
+            dll: dll.trim().to_string(),
+            mode: mode.trim().to_string(),
+        };
+        if !entry.is_valid() {
+            return Err(format!(
+                "DLL overrides: invalid '{part}' (dll name and mode n/b/d required)"
+            ));
+        }
+        if let Some(index) = entries
+            .iter()
+            .position(|existing| existing.dll.eq_ignore_ascii_case(&entry.dll))
+        {
+            entries[index] = entry;
+        } else {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_env(raw: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!(
+                "Env variables: '{part}' must look like KEY=VALUE"
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return Err(format!("Env variables: invalid key '{key}'"));
+        }
+        env.insert(key.to_string(), value.trim().to_string());
+    }
+    Ok(env)
+}
+
+/// Turn the editor rows back into core types, with clear errors.
+fn parse_tweaks_editor(
+    editor: &TweaksEditor,
+) -> std::result::Result<(Tweaks, BTreeMap<String, String>, String), String> {
+    let mut tweaks = editor.tweaks.clone();
+
+    let preset_label = editor.get("Preset").unwrap_or_default();
+    tweaks.perf_preset = ENGINE_PRESETS
+        .iter()
+        .copied()
+        .find(|preset| preset.label() == preset_label)
+        .ok_or_else(|| format!("Preset: unknown preset '{preset_label}'"))?;
+
+    let resolution = editor.get("Resolution").unwrap_or("").trim().to_string();
+    if !resolution.is_empty() {
+        validate_resolution(&resolution).map_err(|err| format!("Resolution: {err}"))?;
+    }
+
+    tweaks.graphics.tu_debug = parse_flag_list(
+        editor.get("TU_DEBUG").unwrap_or(""),
+        "TU_DEBUG",
+        TU_DEBUG_FLAGS,
+    )?;
+    tweaks.graphics.wsi_present_mode = parse_choice(editor, "WSI present")?;
+    tweaks.graphics.mesa_no_error = parse_toggle(editor, "Mesa no error")?;
+    tweaks.graphics.gl_version_override = parse_choice(editor, "GL version")?;
+    tweaks.graphics.glsl_version_override = parse_choice(editor, "GLSL version")?;
+    tweaks.graphics.dxvk_hud = parse_flag_list(
+        editor.get("DXVK_HUD").unwrap_or(""),
+        "DXVK_HUD",
+        DXVK_HUD_ITEMS,
+    )?;
+    tweaks.graphics.dxvk_async = parse_toggle(editor, "DXVK async")?;
+    tweaks.graphics.dxvk_state_cache = parse_toggle(editor, "State cache")?;
+    tweaks.graphics.dxvk_frame_rate = parse_number(editor, "Frame limit")?;
+    tweaks.graphics.vkd3d_config = parse_flag_list(
+        editor.get("VKD3D_CONFIG").unwrap_or(""),
+        "VKD3D_CONFIG",
+        VKD3D_OPTIONS,
+    )?;
+    tweaks.graphics.dpi = parse_number(editor, "DPI")?;
+    tweaks.graphics.offscreen_mode = parse_choice(editor, "Offscreen")?;
+    tweaks.graphics.video_memory_mb = parse_number(editor, "Video memory")?;
+    tweaks.graphics.mouse_warp = parse_choice(editor, "Mouse warp")?;
+
+    tweaks.box64.bigblock = parse_u8_range(editor, "BIGBLOCK", 3)?;
+    tweaks.box64.strongmem = parse_u8_range(editor, "STRONGMEM", 3)?;
+    tweaks.box64.safeflags = parse_u8_range(editor, "SAFEFLAGS", 2)?;
+    tweaks.box64.fastnan = parse_toggle(editor, "FASTNAN")?;
+    tweaks.box64.fastround = parse_toggle(editor, "FASTROUND")?;
+    tweaks.box64.x87double = parse_toggle(editor, "X87DOUBLE")?;
+    tweaks.box64.wait = parse_toggle(editor, "WAIT")?;
+    tweaks.box64.callret = parse_toggle(editor, "CALLRET")?;
+    tweaks.box64.aligned_atomics = parse_toggle(editor, "ALIGNED_ATOMICS")?;
+    tweaks.box64.log = parse_u8_range(editor, "LOG", 3)?;
+    tweaks.box64.nobanner = parse_toggle(editor, "NOBANNER")?;
+    tweaks.box64.showsegv = parse_toggle(editor, "SHOWSEGV")?;
+
+    tweaks.wine.esync = parse_toggle(editor, "ESYNC")?;
+    tweaks.wine.fsync = parse_toggle(editor, "FSYNC")?;
+    tweaks.wine.large_address_aware = parse_toggle(editor, "LARGE_ADDRESS_AWARE")?;
+    tweaks.wine.staging_shared_memory = parse_toggle(editor, "STAGING_SHARED_MEMORY")?;
+    tweaks.wine.cpu_topology = editor.get("CPU topology").unwrap_or("").trim().to_string();
+    tweaks.wine.audio_backend = parse_choice(editor, "Audio backend")?;
+    tweaks.wine.pulse_latency_ms = parse_number(editor, "Pulse latency")?;
+
+    tweaks.dll_overrides = parse_dll_overrides(editor.get("DLL overrides").unwrap_or(""))?;
+    let env = parse_env(editor.get("Env variables").unwrap_or(""))?;
+
+    Ok((tweaks, env, resolution))
+}
+
 fn field(label: &str, value: &str, hint: &str) -> FormField {
     FormField {
         label: label.to_string(),
@@ -1770,6 +2617,15 @@ mod tests {
             .find(|field| field.label == label)
             .unwrap_or_else(|| panic!("no field named {label}"));
         field.value = value.to_string();
+    }
+
+    fn set_tweak(editor: &mut TweaksEditor, label: &str, value: &str) {
+        let index = editor
+            .fields
+            .iter()
+            .position(|field| field.label == label)
+            .unwrap_or_else(|| panic!("no tweak field named {label}"));
+        editor.fields[index].value = value.to_string();
     }
 
     fn release(tag: &str, published_at: Option<&str>) -> ReleaseVersion {
@@ -1996,6 +2852,64 @@ mod tests {
         let request = recorded.lock().unwrap().clone();
         assert_eq!(request, Some((source_name, Some("v2.1.3".to_string()))));
         assert!(app.log.iter().any(|line| line.contains("hook install")));
+    }
+
+    #[test]
+    fn hub_picker_uses_the_highlighted_non_zero_source() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let index = app
+            .hub_sources
+            .iter()
+            .position(|source| source.name == "purple-turnip")
+            .expect("purple-turnip is in the catalogue");
+        assert!(index > 0, "regression needs a non-zero row");
+        for _ in 0..index {
+            app.select_hub_next();
+        }
+        assert_eq!(app.selected_hub, index);
+        assert_eq!(app.selected_hub_source().unwrap().name, "purple-turnip");
+
+        let tags = ["v26.1.0", "v26.0.0"];
+        app.release_hook = Some(std::sync::Arc::new(
+            move |source: &HubSource, limit: usize| {
+                assert_eq!(source.name, "purple-turnip");
+                assert_eq!(limit, 15);
+                Ok(tags
+                    .iter()
+                    .map(|tag| release(tag, None))
+                    .collect::<Vec<_>>())
+            },
+        ));
+
+        app.select_tab(Tab::Hub);
+        app.open_version_picker();
+        wait_for_idle(&mut app);
+
+        let picker = app.version_picker.as_ref().expect("picker stays open");
+        assert_eq!(picker.source.name, "purple-turnip");
+        assert_eq!(picker.versions.len(), 2);
+        let expected_tag = picker.versions[1].tag.clone();
+
+        let recorded: std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorder = recorded.clone();
+        app.install_hook = Some(std::sync::Arc::new(
+            move |source: &HubSource, version: Option<&str>, log: &mut dyn FnMut(&str)| {
+                log("hook install");
+                *recorder.lock().unwrap() =
+                    Some((source.name.clone(), version.map(str::to_string)));
+                Ok("installed".to_string())
+            },
+        ));
+
+        app.version_picker.as_mut().unwrap().selected = 1;
+        app.handle_version_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        wait_for_idle(&mut app);
+
+        assert_eq!(
+            recorded.lock().unwrap().clone(),
+            Some(("purple-turnip".to_string(), Some(expected_tag)))
+        );
     }
 
     #[test]
@@ -2311,6 +3225,117 @@ mod tests {
 
         let (games, _) = load_games_report(&app.paths.games_dir());
         assert_eq!(games[0], *game);
+    }
+
+    #[test]
+    fn tweaks_editor_applies_preset_and_persists_game_fields() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        app.open_tweaks_editor();
+        assert!(app.tweaks_editor_open());
+
+        {
+            let editor = app.tweaks_editor.as_mut().expect("editor open");
+            set_tweak(editor, "Preset", "Overdrive");
+            editor.apply_selected_preset();
+            set_tweak(editor, "WAIT", "on");
+            editor.mark_custom();
+            set_tweak(editor, "TU_DEBUG", "sysmem,flushall");
+            editor.mark_custom();
+            set_tweak(editor, "DLL overrides", "d3d11=n,b;dxgi=d");
+            set_tweak(editor, "Env variables", "MY_VAR=42;OTHER=1");
+        }
+
+        app.submit_tweaks();
+        assert!(!app.tweaks_editor_open());
+
+        let (games, errors) = load_games_report(&app.paths.games_dir());
+        assert!(errors.is_empty(), "{errors:?}");
+        let game = &games[0];
+        // Rows inherited from Overdrive survive the later Custom edits.
+        assert_eq!(game.tweaks.perf_preset, PerfPreset::Custom);
+        assert_eq!(game.tweaks.box64.bigblock, 3);
+        assert_eq!(game.tweaks.box64.strongmem, 0);
+        assert_eq!(game.tweaks.box64.safeflags, 0);
+        assert_eq!(game.tweaks.graphics.wsi_present_mode, "immediate");
+        assert_eq!(game.tweaks.graphics.dxvk_frame_rate, 0);
+        assert!(game.tweaks.box64.wait);
+        assert_eq!(
+            game.tweaks.graphics.tu_debug,
+            vec!["sysmem".to_string(), "flushall".to_string()]
+        );
+        assert!(game
+            .tweaks
+            .dll_overrides
+            .iter()
+            .any(|entry| entry.dll == "d3d11" && entry.mode == "n,b"));
+        assert!(game
+            .tweaks
+            .dll_overrides
+            .iter()
+            .any(|entry| entry.dll == "dxgi" && entry.mode == "d"));
+        assert_eq!(game.env.get("MY_VAR").map(String::as_str), Some("42"));
+        assert_eq!(game.env.get("OTHER").map(String::as_str), Some("1"));
+        assert_eq!(app.selected_game().unwrap().tweaks, game.tweaks);
+    }
+
+    #[test]
+    fn tweaks_editor_persists_container_values_and_keeps_defaults() {
+        let (_tmp, mut app) = app_with_games(&[]);
+
+        let info = load_container(&app.paths, "default").unwrap();
+        let mut seeded = ContainerDefaults::from_info(&info);
+        seeded.driver = Some("turnip".to_string());
+        seeded.dxvk = Some("sarek".to_string());
+        seeded.resolution = Some("1024x768".to_string());
+        seeded.perf_preset = Some(PerfPreset::Battery);
+        set_container_defaults(&app.paths, "default", &seeded).unwrap();
+        app.refresh_components();
+
+        app.select_tab(Tab::Containers);
+        assert_eq!(app.selected_container().unwrap().name, "default");
+        app.open_tweaks_editor();
+        {
+            let editor = app.tweaks_editor.as_mut().expect("editor open");
+            set_tweak(editor, "Preset", "Overdrive");
+            editor.apply_selected_preset();
+            set_tweak(editor, "DPI", "120");
+            editor.mark_custom();
+            set_tweak(editor, "TU_DEBUG", "sysmem");
+            editor.mark_custom();
+            set_tweak(editor, "Resolution", "1600x720");
+            set_tweak(editor, "Env variables", "CONTAINER_VAR=yes");
+        }
+
+        app.submit_tweaks();
+        assert!(!app.tweaks_editor_open());
+
+        let info = load_container(&app.paths, "default").unwrap();
+        let tweaks = info.default_tweaks.as_ref().expect("container tweaks");
+        assert_eq!(tweaks.perf_preset, PerfPreset::Custom);
+        assert_eq!(tweaks.graphics.dpi, 120);
+        assert_eq!(tweaks.graphics.tu_debug, vec!["sysmem".to_string()]);
+        assert_eq!(
+            info.default_env.get("CONTAINER_VAR").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(info.default_perf_preset, Some(PerfPreset::Custom));
+        assert_eq!(info.default_driver.as_deref(), Some("turnip"));
+        assert_eq!(info.default_dxvk.as_deref(), Some("sarek"));
+        assert_eq!(info.default_resolution.as_deref(), Some("1600x720"));
+    }
+
+    #[test]
+    fn tweaks_editor_reports_invalid_env_instead_of_panicking() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        app.open_tweaks_editor();
+        set_tweak(app.tweaks_editor.as_mut().unwrap(), "Env variables", "BAD-KEY=1");
+
+        app.submit_tweaks();
+
+        let editor = app.tweaks_editor.as_ref().expect("editor stays open");
+        let error = editor.error.as_deref().unwrap_or("");
+        assert!(error.contains("Env variables"), "{error}");
+        assert!(error.contains("invalid key"), "{error}");
     }
 
     #[test]

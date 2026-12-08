@@ -31,7 +31,10 @@ pub use container_runner::{
     launch_container_tool, launch_container_tool_with, plan_container_launch,
     plan_container_launch_with, ContainerLaunchOptions, ContainerStatus, ContainerTool,
 };
-pub use containers::{set_container_defaults, set_container_runner, ContainerDefaults};
+pub use containers::{
+    set_container_defaults, set_container_env, set_container_runner, set_container_tweaks,
+    ContainerDefaults,
+};
 pub use discover::{
     auto_discover, auto_discover_in, import_path, ComponentKind, DiscoverReport, Discovered,
 };

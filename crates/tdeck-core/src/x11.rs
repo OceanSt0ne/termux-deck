@@ -188,6 +188,20 @@ fn selected_backend(backend: X11Backend) -> X11Backend {
     }
 }
 
+/// Temp variables forced on the X11 server process.
+///
+/// The socket wait checks `$PREFIX/tmp/.X11-unix`, so the server must use the
+/// same `$PREFIX/tmp` as Wine. Inherited host temp values are overridden, not
+/// kept as a fallback.
+fn x11_temp_env(tmp: &Path) -> [(&'static str, String); 3] {
+    let value = tmp.to_string_lossy().to_string();
+    [
+        ("TMPDIR", value.clone()),
+        ("TEMP", value.clone()),
+        ("TMP", value),
+    ]
+}
+
 /// Guard that owns the X11 server process if TermuxDeck started it.
 #[derive(Debug)]
 pub struct X11Session {
@@ -243,7 +257,13 @@ impl X11Session {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // termux-x11 needs the Termux prefix and runtime dir; inherit the host
-        // environment here (the clean environment is only for Wine).
+        // environment here (the clean environment is only for Wine), but force
+        // the temp variables so server and Wine share `$PREFIX/tmp`.
+        let tmp_dir = prefix_dir().join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        for (key, value) in x11_temp_env(&tmp_dir) {
+            child_command.env(key, value);
+        }
         let mut child = child_command.spawn().map_err(|e| {
             if resolved == X11Backend::TermuxX11Extra {
                 Error::Launch(format!(
@@ -611,6 +631,16 @@ mod tests {
     fn wait_timeout_is_bounded() {
         assert!(START_TIMEOUT.as_secs() >= 5);
         assert!(START_TIMEOUT.as_secs() <= 60);
+    }
+
+    #[test]
+    fn x11_spawn_env_forces_prefix_tmp() {
+        let tmp = Path::new("/data/data/com.termux/files/usr/tmp");
+        let expected = tmp.to_string_lossy().to_string();
+        for (key, value) in x11_temp_env(tmp) {
+            assert!(matches!(key, "TMPDIR" | "TEMP" | "TMP"));
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]

@@ -1928,8 +1928,7 @@ fn has_vulkan_lib(dir: &Path) -> bool {
     entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_string();
         entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-            && name.starts_with("libvulkan_")
-            && name.ends_with(".so")
+            && crate::drivers::is_vulkan_library_name(&name)
     })
 }
 
@@ -2736,6 +2735,18 @@ mod tests {
         let driver = root.join("turnip");
         fs::create_dir_all(driver.join("lib")).unwrap();
         fs::write(driver.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
+        assert_eq!(find_driver_source(&root), Some(driver));
+    }
+
+    #[test]
+    fn finds_adrenotools_driver_at_archive_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let driver = root.join("Qualcomm_840_adpkg");
+        fs::create_dir_all(&driver).unwrap();
+        fs::write(driver.join("meta.json"), b"{}").unwrap();
+        fs::write(driver.join("vulkan.adreno.so"), b"ELF").unwrap();
+        fs::write(driver.join("notadreno_utils.so"), b"ELF").unwrap();
         assert_eq!(find_driver_source(&root), Some(driver));
     }
 
