@@ -5,10 +5,12 @@
 //!
 //! * Wayland: `$WAYLAND_DISPLAY` (absolute or relative to the runtime dir).
 //! * X11: `$DISPLAY=:N` -> `$XDG_RUNTIME_DIR/.X11-unix/XN`, `$PREFIX/tmp/...`,
-//!   `/tmp/.X11-unix/XN`.
+//!   `/tmp/.X11-unix/XN`; without `$DISPLAY` any live socket in
+//!   `$XDG_RUNTIME_DIR/.X11-unix` is adopted.
 //!
 //! A stale socket file that nobody listens on does not count. If nothing is
-//! alive the launcher is in [`SessionMode::HeadlessTermux`].
+//! alive the launcher is in [`SessionMode::Terminal`]: no live display, TUI
+//! only; TermuxDeck does not start a display server.
 
 use std::fmt;
 use std::net::Shutdown;
@@ -21,9 +23,8 @@ use crate::paths::{prefix_dir, runtime_dir};
 /// Frontend / launch strategy selected from the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
-    /// No live display server: TUI in the terminal, game on a Wine virtual
-    /// desktop with termux-x11.
-    HeadlessTermux,
+    /// No live display; TUI only. TermuxDeck does not start a display server.
+    Terminal,
     /// A live Wayland compositor (mangowm, sway, ...): native GUI, game as a
     /// normal compositor-managed window.
     Wayland,
@@ -34,12 +35,12 @@ pub enum SessionMode {
 
 impl SessionMode {
     pub fn is_graphical(self) -> bool {
-        !matches!(self, Self::HeadlessTermux)
+        !matches!(self, Self::Terminal)
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::HeadlessTermux => "headless",
+            Self::Terminal => "terminal",
             Self::Wayland => "wayland",
             Self::X11 => "x11",
         }
@@ -62,15 +63,8 @@ pub struct SessionInfo {
     pub display: Option<String>,
 }
 
-impl SessionInfo {
-    /// Should the game run inside `wine explorer /desktop=...`?
-    pub fn needs_virtual_desktop(&self) -> bool {
-        self.mode == SessionMode::HeadlessTermux
-    }
-}
-
 /// Detect the current session. `$TERMUX_DECK_SESSION` can override the result
-/// with `wayland`, `x11` or `headless` (handy for troubleshooting).
+/// with `wayland`, `x11`, `terminal` or `tui` (handy for troubleshooting).
 pub fn detect() -> SessionInfo {
     let overridden = std::env::var("TERMUX_DECK_SESSION").ok();
     detect_with(
@@ -87,7 +81,7 @@ pub fn detect_with(
     force: Option<&str>,
 ) -> SessionInfo {
     let mut info = SessionInfo {
-        mode: SessionMode::HeadlessTermux,
+        mode: SessionMode::Terminal,
         runtime_dir: runtime.to_path_buf(),
         wayland_socket: None,
         x11_socket: None,
@@ -110,6 +104,10 @@ pub fn detect_with(
                 }
                 return info;
             }
+            "terminal" | "tui" => {
+                info.mode = SessionMode::Terminal;
+                return info;
+            }
             _ => {}
         }
     }
@@ -127,6 +125,29 @@ pub fn detect_with(
         if let Some(socket) = x11_socket_path(runtime, display) {
             if socket_is_alive(&socket) {
                 info.mode = SessionMode::X11;
+                info.x11_socket = Some(socket);
+                return info;
+            }
+        }
+    }
+
+    // An already-running termux-x11 is usable even when `$DISPLAY` is unset.
+    // Adopt the lowest-numbered live socket in the runtime directory.
+    if let Ok(entries) = std::fs::read_dir(runtime.join(".X11-unix")) {
+        let mut sockets: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                let number = name.strip_prefix('X')?.parse().ok()?;
+                Some((number, path))
+            })
+            .collect();
+        sockets.sort_by_key(|(number, _)| *number);
+        for (number, socket) in sockets {
+            if socket_is_alive(&socket) {
+                info.mode = SessionMode::X11;
+                info.display = Some(format!(":{number}"));
                 info.x11_socket = Some(socket);
                 return info;
             }
@@ -229,12 +250,13 @@ mod tests {
     }
 
     #[test]
-    fn no_display_is_headless() {
+    fn no_display_is_terminal() {
         let tmp = tempfile::tempdir().unwrap();
         let info = detect_with(tmp.path(), &env_map(&[]), None);
-        assert_eq!(info.mode, SessionMode::HeadlessTermux);
-        assert!(info.needs_virtual_desktop());
+        assert_eq!(info.mode, SessionMode::Terminal);
         assert!(!info.mode.is_graphical());
+        assert!(info.display.is_none());
+        assert!(info.x11_socket.is_none());
     }
 
     #[test]
@@ -248,7 +270,7 @@ mod tests {
         );
         assert_eq!(info.mode, SessionMode::Wayland);
         assert_eq!(info.wayland_socket, Some(tmp.path().join("wayland-1")));
-        assert!(!info.needs_virtual_desktop());
+        assert!(info.mode.is_graphical());
         drop(listener);
     }
 
@@ -276,7 +298,29 @@ mod tests {
             &env_map(&[("WAYLAND_DISPLAY", "wayland-9")]),
             None,
         );
-        assert_eq!(info.mode, SessionMode::HeadlessTermux);
+        assert_eq!(info.mode, SessionMode::Terminal);
+    }
+
+    #[test]
+    fn live_x11_socket_is_adopted_without_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = listener_at(&tmp.path().join(".X11-unix/X3"));
+        let info = detect_with(tmp.path(), &env_map(&[]), None);
+        assert_eq!(info.mode, SessionMode::X11);
+        assert_eq!(info.display.as_deref(), Some(":3"));
+        assert_eq!(info.x11_socket, Some(tmp.path().join(".X11-unix/X3")));
+        drop(listener);
+    }
+
+    #[test]
+    fn stale_x11_socket_without_display_is_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join(".X11-unix/X3");
+        let listener = listener_at(&socket);
+        drop(listener); // socket file remains, nobody listens
+        let info = detect_with(tmp.path(), &env_map(&[]), None);
+        assert_eq!(info.mode, SessionMode::Terminal);
+        assert!(info.x11_socket.is_none());
     }
 
     #[test]
@@ -321,8 +365,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let info = detect_with(tmp.path(), &env_map(&[]), Some("x11"));
         assert_eq!(info.mode, SessionMode::X11);
-        let info = detect_with(tmp.path(), &env_map(&[]), Some("headless"));
-        assert_eq!(info.mode, SessionMode::HeadlessTermux);
+        let info = detect_with(tmp.path(), &env_map(&[]), Some("terminal"));
+        assert_eq!(info.mode, SessionMode::Terminal);
     }
 
     #[test]

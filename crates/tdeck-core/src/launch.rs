@@ -1,9 +1,9 @@
 //! The launch pipeline: clean environment + Wine command, plus the X11
-//! orchestration for headless and Wayland sessions.
+//! orchestration for Wayland sessions.
 //!
-//! * Headless: `wine explorer /desktop=TermuxDeck,<resolution> <exe> <args>`
-//! * Wayland / X11: `wine <exe> <args>` (the compositor owns the window);
+//! * Games and tools: `wine <exe> <args>` (the compositor owns the window);
 //!   Wayland bridges through Xwayland or termux-x11 because Wine needs X11.
+//! * A terminal session has no live display and never launches a game.
 //! * After the game exits: `wineserver -k` for that prefix.
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::config::find_game;
-use crate::containers::ensure_container;
+use crate::containers::{ensure_container, ensure_unix_drive};
 use crate::drivers::{prepare_driver, PreparedDriver};
 use crate::dxvk::{load_dxvk, sync_dxvk};
 use crate::env::{self, EnvironmentSpec};
@@ -89,26 +89,30 @@ fn shell_quote(value: &str) -> String {
 
 fn display_for(session: SessionMode, requested: Option<&str>) -> Option<String> {
     match session {
-        SessionMode::HeadlessTermux => Some(requested.unwrap_or(":0").to_string()),
-        SessionMode::X11 => Some(requested.unwrap_or(":0").to_string()),
+        SessionMode::Terminal => requested.map(str::to_string),
+        SessionMode::X11 => requested.map(str::to_string),
         SessionMode::Wayland => requested.map(str::to_string),
     }
+}
+
+/// Error for launching a game or container without a live X11 display.
+pub(crate) fn no_display_error() -> Error {
+    Error::Launch(
+        "no live X11 display: start termux-x11 :0 and export DISPLAY=:0 \
+         (or run inside a Wayland session)"
+            .to_string(),
+    )
 }
 
 /// Build the Wine command for a resolved game.
 pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
     spec.game.validate()?;
-    let virtual_desktop = spec.session == SessionMode::HeadlessTermux;
+    // Old prefixes may predate the `z:` drive; repair before Wine sees the cwd.
+    ensure_unix_drive(&spec.container.path)?;
+    let virtual_desktop = false;
     let executable = spec.game.executable_path(&spec.container.path);
 
     let mut wine_args: Vec<String> = Vec::new();
-    if virtual_desktop {
-        wine_args.push("explorer".to_string());
-        wine_args.push(format!(
-            "/desktop=TermuxDeck,{}",
-            spec.game.resolution
-        ));
-    }
     wine_args.push(executable.to_string_lossy().to_string());
     wine_args.extend(spec.game.args.iter().cloned());
 
@@ -121,6 +125,9 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
     args.extend(wine_args);
 
     let display = display_for(spec.session, spec.display);
+    if spec.session != SessionMode::Wayland && display.is_none() {
+        return Err(no_display_error());
+    }
     let mut tweaks = spec.game.tweaks.clone();
     if let Some(mode) = &spec.container.services_mode {
         tweaks.services_mode = if mode.eq_ignore_ascii_case("essential") {
@@ -558,18 +565,13 @@ pub fn launch_game_with_x11_backend(
         )));
     }
 
-    // Headless and Wayland need an X11 display; keep its guard alive for the
+    // Wayland needs an X11 display for Wine; keep its bridge guard alive for the
     // whole game so a server we started is stopped again afterwards.
     let x11_backend = backend.or(game.x11_backend).unwrap_or_default();
     let mut x11 = None;
     let display = match session.mode {
-        SessionMode::HeadlessTermux => {
-            let guard = X11Session::ensure_with(&session.runtime_dir, ":0", x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
-        SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
+        SessionMode::Terminal => return Err(no_display_error()),
+        SessionMode::X11 => Some(session.display.clone().ok_or_else(no_display_error)?),
         SessionMode::Wayland => {
             // Wine only speaks X11: bridge the compositor session through
             // Xwayland or termux-x11 before building the environment.
@@ -676,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_uses_virtual_desktop_and_display_zero() {
+    fn x11_runs_without_explorer() {
         let tmp = tempfile::tempdir().unwrap();
         let (game, container, driver, runtime) = fixture(tmp.path());
         let plan = build_plan(&spec(
@@ -684,19 +686,18 @@ mod tests {
             &container,
             &driver,
             &runtime,
-            SessionMode::HeadlessTermux,
-            None,
+            SessionMode::X11,
+            Some(":5"),
         ))
         .unwrap();
 
         assert_eq!(plan.program, PathBuf::from("/usr/bin/wine"));
-        assert_eq!(plan.args[0], "explorer");
-        assert_eq!(plan.args[1], "/desktop=TermuxDeck,1280x720");
-        assert!(plan.args[2].ends_with("witcher3.exe"));
-        assert_eq!(plan.args[3], "-skipIntro");
-        assert_eq!(plan.args[4], "two words");
-        assert!(plan.virtual_desktop);
-        assert_eq!(plan.env["DISPLAY"], ":0");
+        assert!(plan.args[0].ends_with("witcher3.exe"));
+        assert_eq!(plan.args[1], "-skipIntro");
+        assert_eq!(plan.args[2], "two words");
+        assert!(!plan.args.iter().any(|arg| arg.starts_with("/desktop=")));
+        assert!(!plan.virtual_desktop);
+        assert_eq!(plan.env["DISPLAY"], ":5");
         assert_eq!(plan.env["WINEPREFIX"], container.path.to_string_lossy());
         assert_eq!(
             plan.env["VK_ICD_FILENAMES"],
@@ -706,6 +707,46 @@ mod tests {
         assert_eq!(
             plan.cwd,
             container.path.join("drive_c/Games/Witcher3/bin/x64")
+        );
+    }
+
+    #[test]
+    fn build_plan_restores_the_unix_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let link = container.path.join("dosdevices/z:");
+        std::fs::remove_file(&link).unwrap();
+        assert!(link.symlink_metadata().is_err());
+
+        build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::X11,
+            Some(":5"),
+        ))
+        .unwrap();
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn terminal_launch_is_refused_without_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let err = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Terminal,
+            None,
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("start termux-x11 :0"),
+            "unexpected error: {err}"
         );
     }
 
@@ -932,10 +973,11 @@ mod tests {
             &container,
             &driver,
             &runtime,
-            SessionMode::HeadlessTermux,
-            None,
+            SessionMode::X11,
+            Some(":0"),
         ))
         .unwrap();
+        plan.virtual_desktop = true;
         plan.wineserver = Some(PathBuf::from("/nonexistent/wineserver"));
         plan.wineserver_wrapper = None;
         let mut lines = Vec::new();
@@ -976,7 +1018,7 @@ mod tests {
             args: Vec::new(),
             env,
             cwd: tmp.path().to_path_buf(),
-            mode: SessionMode::HeadlessTermux,
+            mode: SessionMode::X11,
             display: Some(":0".to_string()),
             virtual_desktop: true,
             wineserver: Some(script),

@@ -1,13 +1,11 @@
-//! X11 lifecycle for the headless and Wayland launch modes.
+//! X11 lifecycle for the Wayland bridge and for adopting an already-running
+//! termux-x11.
 //!
-//! In a plain Termux session there is no display server. Before launching a
-//! game TermuxDeck starts `termux-x11-extra :0 -ac` or `termux-x11 :0 -ac`,
-//! waits for its UNIX socket, focuses the Android activity, and after the game
-//! exits it stops only the server it started itself.
-//!
-//! A Wayland session has no X11 display even though Wine requires one, so
+//! Wine needs an X11 display. A Wayland session has none, so
 //! [`X11Session::ensure_wayland`] adopts a live X11 server when possible and
 //! otherwise bridges through `Xwayland` (with `termux-x11` as a fallback).
+//! When the user already runs termux-x11, its live socket is adopted as an X11
+//! session. TermuxDeck never starts X11 for a terminal session.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,7 +33,7 @@ pub const X11_EXTRA_PACKAGE: &str = "com.termux.x11.extra";
 /// Android activity of the `termux-x11-extra` client.
 pub const X11_EXTRA_ACTIVITY: &str = "com.termux.x11.extra/com.termux.x11.MainActivity";
 
-/// External Android X11 client used for headless and Wayland launches.
+/// External Android X11 client used for Wayland launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum X11Backend {
@@ -211,16 +209,11 @@ pub struct X11Session {
 }
 
 impl X11Session {
-    /// Ensure an X11 server is alive for `display`, using the automatic client.
-    ///
-    /// If one is already running it is adopted (never stopped on drop).
-    pub fn ensure(runtime_dir: &Path, display: &str, log: &mut dyn FnMut(&str)) -> Result<Self> {
-        Self::ensure_with(runtime_dir, display, X11Backend::Auto, log)
-    }
-
     /// Ensure an X11 server is alive for `display`, using `backend`.
     ///
-    /// If one is already running it is adopted (never stopped on drop).
+    /// This is the Wayland fallback used when neither a live X11 server nor
+    /// Xwayland is available. If one is already running it is adopted (never
+    /// stopped on drop).
     pub fn ensure_with(
         runtime_dir: &Path,
         display: &str,

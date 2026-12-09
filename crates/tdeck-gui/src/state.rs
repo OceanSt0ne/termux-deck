@@ -3443,7 +3443,11 @@ mod tests {
             .position(|container| container.name == "direct")
             .unwrap();
         state.select_container(index);
-        // Avoid starting termux-x11 from the test: an X11 session is assumed live.
+        // Force a deterministic runner failure so a real Wine install on this
+        // device is never launched.
+        state.launch_options.runner = Some("missing-test-runner".to_string());
+        // Keep an X11 session so the plan path is valid and the runner error is
+        // what surfaces instead of a display error.
         state.session.mode = tdeck_core::SessionMode::X11;
         state.session.display = Some(":0".to_string());
 
@@ -3458,6 +3462,16 @@ mod tests {
         }
         assert!(!state.task_busy(), "container launch worker did not finish");
         assert!(state.task_label.is_empty());
+        assert!(
+            state.status.contains("missing-test-runner")
+                || state
+                    .log
+                    .iter()
+                    .any(|line| line.contains("missing-test-runner")),
+            "status and log should mention the missing runner: status={:?} log={:?}",
+            state.status,
+            state.log
+        );
     }
 
     #[test]

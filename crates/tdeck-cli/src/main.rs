@@ -13,7 +13,7 @@ use tdeck_core::hub::{
     available_sources, download_url, fetch_repo_releases, fetch_source_releases, install_from_hub,
     HubKind, HubSource,
 };
-use tdeck_core::runners::{resolve, scan_runners, which};
+use tdeck_core::runners::{find_box64, resolve, scan_runners, which};
 use tdeck_core::session::detect;
 use tdeck_core::{
     kill_container, launch_container_desktop_with, launch_container_tool_with,
@@ -57,7 +57,7 @@ enum Command {
     Run {
         /// Profile id (the file name without .toml)
         game_id: String,
-        /// External X11 client for headless and Wayland launches
+        /// External X11 client for Wayland launches
         #[arg(
             long,
             value_name = "auto|termux-x11-extra|termux-x11",
@@ -135,7 +135,7 @@ struct LaunchFlags {
     dxvk: Option<String>,
     #[arg(long, value_name = "WxH")]
     resolution: Option<String>,
-    /// External X11 client for headless and Wayland launches
+    /// External X11 client for Wayland launches
     #[arg(
         long,
         value_name = "auto|termux-x11-extra|termux-x11",
@@ -661,6 +661,9 @@ fn runners_command(paths: &DeckPaths) -> Result<u8> {
                 .unwrap_or_else(|| "-".to_string())
         );
     }
+    if let Some(box64) = find_box64(paths) {
+        println!("{:<14}{}", "box64", box64.display());
+    }
     println!("{} runner(s)", runners.len());
     println!("hint: use --runner <name> with tdeck container desktop/tool");
     Ok(0)
@@ -738,9 +741,15 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
                 " (display {})",
                 session.display.as_deref().unwrap_or(":0")
             ),
-            SessionMode::HeadlessTermux => " (termux-x11 will be started on launch)".to_string(),
+            SessionMode::Terminal => " (no live display; TUI only)".to_string(),
         }
     );
+    if session.mode == SessionMode::Terminal {
+        println!(
+            "{:<13} start termux-x11 :0 and export DISPLAY=:0 for desktop launches",
+            "display"
+        );
+    }
     println!("runtime dir   {}", session.runtime_dir.display());
     println!("gui backend   {}", if tdeck_gui::BACKEND_AVAILABLE {
         "sdl2 + GLES compiled"
@@ -763,7 +772,7 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
                 .unwrap_or_else(|| "not found".to_string())
         );
     }
-    for tool in ["wine", "wineserver", "box64", "FEXInterpreter", "am"] {
+    for tool in ["wine", "wineserver", "FEXInterpreter", "am"] {
         println!(
             "{:<13} {}",
             tool,
@@ -772,7 +781,15 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
                 .unwrap_or_else(|| "not found".to_string())
         );
     }
-    let runner = system_runner_status();
+    println!(
+        "{:<13} {}",
+        "box64",
+        find_box64(paths)
+            .or_else(|| which("box64"))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string())
+    );
+    let runner = system_runner_status(paths);
     println!(
         "{:<13} {}",
         "x11-repo",

@@ -101,18 +101,16 @@ pub fn build_with(
     env.entry("WINEDEBUG".into()).or_insert_with(|| "-all".into());
 
     match spec.mode {
-        SessionMode::HeadlessTermux => {
-            env.insert(
-                "DISPLAY".into(),
-                spec.display.unwrap_or(":0").to_string(),
-            );
+        SessionMode::Terminal => {
+            if let Some(display) = spec.display {
+                env.insert("DISPLAY".into(), display.to_string());
+            }
             env.remove("WAYLAND_DISPLAY");
         }
         SessionMode::X11 => {
-            env.insert(
-                "DISPLAY".into(),
-                spec.display.unwrap_or(":0").to_string(),
-            );
+            if let Some(display) = spec.display {
+                env.insert("DISPLAY".into(), display.to_string());
+            }
         }
         SessionMode::Wayland => {
             if let Some(display) = spec.display {
@@ -513,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_forces_display_and_drops_wayland() {
+    fn terminal_keeps_display_unset_and_drops_wayland() {
         let prefix = Path::new("/prefix");
         let driver = driver_env();
         let game_env = BTreeMap::new();
@@ -522,7 +520,7 @@ mod tests {
             prefix,
             container: Path::new("/c"),
             arch: WineArch::Win32,
-            mode: SessionMode::HeadlessTermux,
+            mode: SessionMode::Terminal,
             display: None,
             wayland_display: Some("wayland-9"),
             driver_env: &driver,
@@ -531,14 +529,14 @@ mod tests {
             game_env: &game_env,
         };
         let env = build_with(&spec, &env_lookup(&[]));
-        assert_eq!(env["DISPLAY"], ":0");
+        assert!(!env.contains_key("DISPLAY"));
         assert!(!env.contains_key("WAYLAND_DISPLAY"));
         assert!(!env.contains_key("WINEDLLOVERRIDES"));
         assert_eq!(env["WINEARCH"], "win32");
     }
 
     #[test]
-    fn headless_overrides_a_wrong_host_tmpdir_with_prefix_tmp() {
+    fn x11_overrides_a_wrong_host_tmpdir_with_prefix_tmp() {
         let prefix = Path::new("/prefix");
         let container = Path::new("/deck/containers/game");
         let driver = driver_env();
@@ -548,7 +546,7 @@ mod tests {
             prefix,
             container,
             arch: WineArch::Win64,
-            mode: SessionMode::HeadlessTermux,
+            mode: SessionMode::X11,
             display: Some(":0"),
             wayland_display: None,
             driver_env: &driver,

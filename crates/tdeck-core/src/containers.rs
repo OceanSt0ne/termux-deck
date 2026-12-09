@@ -108,6 +108,7 @@ pub fn create_container_with(
             .map_err(|e| Error::io(format!("create {}", path.join("drive_c/windows/syswow64").display()), e))?;
     }
     ensure_symlink(Path::new("../drive_c"), &path.join("dosdevices/c:"))?;
+    ensure_unix_drive(&path)?;
 
     let mut meta = ContainerMeta {
         arch,
@@ -128,6 +129,18 @@ pub fn create_container_with(
     link_auto_drives(&path, &auto_drive_candidates(), &mut meta);
     write_meta(&path, &meta)?;
     load_container(paths, name)
+}
+
+/// Ensure the standard `z:` drive (`/`) exists in a prefix.
+///
+/// Wine maps every Unix path outside `drive_c` through `z:`; without it,
+/// starting a process with a working directory under `/data/data/...` logs
+/// `could not open working directory` and falls back to `C:\windows`.
+pub fn ensure_unix_drive(container: &Path) -> Result<()> {
+    let dosdevices = container.join("dosdevices");
+    fs::create_dir_all(&dosdevices)
+        .map_err(|e| Error::io(format!("create {}", dosdevices.display()), e))?;
+    ensure_symlink(Path::new("/"), &dosdevices.join("z:"))
 }
 
 /// Normalize a driver name: blank and `system` mean the host Vulkan setup.
@@ -775,6 +788,31 @@ mod tests {
             PathBuf::from("../drive_c")
         );
         assert_eq!(info.arch, WineArch::Win64);
+    }
+
+    #[test]
+    fn creates_the_unix_z_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let info = create_container(&paths, "witcher", WineArch::Win64).unwrap();
+
+        let link = info.path.join("dosdevices/z:");
+        assert!(link.symlink_metadata().is_ok());
+        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn ensure_unix_drive_repairs_an_old_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("legacy");
+        fs::create_dir_all(prefix.join("drive_c")).unwrap();
+
+        ensure_unix_drive(&prefix).unwrap();
+        ensure_unix_drive(&prefix).unwrap();
+        assert_eq!(
+            fs::read_link(prefix.join("dosdevices/z:")).unwrap(),
+            PathBuf::from("/")
+        );
     }
 
     #[test]

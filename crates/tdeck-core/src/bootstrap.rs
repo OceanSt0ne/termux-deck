@@ -10,7 +10,7 @@ use crate::containers::{create_container, META_FILE};
 use crate::error::Result;
 use crate::models::WineArch;
 use crate::paths::{prefix_dir, DeckPaths};
-use crate::runners::{adopt_system_box64, which};
+use crate::runners::{adopt_system_box64, find_box64, which};
 
 /// What [`auto_bootstrap`] actually created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,8 +106,18 @@ impl SystemRunnerStatus {
 }
 
 /// Detect the system Wine/Box64 pieces in the live Termux prefix.
-pub fn system_runner_status() -> SystemRunnerStatus {
-    system_runner_status_in(&prefix_dir(), &|program| which(program))
+///
+/// Host packages come from the prefix and `$PATH`; a Box64 installed from the
+/// Remote Hub into `runners/box64*` counts as present too.
+pub fn system_runner_status(paths: &DeckPaths) -> SystemRunnerStatus {
+    let status = system_runner_status_in(&prefix_dir(), &|program| which(program));
+    with_hub_box64(status, paths)
+}
+
+/// Let a Hub Box64 under `runners/box64*` satisfy the Box64 requirement.
+fn with_hub_box64(mut status: SystemRunnerStatus, paths: &DeckPaths) -> SystemRunnerStatus {
+    status.box64 = status.box64 || find_box64(paths).is_some();
+    status
 }
 
 /// Testable [`system_runner_status`]: an explicit prefix and executable lookup.
@@ -221,6 +231,34 @@ mod tests {
         );
         assert!(status.ready());
         assert_eq!(status.install_hint(), None);
+    }
+
+    #[test]
+    fn hub_box64_satisfies_the_box64_requirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let bin = paths.runners_dir().join("box64-v0.4.5/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("box64"), b"#!/bin/sh\n").unwrap();
+
+        let lookup = |name: &str| match name {
+            "wine" | "wineserver" => Some(PathBuf::from(format!("/usr/bin/{name}"))),
+            _ => None,
+        };
+        let host = system_runner_status_in(tmp.path(), &lookup);
+        assert!(!host.box64);
+        assert!(!host.ready());
+
+        let status = with_hub_box64(host, &paths);
+        assert!(status.box64);
+        assert!(status.ready());
+        assert_eq!(status.install_hint(), None);
+
+        let no_wine = system_runner_status_in(tmp.path(), &|_| None);
+        let no_wine = with_hub_box64(no_wine, &paths);
+        assert!(no_wine.box64);
+        assert!(!no_wine.ready());
     }
 
     #[test]

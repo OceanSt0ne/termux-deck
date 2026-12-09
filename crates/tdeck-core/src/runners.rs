@@ -151,7 +151,7 @@ fn has_box64_runner(paths: &DeckPaths) -> bool {
 ///
 /// The scan is sorted so the same installation wins on every launch. A Box64
 /// bundled inside an unrelated Wine runner is deliberately ignored.
-fn find_box64(paths: &DeckPaths) -> Option<PathBuf> {
+pub fn find_box64(paths: &DeckPaths) -> Option<PathBuf> {
     for dir in box64_runner_dirs(paths) {
         let candidate = dir.join("bin/box64");
         if candidate.is_file() {
@@ -203,6 +203,9 @@ fn detect_kind(name: &str) -> RunnerKind {
         RunnerKind::Fex
     } else if name.contains("proton") {
         RunnerKind::Proton
+    } else if name.contains("hangover") {
+        // Hangover is a Wine build for Termux; the release name has no "wine".
+        RunnerKind::Wine
     } else if name.contains("wine") {
         RunnerKind::Wine
     } else {
@@ -756,6 +759,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["purple-turnip-v26.1.0", "wine-builds-11.23"]
         );
+    }
+
+    #[test]
+    fn hangover_runner_is_a_wine_runner() {
+        assert_eq!(detect_kind("hangover-termux-9.22"), RunnerKind::Wine);
+        assert_eq!(detect_kind("proton-hangover"), RunnerKind::Proton);
+        assert_eq!(detect_kind("box64-hangover"), RunnerKind::Box64);
     }
 
     #[test]
