@@ -11,6 +11,7 @@ use tdeck_core::tweaks::{
 
 use crate::state::{FormKind, GuiState};
 use crate::theme;
+use tdeck_core::RunnerKind;
 
 /// Checkbox list for one `Vec<String>` flag set. Returns true when changed.
 fn flag_checkboxes(ui: &Ui, group: &str, flags: &[&str], values: &mut Vec<String>) -> bool {
@@ -169,6 +170,62 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
             ui.same_line();
             if ui.button("Remote Hub##dxvk") {
                 state.open_modal(FormKind::Hub);
+            }
+
+            theme::section(ui, "CONTAINER & RUNNER");
+            let container_names: Vec<String> = state
+                .containers
+                .iter()
+                .map(|container| container.name.clone())
+                .collect();
+            let current_container = state
+                .games
+                .get(state.selected)
+                .map(|game| game.container.clone());
+            if let Some(current_container) = current_container {
+                if container_names.is_empty() {
+                    ui.text_disabled("No containers available.");
+                } else {
+                    let mut container_index = container_names
+                        .iter()
+                        .position(|name| name == &current_container)
+                        .unwrap_or(0);
+                    ui.set_next_item_width(220.0);
+                    if ui.combo_simple_string("Container", &mut container_index, &container_names) {
+                        if let Some(chosen) = container_names.get(container_index) {
+                            state.set_container(chosen);
+                        }
+                    }
+                }
+
+                // Box64/FEX are CPU translators, not launchable runners.
+                let mut runner_names = vec!["system".to_string()];
+                for runner in &state.runners {
+                    if matches!(runner.kind, RunnerKind::Box64 | RunnerKind::Fex) {
+                        continue;
+                    }
+                    if !runner_names.iter().any(|name| name == &runner.name) {
+                        runner_names.push(runner.name.clone());
+                    }
+                }
+                let current_runner = state
+                    .games
+                    .get(state.selected)
+                    .map(|game| game.runner.clone())
+                    .unwrap_or_else(|| "system".to_string());
+                let mut runner_index = runner_names
+                    .iter()
+                    .position(|name| name == &current_runner)
+                    .unwrap_or(0);
+                ui.set_next_item_width(220.0);
+                if ui.combo_simple_string("Runner", &mut runner_index, &runner_names) {
+                    if let Some(chosen) = runner_names.get(runner_index) {
+                        let chosen = chosen.as_str();
+                        state.set_runner((chosen != "system").then_some(chosen));
+                    }
+                }
+            } else {
+                ui.text_disabled("No game selected.");
             }
 
             if !RESOLUTIONS.is_empty() {

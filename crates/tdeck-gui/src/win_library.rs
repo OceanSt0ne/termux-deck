@@ -1,6 +1,6 @@
 //! Flight Deck library and quick-launch window.
 
-use imgui::{Condition, Key, StyleColor, Ui, WindowFlags};
+use imgui::{Condition, StyleColor, Ui, WindowFlags};
 
 use crate::launch_selectors;
 use crate::state::{FormKind, GuiState};
@@ -139,13 +139,19 @@ fn draw_performance(ui: &Ui, state: &mut GuiState) {
 
 fn draw_actions(ui: &Ui, state: &mut GuiState) {
     let has_game = state.selected_game().is_some();
+    let pending_game = state.pending_game_delete.as_deref().and_then(|pending| {
+        state
+            .games
+            .get(state.selected)
+            .filter(|game| game.id.as_str() == pending)
+            .map(|game| game.title.clone())
+    });
     ui.separator();
 
     {
         let _launch_disabled = ui.begin_disabled(state.launching || !has_game);
         let _accent = ui.push_style_color(StyleColor::Button, ACCENT);
-        let clicked = ui.button_with_size("Launch", [140.0, 32.0]);
-        if clicked || ui.is_key_pressed(Key::F5) {
+        if ui.button_with_size("Launch", [140.0, 32.0]) {
             state.request_launch();
         }
     }
@@ -160,10 +166,22 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
     ui.same_line();
     {
         let _delete_disabled = ui.begin_disabled(!has_game);
-        if ui.button("Delete") {
-            state.delete_selected_game();
+        if let Some(title) = pending_game.as_deref() {
+            let label = format!("Confirm Delete Game '{title}'");
+            let _danger = ui.push_style_color(StyleColor::Button, theme::DANGER);
+            if ui.button_with_size(&label, [240.0, 32.0]) {
+                state.confirm_delete_selected_game();
+            }
+            ui.same_line();
+            if ui.button("Cancel") {
+                state.cancel_delete_selected_game();
+            }
+        } else if ui.button("Delete") {
+            state.request_delete_selected_game();
         }
     }
+    ui.same_line();
+    ui.text_disabled("F5 - Launch (global)");
 }
 
 fn draw_status(ui: &Ui, state: &GuiState) {

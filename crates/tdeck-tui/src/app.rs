@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
-use tdeck_core::config::{load_games_report, save_game, save_game_profile};
+use tdeck_core::config::{delete_game, load_games_report, save_game, save_game_profile};
 use tdeck_core::container_runner::{
     container_status as query_container_status, kill_container, launch_container_desktop,
     launch_container_tool, ContainerStatus, ContainerTool,
@@ -416,6 +416,10 @@ pub struct App {
     pub pending_delete: Option<String>,
     /// Status shown before a delete confirmation prompt, restored on cancel.
     pending_delete_status: Option<String>,
+    /// Game id awaiting a one-key delete confirmation.
+    pub pending_game_delete: Option<String>,
+    /// Status shown before a game delete confirmation prompt, restored on cancel.
+    pending_game_delete_status: Option<String>,
     pub dxvk: Vec<DxvkProfile>,
     pub hub_sources: Vec<HubSource>,
     pub selected_hub: usize,
@@ -487,6 +491,8 @@ impl App {
             container_statuses,
             pending_delete: None,
             pending_delete_status: None,
+            pending_game_delete: None,
+            pending_game_delete_status: None,
             dxvk,
             hub_sources,
             selected_hub: 0,
@@ -788,6 +794,61 @@ impl App {
         self.refresh_components();
     }
 
+    /// Stop every Wine prefix in this deck, then sweep the Wine process family.
+    pub fn kill_all_wine_now(&mut self) {
+        let summary = tdeck_core::kill_all_wine(&self.paths);
+        let message = if summary.failures.is_empty() {
+            "killed all Wine processes".to_string()
+        } else {
+            format!("kill all failed: {}", summary.failures.join(", "))
+        };
+        self.status = message.clone();
+        self.push_log(message);
+        self.refresh_container_statuses();
+    }
+
+    /// Prompt for a one-key confirmation before deleting the selected game.
+    pub fn request_delete_selected_game(&mut self) {
+        let Some(game) = self.selected_game() else {
+            self.status = "nothing to delete".to_string();
+            return;
+        };
+        let id = game.id.clone();
+        let title = game.title.clone();
+        self.pending_game_delete_status = Some(std::mem::take(&mut self.status));
+        self.pending_game_delete = Some(id);
+        self.status = format!("delete game '{title}'? y = yes, n/Esc = cancel");
+    }
+
+    /// Apply a pending game deletion after confirmation.
+    pub fn confirm_delete_game(&mut self) {
+        let Some(id) = self.pending_game_delete.take() else {
+            return;
+        };
+        self.pending_game_delete_status = None;
+        match delete_game(&self.paths.games_dir(), &id) {
+            Ok(_) => {
+                let message = format!("game '{id}' deleted");
+                self.status = message.clone();
+                self.push_log(message);
+                self.reload_games();
+                self.refresh_components();
+            }
+            Err(err) => {
+                let message = format!("could not delete game '{id}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
+    /// Dismiss a pending game deletion and restore the previous status.
+    pub fn cancel_delete_game(&mut self) {
+        if self.pending_game_delete.take().is_some() {
+            self.status = self.pending_game_delete_status.take().unwrap_or_default();
+        }
+    }
+
     /// Prompt for a one-key confirmation before deleting the selected container.
     pub fn request_delete_selected_container(&mut self) {
         let Some(name) = self
@@ -1031,6 +1092,67 @@ impl App {
         self.apply_container(&next);
     }
 
+    /// Cycle the selected game's Wine runner and persist it.
+    pub fn cycle_game_runner(&mut self, forward: bool) {
+        let Some(game) = self.games.get(self.selected) else {
+            return;
+        };
+        let title = game.title.clone();
+        // `wine` and an empty value both resolve to the system runtime.
+        let current = match game.runner.as_str() {
+            "" | "wine" | "system" => "system".to_string(),
+            other => other.to_string(),
+        };
+        let choices = self.runner_choices();
+        let next = step(&choices, &current, forward);
+        // Persist the implicit system runner as `wine`, the core default, so
+        // TUI and GUI profiles are byte-identical for the same choice.
+        self.games[self.selected].runner = if next == "system" {
+            "wine".to_string()
+        } else {
+            next.clone()
+        };
+        let saved = save_game_profile(&self.paths.games_dir(), &self.games[self.selected]);
+        match saved {
+            Ok(_) => {
+                let message = format!("'{title}' → runner {next}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+            Err(err) => {
+                let message = format!("could not save profile: {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
+    /// Cycle the selected game's DXVK build and persist it.
+    pub fn cycle_game_dxvk(&mut self, forward: bool) {
+        let Some(game) = self.games.get(self.selected) else {
+            return;
+        };
+        let title = game.title.clone();
+        let current = game.dxvk.clone().unwrap_or_else(|| "none".to_string());
+        let choices = self.dxvk_choices();
+        let next = step(&choices, &current, forward);
+        let value = (next != "none").then_some(next.clone());
+        self.games[self.selected].dxvk = value;
+        let saved = save_game_profile(&self.paths.games_dir(), &self.games[self.selected]);
+        match saved {
+            Ok(_) => {
+                let message = format!("'{title}' → dxvk {next}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+            Err(err) => {
+                let message = format!("could not save profile: {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
     /// Driver values shown in the container dropdowns: system plus imports.
     fn container_driver_choices(&self) -> Vec<String> {
         let mut names = vec!["system".to_string()];
@@ -1042,9 +1164,9 @@ impl App {
         names
     }
 
-    /// Runner values shown in the container dropdowns: system plus installed
-    /// Wine runners. Box64/FEX are CPU translators, not launchable runners.
-    fn container_runner_choices(&self) -> Vec<String> {
+    /// Runner values shared by the game and container selectors: system plus
+    /// installed Wine runners. Box64/FEX are CPU translators, not runners.
+    fn runner_choices(&self) -> Vec<String> {
         let mut names = vec!["system".to_string()];
         for runner in &self.runners {
             if matches!(runner.kind, RunnerKind::Box64 | RunnerKind::Fex) {
@@ -1057,8 +1179,13 @@ impl App {
         names
     }
 
-    /// DXVK values shown in the container dropdowns: none plus installed builds.
-    fn container_dxvk_choices(&self) -> Vec<String> {
+    /// Runner values shown in the container dropdowns.
+    fn container_runner_choices(&self) -> Vec<String> {
+        self.runner_choices()
+    }
+
+    /// DXVK values shared by the game and container selectors: none plus builds.
+    fn dxvk_choices(&self) -> Vec<String> {
         let mut names = vec!["none".to_string()];
         for profile in &self.dxvk {
             if !names.iter().any(|name| name == &profile.name) {
@@ -1066,6 +1193,11 @@ impl App {
             }
         }
         names
+    }
+
+    /// DXVK values shown in the container dropdowns.
+    fn container_dxvk_choices(&self) -> Vec<String> {
+        self.dxvk_choices()
     }
 
     /// Cycle the selected container's default driver and persist it.
@@ -3568,5 +3700,112 @@ mod tests {
             .find(|game| game.id == "uses-extra")
             .expect("game profile is still on disk");
         assert_eq!(saved.container, "default");
+    }
+
+    #[test]
+    fn deleting_a_game_prompts_then_removes_the_toml() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        let path = app.paths.games_dir().join("demo.toml");
+        assert!(path.is_file());
+
+        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert_eq!(app.pending_game_delete.as_deref(), Some("demo"));
+        assert!(app.status.contains("delete game"));
+        assert!(path.is_file());
+
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+
+        assert!(app.pending_game_delete.is_none());
+        assert!(!path.is_file());
+        assert!(app.games.is_empty());
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.contains("game 'demo' deleted")));
+    }
+
+    #[test]
+    fn canceling_a_game_delete_keeps_the_toml() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        let path = app.paths.games_dir().join("demo.toml");
+
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert_eq!(app.pending_game_delete.as_deref(), Some("demo"));
+        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.pending_game_delete.is_none());
+        assert!(path.is_file());
+        assert_eq!(app.games.len(), 1);
+
+        app.request_delete_selected_game();
+        crate::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        );
+        assert!(app.pending_game_delete.is_none());
+        assert!(path.is_file());
+        assert_eq!(app.games.len(), 1);
+    }
+
+    #[test]
+    fn cycling_game_runner_persists_and_wraps() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        add_runner(&app, "wine-builds-11.23");
+        app.refresh_components();
+
+        app.games[0].runner = "wine".to_string();
+        save_game(&app.paths.games_dir(), &app.games[0]).unwrap();
+
+        app.cycle_game_runner(true);
+        assert_eq!(app.games[0].runner, "wine-builds-11.23");
+        assert!(app.status.contains("runner wine-builds-11.23"));
+        let (games, _) = load_games_report(&app.paths.games_dir());
+        assert_eq!(games[0].runner, "wine-builds-11.23");
+
+        app.cycle_game_runner(true);
+        assert_eq!(app.games[0].runner, "wine");
+        let (games, _) = load_games_report(&app.paths.games_dir());
+        assert_eq!(games[0].runner, "wine");
+    }
+
+    #[test]
+    fn cycling_game_dxvk_persists_and_wraps() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        add_dxvk(&app, "sarek");
+        app.refresh_components();
+
+        app.games[0].dxvk = None;
+        save_game(&app.paths.games_dir(), &app.games[0]).unwrap();
+
+        app.cycle_game_dxvk(true);
+        assert_eq!(app.games[0].dxvk.as_deref(), Some("sarek"));
+        assert!(app.status.contains("dxvk sarek"));
+        let (games, _) = load_games_report(&app.paths.games_dir());
+        assert_eq!(games[0].dxvk.as_deref(), Some("sarek"));
+
+        app.cycle_game_dxvk(true);
+        assert_eq!(app.games[0].dxvk, None);
+        let (games, _) = load_games_report(&app.paths.games_dir());
+        assert_eq!(games[0].dxvk, None);
+    }
+
+    #[test]
+    fn killing_all_wine_sets_status_without_a_real_wineserver() {
+        let (_tmp, mut app) = app_with_games(&[]);
+
+        app.kill_all_wine_now();
+
+        assert!(!app.status.is_empty());
+        assert!(!app.status.contains("os error 2"));
+        assert!(
+            app.status.contains("killed all Wine processes")
+                || app.status.contains("kill all failed")
+        );
     }
 }

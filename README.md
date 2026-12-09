@@ -185,6 +185,10 @@ native Bionic/Termux-compatible sources, in this order:
 | `DXVK` (`doitsujin/dxvk`) | DXVK | Direct3D 9/10/11 to Vulkan |
 | `dxvk-sarek` (`pythonlover02/DXVK-Sarek`) | DXVK | DXVK-Sarek for Vulkan 1.1/1.2; asset `sarek` |
 
+The TUI and the cockpit show the same six builtin Hub sources from core:
+`hangover-termux`, `box64-termux`, `purple-turnip`, `termux-desktop-turnip`,
+`DXVK` and `dxvk-sarek`.
+
 GameNative/Winlator `.wcp` Proton builds lack the X11 driver (`winex11.drv`), so
 they run without a visible window under Termux:X11, and Kron4ek builds are glibc, so they fail
 with `dlopen(ntdll.so)` on Bionic. Neither is a builtin. They can still be
@@ -299,7 +303,7 @@ last action.
 
 Visible actions are **Launch Desktop**
 (`explorer /desktop=TermuxDeck,<resolution>`), **File Manager**, **WineCfg**,
-**Regedit**, **Kill Prefix** (`wineserver -k` scoped by `WINEPREFIX`),
+**Regedit**, **Cmd**, **Kill Prefix** (`wineserver -k` scoped by `WINEPREFIX`),
 **+ New Container**, clone and a red **Delete Container** button. The first
 **Delete Container** click arms it as `Confirm Delete '<name>'`; the second
 click deletes the container, while **Cancel** or `Esc` aborts. Games that used
@@ -320,7 +324,8 @@ Each container stores its launch defaults in `.tdeck-container.toml`: default
 driver, runner, DXVK build, resolution, Box64 perf preset and X11 client
 (`default_x11_backend`). They are used for direct launches with no game profile,
 so a container can be launched without any `.exe`; CLI overrides apply to that
-launch and do not rewrite the stored defaults.
+launch and do not rewrite the stored defaults. The **Mod Menu** can change the
+selected game's container and Wine runner.
 
 Modal forms cover **Add Game**, **New Container**, **Auto-Scan/Import**,
 **Remote Hub** and **Edit**. The Remote Hub modal lists every built-in
@@ -500,12 +505,13 @@ Terminal keys:
 | `v` | open the version picker for the highlighted Hub source |
 | `Up` / `Down` or `j` / `k` (version picker) | select a release tag |
 | `Enter` (version picker) | install the selected tag |
-| `d` / `D` | next / previous driver (Library) |
+| `d` / `D`, `r` / `R`, `x` / `X` | next / previous driver, runner or DXVK (Library) |
 | `d` / `D`, `r` / `R`, `x` / `X` | next / previous driver, runner or DXVK for the selected container (Containers) |
 | `c` / `C` | next / previous container (Library) |
 | `m` | open Remote Hub from the Library |
-| `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
-| `Delete` / `Backspace` | delete the selected container (Containers); prompts `delete '<name>'? y = yes, n/Esc = cancel`, `y` deletes and re-homes games to `default`, `n`/`Esc` cancels |
+| `f` / `w` / `g` / `c` / `k` / `K` | File Manager / WineCfg / Regedit / Command Prompt / kill prefix / kill all Wine (Containers) |
+| `Delete` / `Backspace` (Library) | delete the selected game; prompts `delete game '<title>'? y = yes, n/Esc = cancel`, `y` removes the game TOML |
+| `Delete` / `Backspace` (Containers) | delete the selected container; prompts `delete '<name>'? y = yes, n/Esc = cancel`, `y` deletes and re-homes games to `default`, `n`/`Esc` cancels |
 | `n` | new container |
 | `t` | Tweaks / Mod Menu for the selected game (Library) or container defaults (Containers) |
 | `q` / `Esc` | quit; `Esc` closes the version picker first |
@@ -516,7 +522,7 @@ seconds after `Done`.
 
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
 between fields, `Enter` submits, and `Backspace` or typing edits the value.
-Outside the delete prompt, `x` still cycles DXVK in Containers.
+Outside a delete prompt, `x` still cycles DXVK in the Library and Containers.
 The New Container form has Driver and Runner choices; `←` / `→` cycles the
 active choice field. In the Tweaks editor, `Up` / `Down` / `Tab` moves rows,
 `PageUp` / `PageDown` scrolls, `Enter` saves and `Esc` cancels. Container rows
@@ -530,7 +536,8 @@ Cockpit actions:
 | `[1]`..`[5]` top-bar buttons | toggle Flight Deck, Containers & Overrides, Mod Menu, Engine Room and Avionics Telemetry |
 | layout combo | apply `Default Cockpit`, `Containers Focus` or `Full Tuning` |
 | `F5` / Flight Deck **Launch** | launch the selected game |
-| **Launch Desktop** / **File Manager** / **WineCfg** / **Regedit** / **Kill Prefix** | visible buttons in Containers & Overrides; open the container desktop or tool, or stop that prefix |
+| Flight Deck **Delete** | first click arms **Confirm Delete Game '<title>'**, then confirms; **Cancel** or `Esc` cancels |
+| **Launch Desktop** / **File Manager** / **WineCfg** / **Regedit** / **Cmd** / **Kill Prefix** | visible buttons in Containers & Overrides; open the container desktop or tool, or stop that prefix |
 | `KILL ALL WINE` | stop `wineserver` and stray Wine processes |
 | modal **OK** / **Cancel** | submit or close the form; `Esc` also closes |
 | window title bar / collapse arrow | move or collapse that window |

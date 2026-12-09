@@ -88,6 +88,14 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
+    if app.pending_game_delete.is_some() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_delete_game(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.cancel_delete_game(),
+            _ => app.cancel_delete_game(),
+        }
+        return;
+    }
     if app.pending_delete.is_some() {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_delete_container(),
@@ -123,6 +131,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Down => app.select_active_next(),
         KeyCode::Enter => app.enter_active_tab(),
         KeyCode::Char('j') => app.select_active_next(),
+        KeyCode::Char('K') if containers => app.kill_all_wine_now(),
         KeyCode::Char('k') if containers => app.kill_selected_container(),
         KeyCode::Char('k') => app.select_active_previous(),
         KeyCode::Char('f') if containers => {
@@ -131,12 +140,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('w') if containers => {
             app.launch_selected_container_tool(ContainerTool::WineCfg)
         }
+        KeyCode::Char('g') if containers => {
+            app.launch_selected_container_tool(ContainerTool::Regedit)
+        }
+        KeyCode::Char('c') if containers => app.launch_selected_container_tool(ContainerTool::Cmd),
         KeyCode::Char('d') if containers => app.cycle_container_driver(true),
         KeyCode::Char('D') if containers => app.cycle_container_driver(false),
         KeyCode::Char('r') if containers => app.cycle_container_runner(true),
         KeyCode::Char('R') if containers => app.cycle_container_runner(false),
         KeyCode::Char('x') if containers => app.cycle_container_dxvk(true),
         KeyCode::Char('X') if containers => app.cycle_container_dxvk(false),
+        KeyCode::Delete | KeyCode::Backspace if library => app.request_delete_selected_game(),
         KeyCode::Delete | KeyCode::Backspace if containers => {
             app.request_delete_selected_container()
         }
@@ -148,6 +162,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('D') if library => app.cycle_driver(false),
         KeyCode::Char('c') if library => app.cycle_container(true),
         KeyCode::Char('C') if library => app.cycle_container(false),
+        KeyCode::Char('r') if library => app.cycle_game_runner(true),
+        KeyCode::Char('R') if library => app.cycle_game_runner(false),
+        KeyCode::Char('x') if library => app.cycle_game_dxvk(true),
+        KeyCode::Char('X') if library => app.cycle_game_dxvk(false),
         KeyCode::Char('a') if library => app.open_modal(FormKind::AddGame),
         KeyCode::Char('i') if library => app.open_modal(FormKind::Import),
         KeyCode::Char('m') if library => app.open_modal(FormKind::Hub),

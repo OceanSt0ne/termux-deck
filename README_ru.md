@@ -208,6 +208,10 @@ Bionic/Termux, в таком порядке:
 | `DXVK` (`doitsujin/dxvk`) | DXVK | Direct3D 9/10/11 → Vulkan |
 | `dxvk-sarek` (`pythonlover02/DXVK-Sarek`) | DXVK | DXVK-Sarek для Vulkan 1.1/1.2; ассет `sarek` |
 
+TUI и кокпит показывают одни и те же шесть встроенных источников Hub из core:
+`hangover-termux`, `box64-termux`, `purple-turnip`, `termux-desktop-turnip`,
+`DXVK` и `dxvk-sarek`.
+
 Proton-сборки `.wcp` из GameNative/Winlator не содержат X11-драйвер
 (`winex11.drv`), поэтому под Termux:X11 работают без видимого окна, а сборки Kron4ek —
 glibc, поэтому на Bionic падают с `dlopen(ntdll.so)`. В встроенный каталог они
@@ -321,7 +325,7 @@ Remote Hub и Edit. Тема: глубокая тактическая подло
 поиском: arch, число игр, статус (`RUNNING` и число процессов либо `stopped`),
 версия Windows и значения по умолчанию — драйвер, DXVK, разрешение и пресет.
 Видимые действия: `Launch Desktop` (`explorer /desktop=TermuxDeck,<resolution>`),
-`File Manager`, `WineCfg`, `Regedit`, `Kill Prefix`
+`File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix`
 (`wineserver -k` в пределах `WINEPREFIX`), `+ New Container`, клонирование и
 красная кнопка `Delete Container`. Первый клик взводит её в
 `Confirm Delete '<name>'`, второй удаляет контейнер, а `Cancel` или `Esc`
@@ -349,7 +353,8 @@ Remote Hub и Edit. Тема: глубокая тактическая подло
 `.tdeck-container.toml`: драйвер, раннер, сборку DXVK, разрешение, пресет Box64
 и `default_x11_backend`; они используются для прямого запуска без профиля игры.
 Флаги CLI перекрывают эти значения, но не перезаписывают сохранённые по
-умолчанию. Контейнеры можно запускать без какого-либо `.exe`.
+умолчанию. Контейнеры можно запускать без какого-либо `.exe`. **Mod Menu**
+может менять контейнер и Wine-раннер выбранной игры.
 
 Модальное окно **Remote Hub** перечисляет все встроенные репозитории с
 описанием, категорией `Driver`/`Runner`/`DXVK` и кнопкой `Install`, сохраняя
@@ -539,20 +544,21 @@ TUI доступен всегда. В живой сессии Wayland или X11
 | `i` | импорт и авто-обнаружение (Library) или установка последнего релиза (Remote Hub) |
 | `v` | выбор версии источника (Remote Hub) |
 | `m` | Remote Hub (Library) |
-| `d` / `D` | следующий / предыдущий драйвер (Library) |
+| `d` / `D`, `r` / `R`, `x` / `X` | следующий / предыдущий драйвер, раннер или DXVK (Library) |
 | `d` / `D`, `r` / `R`, `x` / `X` | следующий / предыдущий драйвер, раннер или DXVK выбранного контейнера (Containers) |
 | `c` / `C` | следующий / предыдущий контейнер (Library) |
 | `n` | новый контейнер (Library или Containers) |
 | `t` | Tweaks / Mod Menu для выбранной игры (Library) или значений контейнера (Containers) |
-| `f` / `w` / `k` | File Manager / WineCfg / kill prefix (Containers) |
-| `Delete` / `Backspace` | удалить выбранный контейнер (Containers); запрос `delete '<name>'? y = yes, n/Esc = cancel`, `y` удаляет и переводит игры в `default`, `n`/`Esc` отменяет |
+| `f` / `w` / `g` / `c` / `k` / `K` | File Manager / WineCfg / Regedit / Command Prompt / kill prefix / kill all Wine (Containers) |
+| `Delete` / `Backspace` (Library) | удалить выбранную игру; запрос `delete game '<title>'? y = yes, n/Esc = cancel`, `y` удаляет TOML игры |
+| `Delete` / `Backspace` (Containers) | удалить выбранный контейнер; запрос `delete '<name>'? y = yes, n/Esc = cancel`, `y` удаляет и переводит игры в `default`, `n`/`Esc` отменяет |
 | `/` | форма своего источника (Remote Hub) |
 | `q` / `Esc` | выход; `Esc` также закрывает выбор версии Remote Hub |
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
 ввод редактируют значение. Вне запроса удаления `x` по-прежнему переключает
-DXVK в Containers. В форме нового контейнера есть выбор Driver и
+DXVK в Library и Containers. В форме нового контейнера есть выбор Driver и
 Runner; `←` / `→` переключает активное поле выбора. В редакторе Tweaks
 `Up` / `Down` / `Tab` переводят между строками, `PageUp` / `PageDown`
 прокручивают, `Enter` сохраняет, `Esc` отменяет. Длинные пути префиксов в
@@ -567,8 +573,9 @@ Runner; `←` / `→` переключает активное поле выбо�
 | `[1]`..`[5]` в верхней панели | показать или скрыть Flight Deck, Containers & Overrides, Mod Menu, Engine Room и Avionics Telemetry |
 | список раскладок | `Default Cockpit`, `Containers Focus` или `Full Tuning` |
 | `F5` | запустить выбранную игру |
+| `Delete` в Flight Deck | первый клик взводит `Confirm Delete Game '<title>'`, затем подтверждает; `Cancel` или `Esc` отменяет |
 | `KILL ALL WINE` | завершить процессы Wine |
-| `Launch Desktop`, `File Manager`, `WineCfg`, `Regedit`, `Kill Prefix` | видимые кнопки в окне Containers & Overrides |
+| `Launch Desktop`, `File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix` | видимые кнопки в окне Containers & Overrides |
 | `OK` / `Cancel` | применить или отменить модальную форму |
 | `Esc` | закрыть модальную форму |
 

@@ -335,6 +335,8 @@ pub struct GuiState {
     task_lock: TaskLock,
     /// Container name awaiting a second click on Delete.
     pub delete_confirm: Option<String>,
+    /// Game id awaiting a second click on Delete in the library.
+    pub pending_game_delete: Option<String>,
     pub task_failed: bool,
     pub log: Vec<String>,
     pub status: String,
@@ -413,6 +415,7 @@ impl GuiState {
             download_progress: None,
             task_lock: TaskLock::new(),
             delete_confirm: None,
+            pending_game_delete: None,
             task_failed: false,
             log,
             status: "ready".to_string(),
@@ -1466,6 +1469,51 @@ impl GuiState {
                 let message = format!("deleted game profile '{}'", game.id);
                 self.log(message.clone());
                 self.status = message;
+                self.pending_game_delete = None;
+                self.refresh();
+            }
+            Err(err) => {
+                self.status = format!("could not delete game '{}': {err}", game.id);
+                self.log(self.status.clone());
+            }
+        }
+    }
+
+    /// First click on Delete: remember the selected game and ask to confirm.
+    pub fn request_delete_selected_game(&mut self) {
+        let Some((id, title)) = self
+            .selected_game()
+            .map(|game| (game.id.clone(), game.title.clone()))
+        else {
+            self.pending_game_delete = None;
+            self.status = "no game selected".to_string();
+            return;
+        };
+        self.pending_game_delete = Some(id);
+        self.status = format!("delete game '{title}'?");
+    }
+
+    /// Cancel a pending game deletion.
+    pub fn cancel_delete_selected_game(&mut self) {
+        self.pending_game_delete = None;
+        self.status = "delete cancelled".to_string();
+    }
+
+    /// Second click on Delete: remove the game profile awaiting confirmation.
+    pub fn confirm_delete_selected_game(&mut self) {
+        let Some(id) = self.pending_game_delete.take() else {
+            self.status = "no delete pending".to_string();
+            return;
+        };
+        let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
+            self.status = "game disappeared before delete".to_string();
+            return;
+        };
+        match delete_game(&self.paths.games_dir(), &game.id) {
+            Ok(_) => {
+                let message = format!("deleted game profile '{}'", game.id);
+                self.log(message.clone());
+                self.status = message;
                 self.refresh();
             }
             Err(err) => {
@@ -2090,6 +2138,26 @@ impl GuiState {
         }
     }
 
+    /// Point the selected game at another runner and persist the TOML.
+    ///
+    /// `None` stores the implicit system runner (`wine`), matching
+    /// [`tdeck_core::runners::resolve`].
+    pub fn set_runner(&mut self, runner: Option<&str>) {
+        if self.selected >= self.games.len() {
+            return;
+        }
+        let title = self.games[self.selected].title.clone();
+        self.games[self.selected].runner = runner.unwrap_or("wine").to_string();
+        let shown = runner.unwrap_or("system");
+        match save_game(&self.paths.games_dir(), &self.games[self.selected]) {
+            Ok(_) => {
+                self.status = format!("{title} -> runner {shown}");
+                self.log(format!("{title}: runner set to {shown}"));
+            }
+            Err(err) => self.status = format!("could not save profile: {err}"),
+        }
+    }
+
     pub fn log(&mut self, line: impl Into<String>) {
         self.log.push(line.into());
         if self.log.len() > 2000 {
@@ -2306,6 +2374,22 @@ mod tests {
         assert_eq!(state.games[0].dxvk.as_deref(), Some("2.5.3"));
         state.set_dxvk(None);
         assert!(state.games[0].dxvk.is_none());
+    }
+
+    #[test]
+    fn changing_runner_persists_and_can_be_reset() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        state.set_runner(Some("hangover-termux"));
+        assert_eq!(state.games[0].runner, "hangover-termux");
+        assert!(state.status.contains("runner hangover-termux"));
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        assert_eq!(games[0].runner, "hangover-termux");
+
+        state.set_runner(None);
+        assert_eq!(state.games[0].runner, "wine");
+        assert!(state.status.contains("runner system"));
+        let (games, _) = load_games_report(&state.paths.games_dir());
+        assert_eq!(games[0].runner, "wine");
     }
 
     #[test]
@@ -2584,6 +2668,36 @@ mod tests {
         state.delete_selected_game();
         assert!(!path.exists());
         assert!(!state.games.iter().any(|game| game.id == "demo-game"));
+    }
+
+    #[test]
+    fn game_delete_requires_confirmation() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let path = state.paths.games_dir().join("demo.toml");
+
+        state.request_delete_selected_game();
+        assert_eq!(state.pending_game_delete.as_deref(), Some("demo"));
+        assert!(state.status.contains("delete game 'demo'?"));
+        assert!(path.is_file());
+        assert!(state.games.iter().any(|game| game.id == "demo"));
+
+        state.confirm_delete_selected_game();
+        assert!(state.pending_game_delete.is_none());
+        assert!(!path.exists());
+        assert!(!state.games.iter().any(|game| game.id == "demo"));
+    }
+
+    #[test]
+    fn cancelling_game_delete_keeps_the_profile() {
+        let (_tmp, mut state) = state_with_games(&["demo"]);
+        let path = state.paths.games_dir().join("demo.toml");
+
+        state.request_delete_selected_game();
+        assert_eq!(state.pending_game_delete.as_deref(), Some("demo"));
+        state.cancel_delete_selected_game();
+        assert!(state.pending_game_delete.is_none());
+        assert!(path.is_file());
+        assert!(state.games.iter().any(|game| game.id == "demo"));
     }
 
     #[test]
@@ -3362,6 +3476,26 @@ mod tests {
             .hub_sources
             .iter()
             .any(|source| source.name == "custom-source"));
+    }
+
+    #[test]
+    fn hub_sources_ship_each_builtin_repo_once() {
+        let (_tmp, state) = state_with_games(&[]);
+        for name in [
+            "hangover-termux",
+            "box64-termux",
+            "purple-turnip",
+            "termux-desktop-turnip",
+            "DXVK",
+            "dxvk-sarek",
+        ] {
+            let count = state
+                .hub_sources
+                .iter()
+                .filter(|source| source.name.eq_ignore_ascii_case(name))
+                .count();
+            assert_eq!(count, 1, "expected exactly one hub source {name}");
+        }
     }
 
     #[test]

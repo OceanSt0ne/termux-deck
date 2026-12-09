@@ -11,6 +11,7 @@ use tdeck_core::{ContainerDefaults, ContainerTool, PerfPreset};
 pub fn draw(ui: &Ui, state: &mut GuiState) {
     if ui.is_key_pressed(Key::Escape) {
         state.delete_confirm = None;
+        state.pending_game_delete = None;
     }
     ui.window("Hangar - Containers & Overrides")
         .position([16.0, 70.0], Condition::FirstUseEver)
@@ -158,6 +159,10 @@ fn draw_actions(ui: &Ui, state: &mut GuiState) {
         ui.same_line();
         if ui.button_with_size("Regedit", [100.0, 30.0]) {
             state.launch_selected_container_tool(ContainerTool::Regedit);
+        }
+        ui.same_line();
+        if ui.button_with_size("Cmd", [80.0, 30.0]) {
+            state.launch_selected_container_tool(ContainerTool::Cmd);
         }
         ui.same_line();
         {

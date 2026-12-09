@@ -43,6 +43,10 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
     if state.modal.is_none() && ui.is_key_pressed(Key::F5) {
         state.request_launch();
     }
+    if state.modal.is_none() && ui.is_key_pressed(Key::Escape) {
+        state.delete_confirm = None;
+        state.pending_game_delete = None;
+    }
 
     draw_modal(ui, state);
 }
@@ -232,7 +236,7 @@ fn draw_details(ui: &Ui, state: &mut GuiState) {
         ui.text_colored(WARN, "game is running...");
         ui.same_line();
         ui.text_disabled("output streams into the log below");
-    } else if ui.button_with_size("Launch", [140.0, 30.0]) || ui.is_key_pressed(Key::F5) {
+    } else if ui.button_with_size("Launch", [140.0, 30.0]) {
         state.request_launch();
     }
     ui.same_line();
