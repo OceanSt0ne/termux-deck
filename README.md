@@ -448,7 +448,7 @@ WINEDEBUG = "-all"
 | `dxvk` | no | none | optional release under `dxvk/`; omitted leaves the prefix untouched |
 | `resolution` | no | `1280x720` | `WIDTHxHEIGHT` for a container desktop's virtual Wine desktop |
 | `runner` | no | `wine` | `wine`, `system`, or a directory under `runners/` |
-| `x11_backend` | no | `auto` | `auto`, `termux-x11-extra` or `termux-x11`; client used for the Wayland X11 fallback |
+| `x11_backend` | no | `auto` | `auto`, `termux-x11-extra` or `termux-x11`; client used for the Wayland fallback and terminal auto-start |
 | `arch` | no | `win64` | `win64` or `win32` |
 | `working_dir` | no | executable directory | process working directory |
 | `description` | no | none | free-form note for the interface |
@@ -463,7 +463,7 @@ WINEDEBUG = "-all"
 
 | Command | What it does |
 |---|---|
-| `tdeck` | open the TUI outside a display session, the cockpit inside Wayland/X11 |
+| `tdeck` | open the TUI outside a display session, the cockpit inside Wayland/X11; desktop, tool and game launches from that TUI start Termux:X11 automatically |
 | `tdeck --tui` | force the terminal interface |
 | `tdeck --gui` | force the cockpit window; errors if no live Wayland/X11 session |
 | `tdeck --root DIR` | use an explicit data root for this run |
@@ -491,6 +491,7 @@ conflict on purpose. The data root can also be set with `TERMUX_DECK_HOME`.
 The TUI is always available. In a live Wayland or X11 session `tdeck` opens the
 cockpit when the SDL2 backend was compiled in, and falls back to the TUI
 otherwise (with a build hint). With no live display it stays in the TUI.
+Desktop, tool and game launches from the TUI start Termux:X11 automatically.
 
 Terminal keys:
 
@@ -559,20 +560,22 @@ TermuxDeck probes for a live display socket in `$XDG_RUNTIME_DIR`, then in
   Detection checks `DISPLAY`, and when it is unset it scans
   `$XDG_RUNTIME_DIR/.X11-unix/X<N>` and adopts the first live socket (for
   example `:0`) automatically.
-* **Terminal** — no live display; the TUI only. TermuxDeck never starts an X11
-  server itself and never wraps a game in `explorer /desktop=...`. Game, desktop
-  and tool launches fail with
-  `no live X11 display: start termux-x11 :0 and export DISPLAY=:0 (or run inside a Wayland session)`,
-  and `--gui` is refused.
+* **Terminal** — no live display at startup; the TUI only. Desktop, tool and
+  game launches start the selected Termux:X11 client automatically when no live
+  X11 server is available, on the session display or `:0`, focus its Android
+  activity, wait for `$PREFIX/tmp/.X11-unix/X<N>` and set `DISPLAY`. With no
+  client installed the launch fails with installation guidance, and `--gui` is
+  refused because it needs a live Wayland/X11 session.
 
-TermuxDeck does not start termux-x11; you start it yourself:
+A terminal launch needs no manual server setup:
 
 ```bash
-termux-x11 :0 -ac &
-export DISPLAY=:0   # optional: a live $PREFIX/tmp/.X11-unix/X0 is auto-detected
+tdeck container desktop <name>
 ```
 
-For `termux-x11-extra`, use `termux-x11-extra :0 -ac &` instead.
+`X11Backend::Auto` prefers `termux-x11-extra`, then `termux-x11`. A live X11
+server is adopted as-is; only a server TermuxDeck started is stopped after the
+launch.
 
 A container desktop still starts `explorer /desktop=TermuxDeck,<resolution>
 explorer.exe`, so its shell stays alive until the user closes the window.
@@ -592,8 +595,9 @@ a desktop or tool session.
 Client detection checks `$PREFIX/bin/termux-x11-extra` and
 `$PREFIX/bin/termux-x11`. `X11Backend` is `Auto` by default and prefers
 `termux-x11-extra` when both binaries exist; `termux-x11-extra` and
-`termux-x11` force one, and the choice is used by the Wayland X11 fallback. Game
-profiles may store `x11_backend`, containers store `default_x11_backend` in
+`termux-x11` force one, and the choice is used by terminal auto-start and the
+Wayland X11 fallback. Game profiles may store `x11_backend`, containers store
+`default_x11_backend` in
 `.tdeck-container.toml`, and every launch accepts
 `--x11-backend <auto|termux-x11-extra|termux-x11>` on `tdeck run`,
 `tdeck container desktop` and `tdeck container tool`. The cockpit's `X11 Client`
@@ -838,12 +842,12 @@ on the next launch or plan.
   created and only if `/sdcard/Download` or `/sdcard/Games` exists; add the map
   in the Hangar otherwise.
 * **Direct container launch does nothing** — **Launch Desktop** and the tool
-  buttons need a graphical session and a working Wine runner; `tdeck doctor`
-  shows what is detected.
+  buttons need a working Wine runner; from the terminal they start Termux:X11
+  automatically, and `tdeck doctor` shows what is detected.
 * **`tdeck container desktop` or `tool` does nothing** — both are driven by
-  `container_runner`; they need an already-running X11 server or a Wayland
-  session. TermuxDeck does not start termux-x11; start it manually
-  (`termux-x11 :0 -ac &`) and export `DISPLAY=:0` if needed. The desktop runs
+  `container_runner`; from a terminal session they start the selected
+  Termux:X11 client automatically, adopt a live X11 server as-is, and fail with
+  installation guidance when no client is installed. The desktop runs
   `explorer /desktop=... explorer.exe`; tools open as normal windows, then
   TermuxDeck waits for `wineserver -w` up to 60 seconds and sends `wineserver -k`.
   A `Not connected` canvas usually means the X11 client and server disagree

@@ -76,7 +76,7 @@ pub struct ContainerStatus {
 
 fn display_for(session: &SessionInfo, explicit: Option<&str>) -> Option<String> {
     match session.mode {
-        SessionMode::Terminal => None,
+        SessionMode::Terminal => trimmed(explicit).map(str::to_string),
         SessionMode::X11 => Some(
             explicit
                 .or(session.display.as_deref())
@@ -125,7 +125,8 @@ fn build_container_plan_for(
     explicit_display: Option<&str>,
     options: &ContainerLaunchOptions,
 ) -> Result<LaunchPlan> {
-    if session.mode == SessionMode::Terminal {
+    let display = display_for(session, explicit_display);
+    if session.mode == SessionMode::Terminal && display.is_none() {
         return Err(crate::launch::no_display_error());
     }
     // Old prefixes may predate the `z:` drive; repair before Wine sees the cwd.
@@ -199,7 +200,6 @@ fn build_container_plan_for(
         }
     }
 
-    let display = display_for(session, explicit_display);
     let wayland_display = wayland_display(session);
     let prefix = prefix_dir();
     let driver_env = driver.environment(&prefix);
@@ -274,10 +274,15 @@ fn launch_container(
     let container = ensure_container(paths, name, WineArch::Win64)?;
     let x11_backend = effective_x11_backend(options.x11_backend, container.default_x11_backend);
 
-    // A Wayland compositor still needs an X11 display for Wine, so start or
-    // adopt the bridge before the plan embeds DISPLAY.
+    // A Wayland compositor or a plain terminal still needs an X11 display for
+    // Wine, so start or adopt the bridge before the plan embeds DISPLAY.
     let display = match session.mode {
-        SessionMode::Terminal => None,
+        SessionMode::Terminal => {
+            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
         SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
         SessionMode::Wayland => {
             let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
@@ -1153,6 +1158,28 @@ mod tests {
         );
         assert!(!fallback.args.iter().any(|arg| arg == "explorer"));
         assert!(!fallback.virtual_desktop);
+    }
+
+    #[test]
+    fn terminal_plan_uses_an_explicit_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        let container = create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let plan = build_container_plan_for(
+            &paths,
+            &container,
+            None,
+            &session(tmp.path(), SessionMode::Terminal),
+            Some(":0"),
+            &ContainerLaunchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.mode, SessionMode::Terminal);
+        assert_eq!(plan.display.as_deref(), Some(":0"));
+        assert_eq!(plan.env["DISPLAY"], ":0");
     }
 
     #[test]

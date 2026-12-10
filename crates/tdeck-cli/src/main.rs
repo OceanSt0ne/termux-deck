@@ -746,7 +746,7 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
     );
     if session.mode == SessionMode::Terminal {
         println!(
-            "{:<13} start termux-x11 :0 and export DISPLAY=:0 for desktop launches",
+            "{:<13} desktop/tool/game launches start Termux:X11 automatically (termux-x11-extra preferred)",
             "display"
         );
     }

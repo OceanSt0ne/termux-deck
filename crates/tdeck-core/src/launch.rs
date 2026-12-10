@@ -3,7 +3,8 @@
 //!
 //! * Games and tools: `wine <exe> <args>` (the compositor owns the window);
 //!   Wayland bridges through Xwayland or termux-x11 because Wine needs X11.
-//! * A terminal session has no live display and never launches a game.
+//! * A terminal session starts with no live display; desktop, tool and game
+//!   launches auto-start Termux:X11 when none is running.
 //! * After the game exits: `wineserver -k` for that prefix.
 
 use std::collections::BTreeMap;
@@ -570,7 +571,12 @@ pub fn launch_game_with_x11_backend(
     let x11_backend = backend.or(game.x11_backend).unwrap_or_default();
     let mut x11 = None;
     let display = match session.mode {
-        SessionMode::Terminal => return Err(no_display_error()),
+        SessionMode::Terminal => {
+            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
         SessionMode::X11 => Some(session.display.clone().ok_or_else(no_display_error)?),
         SessionMode::Wayland => {
             // Wine only speaks X11: bridge the compositor session through
@@ -589,7 +595,7 @@ pub fn launch_game_with_x11_backend(
             .map(|n| n.to_string_lossy().to_string())
     });
 
-    let plan = build_plan(&LaunchSpec {
+    let plan = match build_plan(&LaunchSpec {
         game: &game,
         container: &container,
         driver: &driver,
@@ -599,7 +605,16 @@ pub fn launch_game_with_x11_backend(
         prefix: &prefix_dir(),
         display: display.as_deref(),
         wayland_display: wayland_display.as_deref(),
-    })?;
+    }) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if let Some(guard) = x11.take() {
+                log("stopping the X11 session");
+                guard.stop(log);
+            }
+            return Err(err);
+        }
+    };
 
     log(&format!(
         "mode: {} ({})",

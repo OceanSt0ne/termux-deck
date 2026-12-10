@@ -10,7 +10,8 @@
 //!
 //! A stale socket file that nobody listens on does not count. If nothing is
 //! alive the launcher is in [`SessionMode::Terminal`]: no live display, TUI
-//! only; TermuxDeck does not start a display server.
+//! only on startup. Desktop, tool and game launches auto-start Termux:X11 when
+//! none is running.
 
 use std::fmt;
 use std::net::Shutdown;
@@ -23,7 +24,8 @@ use crate::paths::{prefix_dir, runtime_dir};
 /// Frontend / launch strategy selected from the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
-    /// No live display; TUI only. TermuxDeck does not start a display server.
+    /// No live display; the TUI starts here. Desktop, tool and game launches
+    /// auto-start Termux:X11.
     Terminal,
     /// A live Wayland compositor (mangowm, sway, ...): native GUI, game as a
     /// normal compositor-managed window.

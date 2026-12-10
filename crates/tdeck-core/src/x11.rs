@@ -1,11 +1,12 @@
-//! X11 lifecycle for the Wayland bridge and for adopting an already-running
-//! termux-x11.
+//! X11 lifecycle for the Wayland bridge and for terminal launches.
 //!
 //! Wine needs an X11 display. A Wayland session has none, so
 //! [`X11Session::ensure_wayland`] adopts a live X11 server when possible and
 //! otherwise bridges through `Xwayland` (with `termux-x11` as a fallback).
 //! When the user already runs termux-x11, its live socket is adopted as an X11
-//! session. TermuxDeck never starts X11 for a terminal session.
+//! session. A desktop/tool/game launch from a plain terminal auto-starts
+//! termux-x11 through [`X11Session::ensure_terminal_with`] and keeps its guard
+//! alive for the whole launch.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -211,9 +212,9 @@ pub struct X11Session {
 impl X11Session {
     /// Ensure an X11 server is alive for `display`, using `backend`.
     ///
-    /// This is the Wayland fallback used when neither a live X11 server nor
-    /// Xwayland is available. If one is already running it is adopted (never
-    /// stopped on drop).
+    /// Shared by the Wayland fallback and terminal launches. If a server is
+    /// already running it is adopted (never stopped on drop); otherwise it is
+    /// started, focused and owned by the returned guard.
     pub fn ensure_with(
         runtime_dir: &Path,
         display: &str,
@@ -294,6 +295,21 @@ impl X11Session {
             display: display.to_string(),
             label: command,
         })
+    }
+
+    /// Ensure an X11 display for a terminal launch.
+    ///
+    /// Uses the session's display when it has one, otherwise `:0`. A live
+    /// server is adopted; otherwise termux-x11 is started and focused so the
+    /// Android activity is visible before Wine draws. The caller keeps the
+    /// guard alive for the whole launch and stops only an owned server.
+    pub fn ensure_terminal_with(
+        session: &SessionInfo,
+        backend: X11Backend,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<Self> {
+        let display = terminal_display(session);
+        Self::ensure_with(&session.runtime_dir, display, backend, log)
     }
 
     /// Ensure an X11 display for a Wayland session with the automatic client.
@@ -382,6 +398,19 @@ impl Drop for X11Session {
             let _ = child.wait();
         }
     }
+}
+
+/// Display to use for a terminal launch: the session's own display or `:0`.
+///
+/// A blank value is treated as absent so a stale but empty `$DISPLAY` still
+/// falls back to the conventional Termux:X11 display.
+fn terminal_display(session: &SessionInfo) -> &str {
+    session
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|display| !display.is_empty())
+        .unwrap_or(":0")
 }
 
 /// Adopt a live X11 socket named by the session or the live environment.
@@ -634,6 +663,23 @@ mod tests {
             assert!(matches!(key, "TMPDIR" | "TEMP" | "TMP"));
             assert_eq!(value, expected);
         }
+    }
+
+    #[test]
+    fn terminal_display_defaults_to_zero_and_honors_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = SessionInfo {
+            mode: SessionMode::Terminal,
+            runtime_dir: tmp.path().to_path_buf(),
+            wayland_socket: None,
+            x11_socket: None,
+            display: None,
+        };
+        assert_eq!(terminal_display(&session), ":0");
+        session.display = Some(":4".to_string());
+        assert_eq!(terminal_display(&session), ":4");
+        session.display = Some("   ".to_string());
+        assert_eq!(terminal_display(&session), ":0");
     }
 
     #[test]
