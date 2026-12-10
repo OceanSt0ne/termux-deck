@@ -13,12 +13,13 @@ const TEXT: [f32; 4] = [0.90, 0.93, 0.96, 1.0];
 
 /// Draw the movable library window.
 pub fn draw(ui: &Ui, state: &mut GuiState) {
-    ui.window("Flight Deck - Library & Quick Launch")
+    ui.window("Quick Test & Games")
         .position([16.0, 70.0], Condition::FirstUseEver)
         .size([600.0, 590.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
         .build(|| {
             draw_header(ui, state);
+            draw_quick_test(ui, state);
             draw_search(ui, state);
             draw_details(ui, state);
             launch_selectors::draw(ui, state, "LAUNCH OPTIONS");
@@ -26,6 +27,39 @@ pub fn draw(ui: &Ui, state: &mut GuiState) {
             draw_actions(ui, state);
             draw_status(ui, state);
         });
+}
+
+/// Out-of-library executable runner with an optional DXVK benchmark HUD.
+fn draw_quick_test(ui: &Ui, state: &mut GuiState) {
+    theme::section(ui, "QUICK TEST");
+    ui.set_next_item_width(-1.0);
+    ui.input_text("##ad-hoc-exe", &mut state.ad_hoc_exe)
+        .hint("/sdcard/Download/game.exe")
+        .build();
+
+    let container = state
+        .selected_container_info()
+        .map(|container| container.name.clone());
+    {
+        let _disabled = ui.begin_disabled(state.task_busy() || state.launching);
+        if ui.button_with_size("Run .exe", [120.0, 26.0]) {
+            state.run_ad_hoc_exe();
+        }
+    }
+    ui.same_line();
+    match container.as_deref() {
+        Some(name) => ui.text_disabled(format!("in container '{name}'")),
+        None => ui.text_colored(theme::WARN, "no container selected"),
+    }
+
+    ui.checkbox(
+        "Benchmark HUD (DXVK_HUD=fps,gpuload,devinfo)",
+        &mut state.benchmark_hud,
+    );
+    if !state.ad_hoc_status.is_empty() {
+        ui.text_colored(theme::MUTED, &state.ad_hoc_status);
+    }
+    ui.separator();
 }
 
 /// Heading plus the always-visible create, import and hub actions.

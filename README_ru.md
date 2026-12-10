@@ -27,7 +27,8 @@ TermuxDeck запускает Windows-игры через Wine или Proton-GE,
 Два фронтенда используют общий конвейер запуска `tdeck-core`:
 
 * терминальный интерфейс `ratatui` для обычных сессий Termux;
-* кокпит `imgui` из пяти плавающих окон для живых сессий Wayland или X11.
+* кокпит `imgui` с тремя основными рабочими областями и вторичными окнами для
+  живых сессий Wayland или X11.
 
 Бинарник выбирает подходящий автоматически, либо вы задаёте его флагом. При
 первом запуске TermuxDeck сам создаёт раскладку данных, а драйверы, раннеры и
@@ -51,14 +52,17 @@ TermuxDeck запускает Windows-игры через Wine или Proton-GE,
   которым управляет композитор.
 * **Чистое окружение.** Дочерний процесс стартует из явного белого списка
   (`PATH`, `HOME`, переменные дисплея, звук), а не из всего окружения Termux.
-  Значения `[env]` профиля имеют последнее слово.
+  Значения `[env]` профиля имеют последнее слово, кроме принудительных
+  инвариантов сессии.
 * **Управление из кокпита.** Нативное окно — это кокпит с фиксированной верхней
-  панелью: библиотека, графика, движок, контейнеры и телеметрия в отдельных
-  плавающих окнах. Раскладки, горячие клавиши и `KILL ALL WINE` доступны без
-  командной строки. TUI остаётся для сессий только с терминалом.
+  панелью и тремя основными областями: Quick Test & Games, Containers и
+  Drivers & Hub, плюс вторичные Advanced Overrides и Logs. Раскладки, горячие
+  клавиши и `KILL ALL WINE` доступны без командной строки. TUI остаётся для
+  сессий только с терминалом.
 * **Тюнинг каждой игры.** Таблица `[tweaks]` хранит флаги Turnip/Mesa, DXVK/VKD3D,
   dynarec Box64 и параметры Wine прямо в профиле. Пресеты от Battery до Mobox
-  Extreme задают разумные значения, а `[env]` остаётся последним словом.
+  Extreme задают разумные значения, а `[env]` остаётся последним словом, кроме
+  принудительных инвариантов temp/DRI3/preload.
 * **Ноль настройки.** Каждый запуск сам создаёт дерево каталогов, контейнер
   `default` Win64 и виртуальный драйвер `system`, поэтому игра работает ещё до
   импорта собственных драйверов.
@@ -67,10 +71,10 @@ TermuxDeck запускает Windows-игры через Wine или Proton-GE,
 
 | Крейт | Роль |
 |---|---|
-| `tdeck-core` | модели (включая `tweaks`), TOML-хранилище, определение сессии, изоляция драйверов / контейнеров / DXVK, телеметрия (`telemetry`), `container_runner` для самостоятельного запуска контейнеров и конвейер запуска |
+| `tdeck-core` | модели (включая `tweaks`), TOML-хранилище, определение сессии, изоляция драйверов / контейнеров / DXVK, телеметрия (`telemetry`), автопоиск системных раннеров, альбомное разрешение рабочего стола, `container_runner` для самостоятельного запуска контейнеров, ad-hoc запуск `.exe` (`run_ad_hoc_exe`), смоук-тест Vulkan ICD (`test_driver_icd`) и конвейер запуска |
 | `tdeck-tui` | терминальный фронтенд на `ratatui` + `crossterm` |
-| `tdeck-gui` | кокпит `imgui-rs`: модули `theme`, `topbar` и окна `win_*`, включая `win_containers` для окна Hangar (Containers & Overrides); бэкенд SDL2 + GLES включён по умолчанию |
-| `tdeck-cli` | бинарник `tdeck`, подкоманды (включая `container` и `runners` поверх `container_runner`) и автовыбор фронтенда |
+| `tdeck-gui` | кокпит `imgui-rs`: три основные рабочие области Quick Test & Games, Containers и Drivers & Hub, вторичные окна Advanced Overrides и Logs; бэкенд SDL2 + GLES включён по умолчанию |
+| `tdeck-cli` | бинарник `tdeck`, подкоманды (включая `container`, `container exe`, `driver` и `runners`) поверх `container_runner` и автовыбор фронтенда |
 
 Бэкенд SDL2 включён по умолчанию: `crates/tdeck-cli` объявляет
 `default = ["sdl2"]`, поэтому обычная сборка `cargo build --release` содержит и
@@ -97,13 +101,16 @@ pkg install wine                     # a system Wine runner
 pkg install termux-x11-nightly       # standard X11 client for desktop launches
 pkg install x11-repo                 # if a package needs the X11 repository
 pkg install curl tar unzip zstd xz binutils   # discovery / Remote Hub helpers
+pkg install vulkan-tools             # tdeck driver test / Test Vulkan ICD
 ```
 
 `sdl2` и `mesa` нужны для сборки по умолчанию с кокпитом; без SDL2 собирайте с
 `--no-default-features`. `wine` даёт системный раннер, `termux-x11-nightly` —
 стандартный внешний клиент X11, `x11-repo` — дополнительные пакеты. `curl`,
 `tar`, `unzip`, `zstd`, `xz` и `binutils` нужны авто-обнаружению и Remote Hub
-для скачивания и распаковки архивов.
+для скачивания и распаковки архивов. `vulkan-tools` даёт `vulkaninfo` для
+смоук-теста драйвера (`tdeck driver test` и `Test Vulkan ICD`); без него тест
+подскажет поставить этот пакет.
 
 Есть два внешних Android-клиента X11: `termux-x11` и `termux-x11-extra`. Их
 можно установить одновременно, а `X11Backend` выбирает нужный: `auto` (по
@@ -156,6 +163,8 @@ tdeck init --sample                 # optional: write games/example.toml
 tdeck import-driver turnip-25 ~/drivers/turnip   # add a custom driver
 tdeck list                          # every profile and its components
 tdeck doctor                        # session, tools, paths, /dev/shm
+tdeck driver test system            # smoke-test the host Vulkan ICD
+tdeck container exe default /sdcard/Download/game.exe   # run an .exe without a profile
 tdeck --tui                         # force the terminal UI
 tdeck --gui                         # force the native window
 tdeck run example                   # launch one game, no interface
@@ -186,6 +195,14 @@ Vulkan и Mesa хоста. `games/example.toml` и новые профили у�
 * каталоги драйверов с `lib/libvulkan_*.so` или AdrenoTools `meta.json` + `vulkan.*.so`;
 * каталоги раннеров с `bin/wine` или `bin/wine64`;
 * каталоги с DLL DXVK.
+
+Отдельно `auto_discover` и `doctor` сканируют готовые системные Wine:
+`<PREFIX>/opt/hangover-wine/bin/hangover-wine`, `<PREFIX>/bin/hangover-wine`,
+`<PREFIX>/glibc/bin/wine`, `<PREFIX>/bin/wine` (и `wine64`, если `wine` нет).
+Найденное регистрируется как раннеры `hangover-wine`, `glibc-wine` и
+`system-wine` (подписи `system hangover-wine` и т.п.) вместе с `wineserver`
+рядом или `$PREFIX/bin/wineserver`. `tdeck doctor` печатает раздел
+`system runners` со списком имён и путей-кандидатов, а ручной симлинк не нужен.
 
 Найденные архивы `.tar.zst`, `.tzst`, `.tar.xz`, `.txz`, `.tar.gz`, `.tgz`,
 `.zip` и `.deb` распаковываются в `cache/`, после чего импортируются. Проход
@@ -285,11 +302,11 @@ url = "https://example.com/wine-build.tar.zst"
 `owner/repo` или URL). `Fetch Versions` загружает список релизов выбранного
 источника в фоне, селектор `Version / Release` показывает тег и подходящие
 ассеты, а `Install Selected Version` ставит закреплённый тег; установка
-последнего релиза остаётся, а статус и ошибки идут в Avionics Telemetry →
+последнего релиза остаётся, а статус и ошибки идут в Logs →
 `LIVE LOG`. Крупные загрузки показывают живую полосу прогресса и в Remote Hub,
-и в Avionics Telemetry: имя, процент, объём и скорость; после передачи она
+и в Logs: имя, процент, объём и скорость; после передачи она
 сообщает `Extracting`, а для сборки Box64 из исходников — `Compiling Box64
-(CMake)`. В TUI на вкладке `[3] Remote Hub` клавиша `v` или `Enter` на
+(CMake)`. В TUI на вкладке `[4] Remote Hub` клавиша `v` или `Enter` на
 выбранном источнике открывает выбор версии, `Up`/`Down` (`j`/`k`) листают теги,
 `Enter` ставит ровно этот тег, `Esc` закрывает. `i` по-прежнему ставит
 последний релиз, а `/` открывает форму своего источника (`m` в Library
@@ -300,30 +317,36 @@ url = "https://example.com/wine-build.tar.zst"
 
 ## Cockpit GUI
 
-Фронтенд `imgui` — это кокпит в стиле Lazarus: пять независимых плавающих
-окон на глубокой тактической подложке, каждое можно двигать и сворачивать.
-Фиксированная верхняя панель — это Component Palette Lazarus с кнопками
-`[1] Games`, `[2] Containers`, `[3] Mod Menu`, `[4] Engine` и `[5] Telemetry`:
-она переключает каждое окно, показывает индикатор сессии и чипы телеметрии, а
-кнопка `KILL ALL WINE` завершает процессы Wine.
+Фронтенд `imgui` — это кокпит в стиле Lazarus. По умолчанию видны три основные
+рабочие области, а вторичные окна скрыты, пока их не откроют. Фиксированная
+верхняя панель содержит кнопки `[1] Quick Test`, `[2] Containers`,
+`[3] Drivers`, `[4] Advanced` и `[5] Logs`: она переключает области, показывает
+индикатор сессии и чипы телеметрии, а кнопка `KILL ALL WINE` завершает процессы
+Wine.
 
-| Окно | Содержимое |
-|---|---|
-| **Flight Deck** | библиотека, поиск, карточка игры, добавление, правка и удаление профиля, запуск и выбор `perf_preset` |
-| **Mod Menu** | драйверы, флаги Turnip/Mesa, DXVK/VKD3D и параметры дисплея |
-| **Engine Room** | dynarec Box64/FEX и Wine/Proton; пресеты Battery и Overdrive подписаны здесь как Stability и Performance |
-| **Containers & Overrides** | контейнеры и параметры запуска, версия Windows, карты дисков, переопределения DLL и `[env]` |
-| **Avionics Telemetry** | живой лог с фильтрами и монитор: RAM, CPU, частота GPU KGSL, uptime и число процессов Wine/Box64 |
+| Область | Заголовок | Содержимое |
+|---|---|---|
+| **Quick Test & Games** | `Quick Test & Games` | список игр, поиск, карточка игры, добавление, правка и удаление профиля, запуск и выбор `perf_preset`; блок `QUICK TEST` с полем произвольного `.exe` (подсказка `/sdcard/Download/game.exe`), кнопкой `Run .exe` и чекбоксом `Benchmark HUD (DXVK_HUD=fps,gpuload,devinfo)` |
+| **Containers** | `Hangar - Containers & Overrides` | поиск префиксов, статус, `Launch Desktop`, `File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix`, `Delete Container` и сохранённые значения Driver/Runner/DXVK/X11/resolution |
+| **Drivers & Hub** | `Drivers & Hub` | поиск и список драйверов, `Test Vulkan ICD`, ограниченная панель результата, компактный список источников HUB с `Open Remote Hub` и `Auto-Scan`, сборки DXVK, контейнер и раннер выбранной игры, Turnip/Mesa, DXVK/VKD3D и Display |
 
-Раскладки: `Default Cockpit`, `Containers Focus` и `Full Tuning`. `F5`
-запускает игру. Модальные формы: Add Game, New Container, Auto-Scan/Import,
-Remote Hub и Edit. Тема: глубокая тактическая подложка
-`#0B0E14`, панели `#121721`, циановый акцент `#00E5FF`, янтарные
-предупреждения `#FFB300`.
+Вторичные окна, скрытые по умолчанию:
 
-Окно **Hangar** (**Containers & Overrides**) показывает карточки контейнеров с
-поиском: arch, число игр, статус (`RUNNING` и число процессов либо `stopped`),
-версия Windows и значения по умолчанию — драйвер, DXVK, разрешение и пресет.
+| Окно | Заголовок | Содержимое |
+|---|---|---|
+| **Advanced Overrides** | `Advanced Overrides` | тюнинг Box64/Wine; `Box64 DynaRec (Advanced)` по умолчанию свёрнут |
+| **Logs** | `Avionics Telemetry - Live Logs & System Monitor` | живой лог с фильтрами и системный монитор: RAM, CPU, частота GPU KGSL, uptime и число процессов Wine/Box64 |
+
+Раскладки: `Default Cockpit` показывает области 1–3, `Containers Focus` — 2–3,
+`Full Tuning` — все пять. `F5` запускает выбранную игру. Модальные формы: Add
+Game, New Container, Auto-Scan/Import, Remote Hub и Edit. Тема: глубокая
+тактическая подложка `#0B0E14`, панели `#121721`, циановый акцент `#00E5FF`,
+янтарные предупреждения `#FFB300`.
+
+Область **Containers** (заголовок `Hangar - Containers & Overrides`) показывает
+карточки контейнеров с поиском: arch, число игр, статус (`RUNNING` и число
+процессов либо `stopped`), версия Windows и сохранённые значения — драйвер,
+раннер, DXVK, разрешение, клиент X11 и пресет.
 Видимые действия: `Launch Desktop` (`explorer /desktop=TermuxDeck,<resolution>`),
 `File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix`
 (`wineserver -k` в пределах `WINEPREFIX`), `+ New Container`, клонирование и
@@ -336,32 +359,34 @@ Remote Hub и Edit. Тема: глубокая тактическая подло
 `force == true` не трогает профили игр. `File Manager` сначала запускает
 `winefile`, а после неудачного выхода
 повторяет тот же план с `explorer.exe`. Под кнопками действий есть короткая
-строка статуса, а stdout/stderr и ошибки запуска идут в Avionics Telemetry →
+строка статуса, а stdout/stderr и ошибки запуска идут в Logs →
 `LIVE LOG`.
 
 Блок `LAUNCH DEFAULTS` содержит выпадающий список `Runner` (из `runners/` и
 системного `PATH`) и список `X11 Client` (`Auto`, `termux-x11-extra`,
 `termux-x11`); выбор сохраняется вместе с параметрами контейнера. В списке
-`Runner` установленные версии подписаны архитектурой и подсказкой Box64,
-например `hangover-termux-11.23 [aarch64]` (импортированный x86_64-раннер
-показывает `[x86_64 -> box64]`), но сохраняется сырое имя
-раннера. Выпадающие списки драйверов в кокпите показывают полные
-версионированные имена, например `purple-turnip-v26.1.0`. `Launch Desktop`,
+`Runner` сначала идут системные раннеры `hangover-wine`, `glibc-wine` и
+`system-wine`, затем установленные версии с подписью архитектуры и подсказкой
+Box64, например `hangover-termux-11.23 [aarch64]` (импортированный x86_64-раннер
+показывает `[x86_64 -> box64]`), но сохраняется сырое имя раннера. Выпадающие
+списки драйверов в кокпите показывают полные версионированные имена, например
+`purple-turnip-v26.1.0`. `Launch Desktop`,
 `File Manager`, `WineCfg` и `Regedit` берут текущие несохранённые значения
 `driver`, `runner`, `DXVK`, `resolution` и `X11 Client` прямо из интерфейса.
 Каждый контейнер хранит параметры запуска по умолчанию в
 `.tdeck-container.toml`: драйвер, раннер, сборку DXVK, разрешение, пресет Box64
 и `default_x11_backend`; они используются для прямого запуска без профиля игры.
 Флаги CLI перекрывают эти значения, но не перезаписывают сохранённые по
-умолчанию. Контейнеры можно запускать без какого-либо `.exe`. **Mod Menu**
-может менять контейнер и Wine-раннер выбранной игры.
+умолчанию. Контейнеры можно запускать без какого-либо `.exe`. **Drivers & Hub**
+может менять контейнер и Wine-раннер выбранной игры, а поле `QUICK TEST` в
+**Quick Test & Games** запускает произвольный `.exe` на этом контейнере.
 
 Модальное окно **Remote Hub** перечисляет все встроенные репозитории с
 описанием, категорией `Driver`/`Runner`/`DXVK` и кнопкой `Install`, сохраняя
 поля для своего `owner/repo` или URL. `Fetch Versions` загружает список релизов
 выбранного источника в фоне, селектор `Version / Release` показывает тег и
 подходящие ассеты, а `Install Selected Version` ставит закреплённый тег;
-установка последнего релиза остаётся. Статус и ошибки идут в Avionics Telemetry
+установка последнего релиза остаётся. Статус и ошибки идут в Logs
 → `LIVE LOG`.
 
 Настоящему окну нужны Wayland или X11; `--gui` в терминальной сессии намеренно
@@ -389,7 +414,7 @@ Wine: `esync`, `fsync`, `large_address_aware`, `staging_shared_memory`,
 
 Дополнительно есть `dll_overrides`, `services_mode` (`full` или `essential`) и
 `perf_preset`. Пресеты: Battery, Balanced, Overdrive, Mobox Extreme, Unity Fix и
-Custom; в Engine Room пресеты Battery и Overdrive подписаны как Stability и
+Custom; в Advanced Overrides пресеты Battery и Overdrive подписаны как Stability и
 Performance, а Custom только запоминает выбор и не трогает значения.
 
 Сгенерированное окружение включает `TU_DEBUG`, `MESA_*`, `DXVK_*`,
@@ -405,11 +430,11 @@ Performance, а Custom только запоминает выбор и не тр
 `C:` — сам префикс, `D:` → `/sdcard/Download` и `E:` → `/sdcard/Games`
 подключаются автоматически при наличии каталогов и могут быть переназначены.
 Контейнеры можно клонировать, а переопределения DLL и собственный `[env]`
-редактируются в окне Containers & Overrides. Параметры по умолчанию для
+редактируются в области Containers. Параметры по умолчанию для
 контейнера хранятся отдельно от `[tweaks]` игры, в `.tdeck-container.toml`;
 прямой запуск контейнера берёт раннер, драйвер, DXVK, разрешение, полную таблицу
 твиков и карту `[env]` из этих метаданных. Флаги CLI перекрывают их, но не
-перезаписывают сохранённые значения. Экран `t` в TUI (Tweaks / Mod Menu)
+перезаписывают сохранённые значения. Экран `t` в TUI (Tweaks)
 редактирует все твики игры, переопределения DLL и `[env]` либо сохранённые
 значения выбранного контейнера — с теми же пресетами и параметрами, что и в
 кокпите.
@@ -503,17 +528,20 @@ WINEDEBUG = "-all"
 | `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | запускает один профиль и передаёт его вывод |
 | `tdeck init [--sample]` | создаёт раскладку, контейнер `default` и пример |
 | `tdeck import-driver <name> <dir> [--force]` | копирует драйвер и генерирует `icd.json` |
+| `tdeck driver list` | печатает известные драйверы, включая виртуальный `system` |
+| `tdeck driver test <name>` | смоук-тест Vulkan ICD: проверяет `icd.json`, файл библиотеки и `vulkaninfo`; код `0` при успехе, `1` при ошибке |
 | `tdeck list` | печатает профили с контейнером, драйвером, DXVK и разрешением |
 | `tdeck container list` | печатает все контейнеры с архитектурой, драйвером по умолчанию, раннером, разрешением и числом игр |
-| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | открывает Wine-рабочий стол этого контейнера напрямую, без профиля игры |
+| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | открывает Wine-рабочий стол этого контейнера напрямую, без профиля игры; разрешение определяется автоматически, если не задано |
+| `tdeck container exe <name> <exe> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | запускает произвольный `.exe` без профиля игры на раннере, драйвере и DXVK контейнера |
 | `tdeck container tool <name> <winefile\|winecfg\|regedit\|cmd> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | запускает одну Wine-утилиту в этом контейнере |
 | `tdeck container kill <name>` | выполняет `wineserver -k` только для этого префикса |
 | `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | создаёт контейнер и записывает его значения по умолчанию |
-| `tdeck runners` | печатает системные `wine`/`proton` и установленные записи `runners/<name>`, пригодные для `--runner`, плюс строку `box64 <path>`, если Box64 найден |
+| `tdeck runners` | печатает псевдонимы `wine`/`proton`, затем объединённое сканирование (`hangover-wine`, `glibc-wine`, `system-wine`, затем установленные записи `runners/<name>`), пригодные для `--runner`, плюс строку `box64 <path>`, если Box64 найден |
 | `tdeck hub list` | печатает все источники Remote Hub |
 | `tdeck hub versions <id_or_repo>` | печатает до 15 тегов релизов, дату публикации, подходящие ассеты и `(source build)`, если подходящего бинарника нет |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | скачивает и устанавливает источник; без флагов берёт последний релиз, `--version` закрепляет тег, `--asset` выбирает точное имя ассета, а `--kind` нужен для прямого URL и источника вне каталога |
-| `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, оба X11-клиента, пути инструментов (включая установленный из Hub `runners/box64*/bin/box64`), статус `x11-repo`/`tur-repo`, строки `hint` и `no-pkg`, когда Wine или Box64 нет, и `/dev/shm` |
+| `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, раздел `system runners` с именами и путями кандидатов, оба X11-клиента, пути инструментов (включая установленный из Hub `runners/box64*/bin/box64`), статус `x11-repo`/`tur-repo`, строки `hint` и `no-pkg`, когда Wine или Box64 нет, строку `vulkaninfo` и `/dev/shm` |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
 `--root` глобальный и работает с любой подкомандой. `--tui` и `--gui`
@@ -526,57 +554,67 @@ TUI доступен всегда. В живой сессии Wayland или X11
 сборке. Без живого дисплея остаётся TUI. Запуск рабочего стола, утилиты или
 игры из TUI сам запускает Termux:X11.
 
-Вкладки TUI: `[1] Library`, `[2] Containers`, `[3] Remote Hub`, `[4] Logs`.
-`Logs` остаётся панелью прогресса запусков и загрузок. Живая загрузка Hub также
-рисует циановый `Gauge` над нижней строкой на всех вкладках ещё две секунды
-после `Done`.
+Вкладки TUI: `[1] Library`, `[2] Containers`, `[3] Drivers`, `[4] Remote Hub`
+и `[5] Logs`; вкладка выбирается клавишами `1`..`5` или `Tab`/`Shift+Tab`. В
+шапке корень данных сокращается через `~`, например
+`root ~/.local/share/termux-deck`. `Logs` остаётся панелью прогресса запусков и
+загрузок. Живая загрузка Hub также рисует циановый `Gauge` над нижней строкой
+на всех вкладках ещё две секунды после `Done`. На вкладке `[3] Drivers` панель
+деталей показывает результат теста Vulkan ICD и системные раннеры.
 
 Клавиши терминала:
 
 | Клавиша | Действие |
 |---|---|
-| `1`–`4` | выбрать вкладку `[1] Library`, `[2] Containers`, `[3] Remote Hub` или `[4] Logs` |
+| `1`–`5` | выбрать вкладку `[1] Library`, `[2] Containers`, `[3] Drivers`, `[4] Remote Hub` или `[5] Logs` |
 | `Tab` / `Shift+Tab` | переключение вкладок по кругу |
 | `Up` / `k` | вверх по активному списку (в `Containers` клавиша `k` завершает префикс, в выборе версии Remote Hub — листает теги) |
 | `Down` / `j` | вниз по активному списку (в выборе версии Remote Hub листает теги) |
-| `Enter` | запустить игру, открыть рабочий стол контейнера, открыть выбор версии Remote Hub или установить выбранный тег в нём |
+| `Up` / `Down` | выбор драйвера (Drivers) |
+| `Enter` | запустить игру, открыть рабочий стол контейнера, открыть выбор версии Remote Hub, установить выбранный тег или запустить тест Vulkan ICD (Drivers) |
 | `a` | добавить игру (Library) |
 | `e` | редактировать выбранную игру (Library) |
 | `i` | импорт и авто-обнаружение (Library) или установка последнего релиза (Remote Hub) |
-| `v` | выбор версии источника (Remote Hub) |
+| `v` | выбор версии источника (Remote Hub) или смоук-тест Vulkan ICD (Drivers) |
 | `m` | Remote Hub (Library) |
-| `d` / `D`, `r` / `R`, `x` / `X` | следующий / предыдущий драйвер, раннер или DXVK (Library) |
-| `d` / `D`, `r` / `R`, `x` / `X` | следующий / предыдущий драйвер, раннер или DXVK выбранного контейнера (Containers) |
+| `y` / `Y` | следующий / предыдущий раннер (Library) |
+| `d` / `D` | следующий / предыдущий драйвер (Library) |
+| `x` / `X` | следующая / предыдущая сборка DXVK (Library) |
 | `c` / `C` | следующий / предыдущий контейнер (Library) |
+| `y` / `Y`, `d` / `D`, `x` / `X` | следующий / предыдущий раннер, драйвер или DXVK выбранного контейнера (Containers) |
+| `r` | форма произвольного `.exe` для выбранного контейнера (Containers) |
 | `n` | новый контейнер (Library или Containers) |
-| `t` | Tweaks / Mod Menu для выбранной игры (Library) или значений контейнера (Containers) |
+| `t` | Tweaks для выбранной игры (Library) или значений контейнера (Containers) |
 | `f` / `w` / `g` / `c` / `k` / `K` | File Manager / WineCfg / Regedit / Command Prompt / kill prefix / kill all Wine (Containers) |
 | `Delete` / `Backspace` (Library) | удалить выбранную игру; запрос `delete game '<title>'? y = yes, n/Esc = cancel`, `y` удаляет TOML игры |
 | `Delete` / `Backspace` (Containers) | удалить выбранный контейнер; запрос `delete '<name>'? y = yes, n/Esc = cancel`, `y` удаляет и переводит игры в `default`, `n`/`Esc` отменяет |
 | `/` | форма своего источника (Remote Hub) |
-| `q` / `Esc` | выход; `Esc` также закрывает выбор версии Remote Hub |
+| `q` / `Esc` | выход; `Esc` также закрывает формы и пикеры |
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
-ввод редактируют значение. Вне запроса удаления `x` по-прежнему переключает
-DXVK в Library и Containers. В форме нового контейнера есть выбор Driver и
-Runner; `←` / `→` переключает активное поле выбора. В редакторе Tweaks
-`Up` / `Down` / `Tab` переводят между строками, `PageUp` / `PageDown`
-прокручивают, `Enter` сохраняет, `Esc` отменяет. Длинные пути префиксов в
-списке контейнеров сокращаются с `...`, а подсказки футера на узком экране
-отбрасываются целиком, не накладываясь друг на друга.
+ввод редактируют значение. Форма `r` на Containers принимает путь к `.exe` и
+запускает его на раннере, драйвере и DXVK выбранного контейнера. Вне запроса
+удаления `x` по-прежнему переключает DXVK в Library и Containers. В форме нового
+контейнера есть выбор Driver и Runner; `←` / `→` переключает активное поле
+выбора. В редакторе Tweaks `Up` / `Down` / `Tab` переводят между строками,
+`PageUp` / `PageDown` прокручивают, `Enter` сохраняет, `Esc` отменяет. Длинные
+пути префиксов в списке контейнеров сокращаются с `...`, а подсказки футера на
+узком экране отбрасываются целиком, не накладываясь друг на друга.
 
 Кокпит:
 
 | Ввод | Действие |
 |---|---|
 | заголовок окна | перетащить или свернуть независимое окно |
-| `[1]`..`[5]` в верхней панели | показать или скрыть Flight Deck, Containers & Overrides, Mod Menu, Engine Room и Avionics Telemetry |
-| список раскладок | `Default Cockpit`, `Containers Focus` или `Full Tuning` |
+| `[1]`..`[5]` в верхней панели | показать или скрыть Quick Test & Games, Containers, Drivers & Hub, Advanced Overrides и Logs |
+| список раскладок | `Default Cockpit` (области 1–3), `Containers Focus` (2–3) или `Full Tuning` (все пять) |
 | `F5` | запустить выбранную игру |
-| `Delete` в Flight Deck | первый клик взводит `Confirm Delete Game '<title>'`, затем подтверждает; `Cancel` или `Esc` отменяет |
+| `Delete` в Quick Test & Games | первый клик взводит `Confirm Delete Game '<title>'`, затем подтверждает; `Cancel` или `Esc` отменяет |
+| `Run .exe` в Quick Test & Games | запустить произвольный `.exe` из поля `QUICK TEST` на раннере, драйвере и DXVK выбранного контейнера |
+| `Test Vulkan ICD` в Drivers & Hub | смоук-тест ICD выбранного драйвера |
 | `KILL ALL WINE` | завершить процессы Wine |
-| `Launch Desktop`, `File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix` | видимые кнопки в окне Containers & Overrides |
+| `Launch Desktop`, `File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix` | видимые кнопки в области Containers |
 | `OK` / `Cancel` | применить или отменить модальную форму |
 | `Esc` | закрыть модальную форму |
 
@@ -615,11 +653,16 @@ tdeck container desktop <name>
 X11-сервер используется как есть; после запуска останавливается только сервер,
 который запустил TermuxDeck.
 
-Рабочий стол контейнера по-прежнему запускает
-`explorer /desktop=TermuxDeck,<resolution> explorer.exe`, поэтому его оболочка
-живёт до закрытия окна пользователем. Утилиты контейнера (File Manager, WineCfg,
-Regedit и Command Prompt) всегда открываются обычными окнами, никогда внутри
-виртуального рабочего стола. Для нового префикса один раз выполняется
+Если разрешение не задано ни у запуска, ни у контейнера, рабочий стол получает
+его автоматически из `wm size`: приоритет `Override size`, затем `Physical
+size`, нормализация `max(w,h)xmin(w,h)`, фоллбэк `1600x720`. У профиля игры
+`resolution` по умолчанию по-прежнему `1280x720`. Рабочий стол контейнера
+запускает `explorer /desktop=TermuxDeck,<resolution> explorer.exe`, поэтому его
+оболочка живёт до закрытия окна пользователем. Произвольный `.exe` без профиля
+проверяется до запуска X11: отсутствующий файл падает за десятки миллисекунд с
+`launch error: executable not found: <path>`. Утилиты контейнера (File Manager,
+WineCfg, Regedit и Command Prompt) всегда открываются обычными окнами, никогда
+внутри виртуального рабочего стола. Для нового префикса один раз выполняется
 `wineboot -u`. После выхода основного процесса TermuxDeck ждёт `wineserver -w`
 до 60 секунд, затем выполняет `wineserver -k`.
 
@@ -629,7 +672,9 @@ Regedit и Command Prompt) всегда открываются обычными 
 залипает. После `Kill Prefix` или `KILL ALL WINE` ожидание `wineserver -w`
 завершается, как только в префиксе не остаётся процессов, а не блокирует 60
 секунд. Снос X11 логируется строкой `stopping the X11 session` и всегда
-выполняется после сессии рабочего стола или утилиты.
+выполняется после сессии рабочего стола или утилиты. При гашении Wine читается
+`.tdeck-last-runner` контейнера, затем `default_runner`, затем `wine`, и
+`wineserver -k` запускается именно этим раннером — под Box64, если нужно.
 
 Клиент X11 задаётся флагом `--x11-backend`, затем сохранённым значением:
 `x11_backend` профиля игры или `default_x11_backend` контейнера в
@@ -681,11 +726,25 @@ Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json
 При запуске игра получает `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` и приватный
 `LD_LIBRARY_PATH`. В `$PREFIX/lib` ничего не записывается.
 
+**Смоук-тест Vulkan ICD.** Проверить драйвер можно без запуска игры. Ядро —
+`test_driver_icd`; точки входа — CLI `tdeck driver list` и
+`tdeck driver test <name>`, GUI Drivers & Hub → `Test Vulkan ICD` и TUI
+`[3] Drivers` + `v` (или `Enter`). Тест читает `icd.json`, проверяет
+существование файла из `library_path`, затем запускает `vulkaninfo --summary` с
+`VK_ICD_FILENAMES`, `VK_DRIVER_FILES` и `LD_LIBRARY_PATH` этого драйвера.
+Виртуальный `system` проверяет Vulkan хоста без приватного ICD. Таймаут — 20 с.
+Отчёт показывает флаги ICD/library/vulkaninfo, код выхода, сообщение и вывод.
+Если `vulkaninfo` нет, выводится подсказка `pkg install vulkan-tools`.
+
 ## Раннеры
 
-Поле `runner` выбирает способ вызова Wine. `tdeck runners` печатает `wine` и
-`proton` из `PATH`, а также каждый каталог в `runners/`.
+Поле `runner` выбирает способ вызова Wine. `tdeck runners` сначала печатает
+псевдонимы `wine`/`proton` из `PATH`, затем объединённое сканирование:
+`hangover-wine`, `glibc-wine` и `system-wine`, затем установленные записи
+`runners/`.
 
+* `hangover-wine`, `glibc-wine`, `system-wine` — готовые системные раннеры,
+  найденные в префиксе Termux; выбираются по имени.
 * `wine` или `system` — сначала системный Wine: `wine` и `wineserver` из `PATH`.
   Если его нет, TermuxDeck детерминированно берёт первый подходящий
   установленный каталог в `runners/`, а не жёстко заданное имя. Если не найдено
@@ -697,12 +756,23 @@ Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json
   `bin/wine64`, `files/bin/wine`, `files/bin/wine64`, `wine` или `wine64`, а
   также соответствующий `wineserver`.
 
+Системные раннеры находятся автоматически, без ручного симлинка. `auto_discover`
+и `doctor` сканируют `<PREFIX>/opt/hangover-wine/bin/hangover-wine`,
+`<PREFIX>/bin/hangover-wine`, `<PREFIX>/glibc/bin/wine` и `<PREFIX>/bin/wine`
+(или `wine64`, если `wine` нет) и регистрируют найденное как `hangover-wine`,
+`glibc-wine` и `system-wine` (подписи `system hangover-wine` и т.п.) вместе с
+`wineserver` рядом или `$PREFIX/bin/wineserver`. `resolve` понимает эти имена,
+а `tdeck runners` (объединённое сканирование), `tdeck doctor` (раздел
+`system runners`) и оба фронтенда их показывают.
+
 Для прямого запуска контейнера приоритет такой: флаг CLI `--runner` перекрывает
 `default_runner` из `.tdeck-container.toml` контейнера, а тот перекрывает `wine`.
 Флаги `--driver`, `--dxvk`, `--resolution` и `--x11-backend` перекрывают
 значения контейнера по умолчанию; `--dxvk none` отключает сохранённую сборку
-DXVK. Значения по умолчанию: драйвер `system`, раннер `wine`, DXVK выключен,
-разрешение `1280x720`.
+DXVK. Значения по умолчанию: драйвер `system`, раннер `wine`, DXVK выключен;
+разрешение определяется автоматически по рабочему столу (фоллбэк `1600x720`).
+Для гашения Wine приоритет другой: сначала `.tdeck-last-runner` в каталоге
+контейнера, затем `default_runner`, затем `wine`.
 
 Импортированное дерево раннера сохраняет полную раскладку (`bin/`,
 `lib/wine/aarch64-windows/`, `lib/wine/i386-windows/`, `share/wine/` и файлы
@@ -726,11 +796,13 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 `box64 wineserver -k`. Native aarch64 Wine (например, Hangover) запускается
 напрямую и не оборачивается в Box64, даже если тот установлен.
 
-`KILL ALL WINE` и `Kill Prefix` гасят Wine через собственный `wineserver`
-контейнерного раннера — под `box64`, если раннер x86_64, — а затем добивают
-через SIGKILL остатки процессов Wine в префиксе и на хосте. Системный
-`wineserver` из `PATH` для этого не нужен, поэтому ошибка
-`No such file or directory (os error 2)` больше не появляется.
+`KILL ALL WINE`, `Kill Prefix` и `tdeck container kill <name>` читают
+`.tdeck-last-runner` контейнера первым, затем `default_runner`, затем `wine`, и
+запускают `wineserver -k` именно этого раннера — под `box64`, если раннер
+x86_64, — а затем добивают через SIGKILL остатки процессов Wine в префиксе и на
+хосте. Запуск игры и ad-hoc `.exe` тоже записывают свой раннер в
+`.tdeck-last-runner`. Системный `wineserver` из `PATH` для этого не нужен, поэтому
+ошибка `No such file or directory (os error 2)` больше не появляется.
 
 ## DXVK и VKD3D
 
@@ -754,7 +826,8 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 3. `WINEDLLOVERRIDES`, если выбран DXVK;
 4. переменные из `[tweaks]` профиля — графика, Box64, Wine и переопределения
    DLL; переопределения DLL дополняют список DXVK;
-5. блок `[env]` профиля, который перекрывает всё перечисленное.
+5. блок `[env]` профиля, который перекрывает всё перечисленное, кроме
+   принудительных temp-переменных и `LIBGL_DRI3_DISABLE`.
 
 Среда выполнения повторяет схему mobox и xow64-wine: Wine и Box64 получают
 самодостаточное окружение вместо окружения хоста. `BOX64_PATH` указывает на
@@ -762,10 +835,11 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 и `lib/wine/i386-unix` раннера перед его `lib`/`lib64`. Без этих unix-каталогов
 x86_64-сборка Wine под Box64 падает с `could not load ntdll.so`. Выставлен
 `BOX64_MMAP32=1`, остальные значения `BOX64_*` по умолчанию не засоряют лог
-отладочным выводом. Сессия получает `TMPDIR` и `XDG_RUNTIME_DIR` в
-`$PREFIX/tmp`, `DISPLAY` для обнаруженной сессии X11/Wayland (не задан в
-терминальной сессии) и `$PREFIX/lib/libandroid-shmem.so` в `LD_PRELOAD`, если
-файл существует.
+отладочным выводом. Сессия получает `TMPDIR`, `TEMP`, `TMP` и `XDG_RUNTIME_DIR`
+в `$PREFIX/tmp`, `DISPLAY` для обнаруженной сессии X11/Wayland (не задан в
+терминальной сессии), `LIBGL_DRI3_DISABLE=1` и `LD_PRELOAD`, который всегда
+начинается с `$PREFIX/lib/libandroid-shmem.so`, даже если файла нет;
+унаследованные и игровые preload-записи идут следом, без дублей.
 Драйвер отдаёт свои пути Vulkan и GL, а набор Zink
 (`MESA_LOADER_DRIVER_OVERRIDE`, `GALLIUM_DRIVER`, `ZINK_DESCRIPTORS`,
 `TU_DEBUG`, `MESA_VK_WSI_PRESENT_MODE`) применяется только к драйверам
@@ -780,8 +854,11 @@ BOX64_MMAP32=1
 
 # session
 TMPDIR="$PREFIX/tmp"
+TEMP="$PREFIX/tmp"
+TMP="$PREFIX/tmp"
 XDG_RUNTIME_DIR="$PREFIX/tmp"
 DISPLAY=:0
+LIBGL_DRI3_DISABLE=1
 LD_PRELOAD="$PREFIX/lib/libandroid-shmem.so"
 
 # driver (Turnip/KGSL)
@@ -799,8 +876,12 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
 Свежий префикс создаётся через `wineboot` с
 `WINEDLLOVERRIDES=winegstreamer=disabled,mscoree=disabled`.
 
-Порядок приоритета: драйвер → DXVK → сгенерированные твики → `[env]`
-(последнее слово). Имена переменных — ASCII-буквы, цифры, `_` или `.`.
+Порядок приоритета: драйвер → DXVK → сгенерированные твики → `[env]`. После
+`[env]` принудительно выставляются `TMPDIR`, `TEMP`, `TMP`, `XDG_RUNTIME_DIR` и
+`LIBGL_DRI3_DISABLE=1`, поэтому `[env]` не может их переопределить; `LD_PRELOAD`
+всегда начинается с шима, а `[env]` может добавить свои preload-записи после
+него. Во всём остальном `[env]` по-прежнему побеждает. Имена переменных —
+ASCII-буквы, цифры, `_` или `.`.
 
 ## Раскладка данных
 
@@ -840,6 +921,15 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
 * **`driver '<name>' not found`** — импортируйте драйвер через
   `tdeck import-driver` или укажите `driver = "system"`. `tdeck list` показывает
   компоненты каждого профиля.
+* **`vulkaninfo not found` или провал теста драйвера** — установите
+  `pkg install vulkan-tools` и повторите `tdeck driver test <name>`. Если
+  `tdeck driver test system` проходит, а приватный драйвер нет, проблема в его
+  `icd.json` или библиотеке.
+* **Системный Wine не виден** — `tdeck doctor` сканирует
+  `<PREFIX>/opt/hangover-wine/bin/hangover-wine`, `<PREFIX>/bin/hangover-wine`,
+  `<PREFIX>/glibc/bin/wine` и `<PREFIX>/bin/wine` (или `wine64`) и регистрирует
+  `hangover-wine`, `glibc-wine`, `system-wine`; ручной симлинк не нужен. Раздел
+  `system runners` в `tdeck doctor` показывает имена и пути кандидатов.
 * **Загрузка из Remote Hub не работает** — установите `curl`, `tar`, `unzip`,
   `zstd`, `xz` и `binutils`, проверьте сеть и синтаксис `hub.toml`;
   `tdeck doctor` покажет, какие инструменты видны.
@@ -858,10 +948,15 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
   `essential` применяется только к новым запускам.
 * **Диски `D:` и `E:` не появились** — они подключаются автоматически только
   при существующих `/sdcard/Download` и `/sdcard/Games`; добавьте карту вручную
-  в окне Containers & Overrides.
+  в области Containers.
 * **Прямой запуск контейнера не открывает окно** — `Launch Desktop` и
   остальные инструменты требуют рабочего раннера Wine; из терминала они сами
   запускают Termux:X11.
+* **Произвольный `.exe` падает с `executable not found`** — путь не существует
+  или задан неверно. Абсолютные пути хоста вроде `/sdcard/Download/game.exe`
+  передаются Wine, `C:/...` отображается в `drive_c` контейнера, относительные
+  пути присоединяются к текущему каталогу. Проверка идёт до запуска X11, поэтому
+  отсутствующий файл падает за десятки миллисекунд.
 * **Прямой запуск из CLI** — `tdeck container desktop` и `tdeck container tool`
   работают через `container_runner`; из терминала они сами запускают выбранный
   клиент Termux:X11, живой X11-сервер используют как есть, а без установленного
@@ -885,7 +980,11 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
   выполняется только в пределах `WINEPREFIX` этого контейнера.
 * **Прямой запуск берёт не те параметры** — если драйвер по умолчанию не
   задан, используется `system`; без DXVK по умолчанию он выключен; разрешение
-  по умолчанию — `1280x720`, пресет — `Balanced`, клиент X11 — `auto`.
+  определяется автоматически по `wm size` (фоллбэк `1600x720`), пресет —
+  `Balanced`, клиент X11 — `auto`.
+* **Неожиданное разрешение рабочего стола** — оно берётся из `wm size`
+  (приоритет `Override size`, затем `Physical size`, фоллбэк `1600x720`);
+  задайте `--resolution` или разрешение контейнера/профиля явно.
 * **`File Manager` не открылся** — сначала запускается `winefile`; если он
   завершился неудачно, TermuxDeck повторяет тот же план с `explorer.exe`.
 * **X11-клиент не найден или не стартует** — `tdeck doctor` показывает
@@ -897,7 +996,7 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
   клиент, затем проверьте, что `$PREFIX/tmp` доступен для записи, и какой
   каталог времени выполнения видит `tdeck doctor`.
 * **Вывод запуска потерялся** — stdout/stderr и ошибки прямых запусков из
-  кокпита идут в Avionics Telemetry → `LIVE LOG`, а вкладка `[4] Logs` в TUI
+  кокпита идут в Logs → `LIVE LOG`, а вкладка `[5] Logs` в TUI
   остаётся панелью прогресса.
 * **Чёрное окно или падение внутри Wine** — попробуйте другой драйвер, меньшее
   `resolution` или задайте `WINEDEBUG=+d3d` в `[env]`. Принудительно задайте

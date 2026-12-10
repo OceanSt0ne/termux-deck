@@ -1,7 +1,7 @@
 //! Mutable state of the terminal launcher.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -26,14 +26,17 @@ use tdeck_core::hub::{
 };
 use tdeck_core::launch::launch_game;
 use tdeck_core::models::validate_resolution;
-use tdeck_core::runners::scan_runner_info;
+use tdeck_core::runners::scan_all_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::tweaks::{
     DllOverride, PerfPreset, Tweaks, AUDIO_BACKENDS, DXVK_HUD_ITEMS, ENGINE_PRESETS,
     GLSL_VERSION_OVERRIDES, GL_VERSION_OVERRIDES, MOUSE_WARP_MODES, OFFSCREEN_MODES,
     PRESENT_MODES, RESOLUTIONS, TU_DEBUG_FLAGS, VKD3D_OPTIONS,
 };
-use tdeck_core::{DeckPaths, DriverProfile, DxvkProfile, GameConfig, Result, RunnerKind, WineArch};
+use tdeck_core::{
+    run_ad_hoc_exe, test_driver_icd, DeckPaths, DriverProfile, DriverTestReport, DxvkProfile,
+    GameConfig, Result, RunnerKind, WineArch,
+};
 
 /// How long a completed (`Done`) progress bar stays visible before it clears.
 const PROGRESS_DONE_LINGER: Duration = Duration::from_secs(2);
@@ -42,6 +45,7 @@ const PROGRESS_DONE_LINGER: Duration = Duration::from_secs(2);
 pub enum Tab {
     Library,
     Containers,
+    Drivers,
     Hub,
     Logs,
 }
@@ -51,25 +55,28 @@ impl Tab {
         match self {
             Self::Library => "Library",
             Self::Containers => "Containers",
+            Self::Drivers => "Drivers",
             Self::Hub => "Remote Hub",
             Self::Logs => "Logs",
         }
     }
 
-    /// One-based tab number shown in the tab bar and bound to `1`-`4`.
+    /// One-based tab number shown in the tab bar and bound to `1`-`5`.
     pub fn number(self) -> usize {
         match self {
             Self::Library => 1,
             Self::Containers => 2,
-            Self::Hub => 3,
-            Self::Logs => 4,
+            Self::Drivers => 3,
+            Self::Hub => 4,
+            Self::Logs => 5,
         }
     }
 
     fn next(self) -> Self {
         match self {
             Self::Library => Self::Containers,
-            Self::Containers => Self::Hub,
+            Self::Containers => Self::Drivers,
+            Self::Drivers => Self::Hub,
             Self::Hub => Self::Logs,
             Self::Logs => Self::Library,
         }
@@ -79,7 +86,8 @@ impl Tab {
         match self {
             Self::Library => Self::Logs,
             Self::Containers => Self::Library,
-            Self::Hub => Self::Containers,
+            Self::Drivers => Self::Containers,
+            Self::Hub => Self::Drivers,
             Self::Logs => Self::Hub,
         }
     }
@@ -100,6 +108,7 @@ pub enum FormKind {
     Import,
     Hub,
     EditGame,
+    AdHocExe,
 }
 
 /// One editable line in a modal form.
@@ -361,6 +370,7 @@ impl TweaksEditor {
 enum TaskEvent {
     Log(String),
     Progress(DownloadProgress),
+    DriverTest(DriverTestReport),
     Done(std::result::Result<String, String>),
 }
 
@@ -411,6 +421,12 @@ pub struct App {
     pub runners: Vec<tdeck_core::runners::RunnerInfo>,
     pub containers: Vec<tdeck_core::ContainerInfo>,
     pub selected_container: usize,
+    /// Highlight in the Drivers tab.
+    pub selected_driver: usize,
+    /// Last Vulkan ICD test result, if one has run this session.
+    pub driver_test: Option<DriverTestReport>,
+    /// Driver name the last [`DriverTestReport`] belongs to.
+    pub driver_test_driver: String,
     pub container_statuses: Vec<ContainerStatus>,
     /// Container name awaiting a one-key delete confirmation.
     pub pending_delete: Option<String>,
@@ -455,7 +471,7 @@ impl App {
         let session = detect();
         let (games, errors) = load_games_report(&paths.games_dir());
         let drivers = scan_drivers(&paths.drivers_dir());
-        let runners = scan_runner_info(&paths);
+        let runners = scan_all_runner_info(&paths);
         let containers = scan_containers(&paths, &games);
         let container_statuses = cached_statuses(&paths, &containers);
         let dxvk = scan_dxvk(&paths.dxvk_dir());
@@ -488,6 +504,9 @@ impl App {
             runners,
             containers,
             selected_container: 0,
+            selected_driver: 0,
+            driver_test: None,
+            driver_test_driver: String::new(),
             container_statuses,
             pending_delete: None,
             pending_delete_status: None,
@@ -564,6 +583,18 @@ impl App {
         self.selected_container = self.selected_container.saturating_sub(1);
     }
 
+    /// Move the driver highlight down, clamped to the last entry.
+    pub fn select_driver_next(&mut self) {
+        if !self.drivers.is_empty() {
+            self.selected_driver = (self.selected_driver + 1).min(self.drivers.len() - 1);
+        }
+    }
+
+    /// Move the driver highlight up, clamped at zero.
+    pub fn select_driver_previous(&mut self) {
+        self.selected_driver = self.selected_driver.saturating_sub(1);
+    }
+
     /// Move the hub highlight down, clamped to the last entry.
     pub fn select_hub_next(&mut self) {
         if !self.hub_sources.is_empty() {
@@ -581,6 +612,7 @@ impl App {
         match self.tab {
             Tab::Library => self.select_next(),
             Tab::Containers => self.select_container_next(),
+            Tab::Drivers => self.select_driver_next(),
             Tab::Hub => self.select_hub_next(),
             Tab::Logs => {}
         }
@@ -591,6 +623,7 @@ impl App {
         match self.tab {
             Tab::Library => self.select_previous(),
             Tab::Containers => self.select_container_previous(),
+            Tab::Drivers => self.select_driver_previous(),
             Tab::Hub => self.select_hub_previous(),
             Tab::Logs => {}
         }
@@ -705,12 +738,14 @@ impl App {
         }
     }
 
-    /// Enter for the active tab: launch a game, open a container desktop, or
-    /// open the release picker for the highlighted hub source.
+    /// Enter for the active tab: launch a game, open a container desktop, test
+    /// the selected Vulkan ICD, or open the release picker for the highlighted
+    /// hub source.
     pub fn enter_active_tab(&mut self) {
         match self.tab {
             Tab::Library => self.request_launch(),
             Tab::Containers => self.launch_selected_container_desktop(),
+            Tab::Drivers => self.test_selected_driver_icd(),
             Tab::Hub => self.open_version_picker(),
             Tab::Logs => {}
         }
@@ -767,6 +802,50 @@ impl App {
             result
                 .map(|status| format!("container '{name}' exited with {status}"))
                 .map_err(|err| err.to_string())
+        });
+    }
+
+    /// Run the selected Vulkan ICD test on a worker thread.
+    pub fn test_selected_driver_icd(&mut self) {
+        if self.task_busy() {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(name) = self
+            .drivers
+            .get(self.selected_driver)
+            .map(|driver| driver.name.clone())
+        else {
+            self.status = "no driver selected".to_string();
+            return;
+        };
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.status = "a background task is already running".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+
+        self.close_modal();
+        self.task_label = Some(format!("driver test: {name}"));
+        self.task_rx = Some(rx);
+        self.status = format!("driver test: {name} started");
+        self.push_log(format!("── driver test: {name} ──"));
+        self.start_progress();
+
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let report = test_driver_icd(&paths, &name);
+            let message = match &report {
+                Ok(report) => {
+                    let verdict = if report.ok { "OK" } else { "FAILED" };
+                    let message = format!("driver test {verdict}: {}", report.name);
+                    let _ = tx.send(TaskEvent::DriverTest(report.clone()));
+                    message
+                }
+                Err(err) => format!("driver test FAILED: {name}: {err}"),
+            };
+            let _ = tx.send(TaskEvent::Done(Ok(message)));
         });
     }
 
@@ -1373,7 +1452,7 @@ impl App {
                     resolution,
                 ));
             }
-            Tab::Hub | Tab::Logs => {
+            Tab::Drivers | Tab::Hub | Tab::Logs => {
                 self.status = "tweaks are available on Library and Containers".to_string();
             }
         }
@@ -1582,6 +1661,20 @@ impl App {
                 hint: "Tab next · Enter download · Esc cancel".to_string(),
                 error: None,
             },
+            FormKind::AdHocExe => {
+                let Some(container) = self.selected_container() else {
+                    self.status = "no container selected".to_string();
+                    return;
+                };
+                Form {
+                    kind,
+                    title: format!("Run .exe in {}", container.name),
+                    fields: vec![field("Executable", "", "/sdcard/Download/game.exe")],
+                    active: 0,
+                    hint: "Enter run · Esc cancel".to_string(),
+                    error: None,
+                }
+            }
             FormKind::EditGame => {
                 let Some(game) = self.selected_game() else {
                     self.status = "nothing to edit".to_string();
@@ -1693,6 +1786,7 @@ impl App {
             FormKind::Import => self.submit_import(form),
             FormKind::Hub => self.submit_hub(form),
             FormKind::EditGame => self.submit_edit_game(form),
+            FormKind::AdHocExe => self.submit_ad_hoc_exe(form),
         }
     }
 
@@ -1748,7 +1842,7 @@ impl App {
                 self.status = format!("container {name} ready");
                 self.push_log(format!("container {name} ready ({})", arch.as_str()));
             }
-            Err(err) => return self.fail_form(form, err.to_string()),
+            Err(err) => self.fail_form(form, err.to_string()),
         }
     }
 
@@ -1818,6 +1912,28 @@ impl App {
             );
             log(&message);
             Ok(message)
+        });
+    }
+
+    fn submit_ad_hoc_exe(&mut self, form: Form) {
+        let exe = form.value(0);
+        if exe.is_empty() {
+            return self.fail_form(form, "executable path is required");
+        }
+        let Some(container) = self
+            .selected_container()
+            .map(|container| container.name.clone())
+        else {
+            return self.fail_form(form, "no container selected");
+        };
+        let paths = self.paths.clone();
+        let exe_path = PathBuf::from(&exe);
+        self.tab = Tab::Logs;
+        self.push_log(format!("── ad-hoc {exe} in {container} ──"));
+        self.spawn_task("ad-hoc exe".to_string(), move |log| {
+            run_ad_hoc_exe(&paths, &container, Path::new(&exe_path), None, None, log)
+                .map(|status| format!("ad-hoc exited with {status}"))
+                .map_err(|err| err.to_string())
         });
     }
 
@@ -1981,6 +2097,12 @@ impl App {
             match event {
                 TaskEvent::Log(line) => self.push_log(line),
                 TaskEvent::Progress(progress) => self.apply_progress(progress),
+                TaskEvent::DriverTest(report) => {
+                    let verdict = if report.ok { "OK" } else { "FAILED" };
+                    self.push_log(format!("driver test {verdict}: {}", report.name));
+                    self.driver_test_driver = report.name.clone();
+                    self.driver_test = Some(report);
+                }
                 TaskEvent::Done(result) => {
                     finished = true;
                     self.task_lock.force_unlock();
@@ -2106,7 +2228,7 @@ impl App {
 
     fn refresh_components(&mut self) {
         self.drivers = scan_drivers(&self.paths.drivers_dir());
-        self.runners = scan_runner_info(&self.paths);
+        self.runners = scan_all_runner_info(&self.paths);
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
         self.hub_sources = available_sources(&self.paths);
@@ -2121,7 +2243,7 @@ impl App {
             .iter()
             .map(|(path, err)| format!("{}: {err}", path.display()))
             .collect();
-        self.runners = scan_runner_info(&self.paths);
+        self.runners = scan_all_runner_info(&self.paths);
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
         self.refresh_container_statuses();
@@ -2149,6 +2271,11 @@ impl App {
             self.selected_container = 0;
         } else {
             self.selected_container = self.selected_container.min(self.containers.len() - 1);
+        }
+        if self.drivers.is_empty() {
+            self.selected_driver = 0;
+        } else {
+            self.selected_driver = self.selected_driver.min(self.drivers.len() - 1);
         }
         if self.hub_sources.is_empty() {
             self.selected_hub = 0;
@@ -2460,7 +2587,7 @@ fn parse_flag_list(
         if part.is_empty() {
             continue;
         }
-        if !allowed.iter().any(|allowed| *allowed == part) {
+        if !allowed.contains(&part) {
             return Err(format!(
                 "{label}: unknown flag '{part}' (allowed: {})",
                 allowed.join(", ")
@@ -2754,10 +2881,16 @@ mod tests {
     use tdeck_core::containers::create_container;
     use tdeck_core::{GameConfig, WineArch};
 
+    type RecordedInstall = std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
     fn app_with_games(names: &[&str]) -> (tempfile::TempDir, App) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
+        // Shadow host Wine installs so runner cycles only see test runners.
+        for candidate in tdeck_core::system_wine_candidates() {
+            let _ = std::fs::create_dir_all(paths.runners_dir().join(candidate.name));
+        }
         for name in names {
             let mut game = GameConfig::sample(name);
             game.title = name.to_uppercase();
@@ -2871,6 +3004,8 @@ mod tests {
         app.next_tab();
         assert_eq!(app.tab, Tab::Containers);
         app.next_tab();
+        assert_eq!(app.tab, Tab::Drivers);
+        app.next_tab();
         assert_eq!(app.tab, Tab::Hub);
         app.next_tab();
         assert_eq!(app.tab, Tab::Logs);
@@ -2880,10 +3015,27 @@ mod tests {
         assert_eq!(app.tab, Tab::Logs);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Hub);
+        app.previous_tab();
+        assert_eq!(app.tab, Tab::Drivers);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Containers);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Library);
+    }
+
+    #[test]
+    fn tab_order_includes_drivers() {
+        let (_tmp, app) = app_with_games(&["a"]);
+        let order = [Tab::Library, Tab::Containers, Tab::Drivers, Tab::Hub, Tab::Logs];
+        for (index, tab) in order.iter().enumerate() {
+            assert_eq!(tab.number(), index + 1);
+        }
+        assert_eq!(Tab::Drivers.title(), "Drivers");
+        assert_eq!(
+            order.iter().map(|tab| tab.title()).collect::<Vec<_>>(),
+            vec!["Library", "Containers", "Drivers", "Remote Hub", "Logs"]
+        );
+        assert!(!app.should_quit);
     }
 
     #[test]
@@ -2892,12 +3044,18 @@ mod tests {
         app.select_tab(Tab::Containers);
         assert_eq!(app.tab, Tab::Containers);
         assert_eq!(app.tab.number(), 2);
+        app.select_tab(Tab::Drivers);
+        assert_eq!(app.tab, Tab::Drivers);
+        assert_eq!(app.tab.number(), 3);
         app.select_tab(Tab::Hub);
         assert_eq!(app.tab, Tab::Hub);
+        assert_eq!(app.tab.number(), 4);
         app.select_tab(Tab::Logs);
         assert_eq!(app.tab, Tab::Logs);
+        assert_eq!(app.tab.number(), 5);
         app.select_tab(Tab::Library);
         assert_eq!(app.tab, Tab::Library);
+        assert_eq!(app.tab.number(), 1);
     }
 
     #[test]
@@ -3028,8 +3186,7 @@ mod tests {
         let source_name = app.version_picker.as_ref().unwrap().source.name.clone();
         app.version_picker.as_mut().unwrap().selected = 1;
 
-        let recorded: std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorded: RecordedInstall = std::sync::Arc::new(std::sync::Mutex::new(None));
         let recorder = recorded.clone();
         app.install_hook = Some(std::sync::Arc::new(
             move |source: &HubSource, version: Option<&str>, log: &mut dyn FnMut(&str)| {
@@ -3089,8 +3246,7 @@ mod tests {
         assert_eq!(picker.versions.len(), 2);
         let expected_tag = picker.versions[1].tag.clone();
 
-        let recorded: std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorded: RecordedInstall = std::sync::Arc::new(std::sync::Mutex::new(None));
         let recorder = recorded.clone();
         app.install_hook = Some(std::sync::Arc::new(
             move |source: &HubSource, version: Option<&str>, log: &mut dyn FnMut(&str)| {
@@ -3115,8 +3271,7 @@ mod tests {
     fn latest_install_request_has_no_version() {
         let (_tmp, mut app) = app_with_games(&[]);
         let source_name = app.selected_hub_source().unwrap().name.clone();
-        let recorded: std::sync::Arc<std::sync::Mutex<Option<(String, Option<String>)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorded: RecordedInstall = std::sync::Arc::new(std::sync::Mutex::new(None));
         let recorder = recorded.clone();
         app.install_hook = Some(std::sync::Arc::new(
             move |source: &HubSource, version: Option<&str>, _log: &mut dyn FnMut(&str)| {
@@ -3604,6 +3759,31 @@ mod tests {
         assert!(app.modal_open());
         app.handle_modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.modal_open());
+    }
+
+    #[test]
+    fn ad_hoc_modal_requires_a_container() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.containers.clear();
+        app.selected_container = 0;
+
+        app.open_modal(FormKind::AdHocExe);
+
+        assert!(!app.modal_open());
+        assert_eq!(app.status, "no container selected");
+    }
+
+    #[test]
+    fn ad_hoc_modal_has_a_path_field() {
+        let (_tmp, mut app) = app_with_games(&[]);
+
+        app.open_modal(FormKind::AdHocExe);
+
+        let form = app.modal.as_ref().expect("modal is open");
+        assert_eq!(form.title, "Run .exe in default");
+        assert_eq!(form.fields.len(), 1);
+        assert_eq!(form.fields[0].label, "Executable");
+        assert_eq!(form.fields[0].hint, "/sdcard/Download/game.exe");
     }
 
     fn select_container_named(app: &mut App, name: &str) {

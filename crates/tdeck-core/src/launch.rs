@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::config::find_game;
+use crate::container_runner::record_last_runner;
 use crate::containers::{ensure_container, ensure_unix_drive};
 use crate::drivers::{prepare_driver, PreparedDriver};
 use crate::dxvk::{load_dxvk, sync_dxvk};
@@ -522,6 +523,7 @@ pub fn launch_game_with_x11_backend(
     log(&format!("game: {} ({})", game.title, game.id));
 
     let container = ensure_container(paths, &game.container, game.arch)?;
+    record_last_runner(&container.path, &game.runner);
     let driver = prepare_driver(paths, &game.driver)?;
     log(&format!(
         "driver: {} [{}] -> {}",

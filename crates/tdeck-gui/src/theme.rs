@@ -4,21 +4,21 @@ use imgui::{Context, ProgressBar, StyleColor as Color, StyleVar, Ui};
 use tdeck_core::hub::DownloadProgress;
 
 /// #0B0E14
-pub const BG: [f32; 4] = [0.043_137_255, 0.054_901_961, 0.078_431_373, 1.0];
+pub const BG: [f32; 4] = [0.043137256, 0.05490196, 0.078431375, 1.0];
 /// #121721
-pub const PANEL: [f32; 4] = [0.070_588_235, 0.090_196_078, 0.129_411_765, 1.0];
+pub const PANEL: [f32; 4] = [0.07058824, 0.09019608, 0.12941177, 1.0];
 /// #00E5FF
-pub const ACCENT: [f32; 4] = [0.0, 0.898_039_216, 1.0, 1.0];
+pub const ACCENT: [f32; 4] = [0.0, 0.8980392, 1.0, 1.0];
 /// #FFB300
-pub const WARN: [f32; 4] = [1.0, 0.701_960_784, 0.0, 1.0];
+pub const WARN: [f32; 4] = [1.0, 0.7019608, 0.0, 1.0];
 /// #33E68C
-pub const OK: [f32; 4] = [0.2, 0.901_960_784, 0.549_019_608, 1.0];
+pub const OK: [f32; 4] = [0.2, 0.9019608, 0.54901963, 1.0];
 /// #FF5A5A
-pub const DANGER: [f32; 4] = [1.0, 0.352_941_176, 0.352_941_176, 1.0];
+pub const DANGER: [f32; 4] = [1.0, 0.3529412, 0.3529412, 1.0];
 /// #E6EDF3
-pub const TEXT: [f32; 4] = [0.901_960_784, 0.929_411_765, 0.952_941_176, 1.0];
+pub const TEXT: [f32; 4] = [0.9019608, 0.92941177, 0.9529412, 1.0];
 /// #7A8A9A
-pub const MUTED: [f32; 4] = [0.478_431_373, 0.541_176_471, 0.603_921_569, 1.0];
+pub const MUTED: [f32; 4] = [0.47843137, 0.5411765, 0.6039216, 1.0];
 
 /// Apply the avionics dark style to an imgui context.
 #[cfg_attr(not(feature = "sdl2"), allow(dead_code))]

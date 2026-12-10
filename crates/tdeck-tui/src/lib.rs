@@ -118,13 +118,15 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
     let library = app.tab == Tab::Library;
     let containers = app.tab == Tab::Containers;
+    let drivers = app.tab == Tab::Drivers;
     let hub = app.tab == Tab::Hub;
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
         KeyCode::Char('1') => app.select_tab(Tab::Library),
         KeyCode::Char('2') => app.select_tab(Tab::Containers),
-        KeyCode::Char('3') => app.select_tab(Tab::Hub),
-        KeyCode::Char('4') => app.select_tab(Tab::Logs),
+        KeyCode::Char('3') => app.select_tab(Tab::Drivers),
+        KeyCode::Char('4') => app.select_tab(Tab::Hub),
+        KeyCode::Char('5') => app.select_tab(Tab::Logs),
         KeyCode::Tab => app.next_tab(),
         KeyCode::BackTab => app.previous_tab(),
         KeyCode::Up => app.select_active_previous(),
@@ -146,14 +148,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('c') if containers => app.launch_selected_container_tool(ContainerTool::Cmd),
         KeyCode::Char('d') if containers => app.cycle_container_driver(true),
         KeyCode::Char('D') if containers => app.cycle_container_driver(false),
-        KeyCode::Char('r') if containers => app.cycle_container_runner(true),
-        KeyCode::Char('R') if containers => app.cycle_container_runner(false),
+        KeyCode::Char('r') if containers => app.open_modal(FormKind::AdHocExe),
+        KeyCode::Char('y') if containers => app.cycle_container_runner(true),
+        KeyCode::Char('Y') if containers => app.cycle_container_runner(false),
         KeyCode::Char('x') if containers => app.cycle_container_dxvk(true),
         KeyCode::Char('X') if containers => app.cycle_container_dxvk(false),
         KeyCode::Delete | KeyCode::Backspace if library => app.request_delete_selected_game(),
         KeyCode::Delete | KeyCode::Backspace if containers => {
             app.request_delete_selected_container()
         }
+        KeyCode::Char('v') if drivers => app.test_selected_driver_icd(),
         KeyCode::Char('/') if hub => app.open_modal(FormKind::Hub),
         KeyCode::Char('v') if hub => app.open_version_picker(),
         KeyCode::Char('i') if hub => app.install_selected_hub_source(),
@@ -162,8 +166,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('D') if library => app.cycle_driver(false),
         KeyCode::Char('c') if library => app.cycle_container(true),
         KeyCode::Char('C') if library => app.cycle_container(false),
-        KeyCode::Char('r') if library => app.cycle_game_runner(true),
-        KeyCode::Char('R') if library => app.cycle_game_runner(false),
+        KeyCode::Char('y') if library => app.cycle_game_runner(true),
+        KeyCode::Char('Y') if library => app.cycle_game_runner(false),
         KeyCode::Char('x') if library => app.cycle_game_dxvk(true),
         KeyCode::Char('X') if library => app.cycle_game_dxvk(false),
         KeyCode::Char('a') if library => app.open_modal(FormKind::AddGame),

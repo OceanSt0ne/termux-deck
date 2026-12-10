@@ -3,7 +3,7 @@
 //! This is the Winlator-style shortcut: pick a prefix, pick a tool (or open the
 //! desktop) and start Wine with the container's recorded defaults.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -61,10 +61,12 @@ pub struct ContainerLaunchOptions {
     /// DXVK build name; `None` uses the container default, `none` disables it.
     pub dxvk: Option<String>,
     /// Virtual-desktop resolution (`WIDTHxHEIGHT`); `None` uses the container
-    /// default / `1280x720`.
+    /// default / the detected screen resolution.
     pub resolution: Option<String>,
     /// External Android X11 client; `None` uses the container default / Auto.
     pub x11_backend: Option<X11Backend>,
+    /// Extra environment variables applied after the runtime environment.
+    pub extra_env: BTreeMap<String, String>,
 }
 
 /// Whether a prefix currently has live Wine processes.
@@ -105,6 +107,60 @@ fn effective_x11_backend(launch: Option<X11Backend>, container: Option<X11Backen
     launch.or(container).unwrap_or_default()
 }
 
+/// Runner precedence: per-launch override, container default, then system wine.
+fn effective_runner_name(container: &ContainerInfo, options: &ContainerLaunchOptions) -> String {
+    trimmed(options.runner.as_deref())
+        .or_else(|| trimmed(container.default_runner.as_deref()))
+        .unwrap_or("wine")
+        .to_string()
+}
+
+/// Resolution precedence: per-launch override, container default, then detect.
+fn effective_resolution_with(
+    options: &ContainerLaunchOptions,
+    container: &ContainerInfo,
+    detect: &dyn Fn() -> String,
+) -> String {
+    trimmed(options.resolution.as_deref())
+        .or_else(|| trimmed(container.default_resolution.as_deref()))
+        .map(str::to_string)
+        .unwrap_or_else(detect)
+}
+
+/// [`effective_resolution_with`] using the live screen size.
+fn effective_resolution(options: &ContainerLaunchOptions, container: &ContainerInfo) -> String {
+    effective_resolution_with(options, container, &|| {
+        crate::util::detect_screen_resolution()
+    })
+}
+
+/// Runner recorded for a prefix's last launch, if any.
+pub const LAST_RUNNER_FILE: &str = ".tdeck-last-runner";
+
+/// Remember the runner used for a container so Kill can stop its wineserver.
+pub(crate) fn record_last_runner(container_path: &Path, runner: &str) {
+    let path = container_path.join(LAST_RUNNER_FILE);
+    let _ = crate::util::atomic_write(&path, format!("{runner}\n"));
+}
+
+/// Read the runner recorded by [`record_last_runner`].
+pub fn last_runner(container_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(container_path.join(LAST_RUNNER_FILE)).ok()?;
+    let runner = raw.trim();
+    if runner.is_empty() {
+        None
+    } else {
+        Some(runner.to_string())
+    }
+}
+
+/// Runner used by Kill: the last launch, then the container default, then wine.
+fn kill_runner_name(container: &ContainerInfo) -> String {
+    last_runner(&container.path)
+        .or_else(|| trimmed(container.default_runner.as_deref()).map(str::to_string))
+        .unwrap_or_else(|| "wine".to_string())
+}
+
 fn build_container_plan(
     paths: &DeckPaths,
     name: &str,
@@ -131,17 +187,12 @@ fn build_container_plan_for(
     }
     // Old prefixes may predate the `z:` drive; repair before Wine sees the cwd.
     ensure_unix_drive(&container.path)?;
-    let runner_name = trimmed(options.runner.as_deref())
-        .or_else(|| trimmed(container.default_runner.as_deref()))
-        .unwrap_or("wine");
+    let runner_name = effective_runner_name(container, options);
     let driver_name = trimmed(options.driver.as_deref())
         .or_else(|| trimmed(container.default_driver.as_deref()))
         .unwrap_or("system");
-    let resolution = trimmed(options.resolution.as_deref())
-        .or_else(|| trimmed(container.default_resolution.as_deref()))
-        .unwrap_or("1280x720");
-    validate_resolution(resolution)?;
-    let resolution = resolution.to_string();
+    let resolution = effective_resolution(options, container);
+    validate_resolution(&resolution)?;
     let preset = container
         .default_perf_preset
         .unwrap_or(PerfPreset::Balanced);
@@ -157,13 +208,13 @@ fn build_container_plan_for(
     let dxvk_profile = match dxvk_name {
         Some(dxvk) => {
             let profile = load_dxvk(&paths.dxvk_dir(), dxvk)?;
-            sync_dxvk(&container, &profile, false)?;
+            sync_dxvk(container, &profile, false)?;
             Some(profile)
         }
         None => None,
     };
 
-    let runtime = runners::resolve(paths, runner_name)?;
+    let runtime = runners::resolve(paths, &runner_name)?;
 
     let mut tweaks = container
         .default_tweaks
@@ -215,9 +266,12 @@ fn build_container_plan_for(
         driver_env: &driver_env,
         dxvk: dxvk_profile.is_some(),
         tweak_env: &tweak_env,
-        game_env: &game_env,
+        game_env,
     });
     env::apply_runtime_environment(&mut child_env, &runtime.wine, runtime.wrapper.as_deref());
+    for (key, value) in &options.extra_env {
+        child_env.insert(key.clone(), value.clone());
+    }
 
     Ok(LaunchPlan {
         program,
@@ -272,6 +326,7 @@ fn launch_container(
     let mut x11 = None;
 
     let container = ensure_container(paths, name, WineArch::Win64)?;
+    record_last_runner(&container.path, &effective_runner_name(&container, options));
     let x11_backend = effective_x11_backend(options.x11_backend, container.default_x11_backend);
 
     // A Wayland compositor or a plain terminal still needs an X11 display for
@@ -412,6 +467,244 @@ pub fn launch_container_tool_with(
     launch_container(paths, name, Some(tool), session, options, log)
 }
 
+/// Resolve an ad-hoc executable path into a host path.
+///
+/// Relative Windows paths map into `drive_c`, absolute host paths are kept and
+/// anything else is resolved against the current directory.
+fn resolve_ad_hoc_exe(container_path: &Path, exe_path: &Path) -> PathBuf {
+    let raw = exe_path.to_string_lossy();
+    let normalised = raw.replace('\\', "/");
+    if let Some(rest) = normalised
+        .strip_prefix("C:/")
+        .or_else(|| normalised.strip_prefix("c:/"))
+    {
+        return container_path.join("drive_c").join(rest);
+    }
+    let path = PathBuf::from(&normalised);
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
+fn build_ad_hoc_plan_for(
+    paths: &DeckPaths,
+    container: &ContainerInfo,
+    exe_path: &Path,
+    session: &SessionInfo,
+    explicit_display: Option<&str>,
+    options: &ContainerLaunchOptions,
+) -> Result<LaunchPlan> {
+    let display = display_for(session, explicit_display);
+    if session.mode == SessionMode::Terminal && display.is_none() {
+        return Err(crate::launch::no_display_error());
+    }
+    ensure_unix_drive(&container.path)?;
+    let runner_name = effective_runner_name(container, options);
+    let driver_name = trimmed(options.driver.as_deref())
+        .or_else(|| trimmed(container.default_driver.as_deref()))
+        .unwrap_or("system");
+    let preset = container
+        .default_perf_preset
+        .unwrap_or(PerfPreset::Balanced);
+
+    let driver = prepare_driver(paths, driver_name)?;
+    let dxvk_name = match trimmed(options.dxvk.as_deref()) {
+        Some(value) if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("off") => {
+            None
+        }
+        Some(value) => Some(value),
+        None => trimmed(container.default_dxvk.as_deref()),
+    };
+    let dxvk_profile = match dxvk_name {
+        Some(dxvk) => {
+            let profile = load_dxvk(&paths.dxvk_dir(), dxvk)?;
+            sync_dxvk(container, &profile, false)?;
+            Some(profile)
+        }
+        None => None,
+    };
+
+    let runtime = runners::resolve(paths, &runner_name)?;
+
+    let mut tweaks = container
+        .default_tweaks
+        .clone()
+        .unwrap_or_else(|| Tweaks::preset(preset));
+    if let Some(mode) = &container.services_mode {
+        tweaks.services_mode = if mode.eq_ignore_ascii_case("essential") {
+            ServicesMode::Essential
+        } else {
+            ServicesMode::Full
+        };
+    }
+
+    let executable = resolve_ad_hoc_exe(&container.path, exe_path);
+    if !executable.is_file() {
+        return Err(Error::Launch(format!(
+            "executable not found: {}",
+            executable.display()
+        )));
+    }
+    let mut command_prefix = runtime.command_prefix();
+    if command_prefix.is_empty() {
+        return Err(Error::Launch("empty Wine command".into()));
+    }
+    let program = PathBuf::from(command_prefix.remove(0));
+    let mut args = command_prefix;
+    args.push(executable.to_string_lossy().to_string());
+
+    let wayland_display = wayland_display(session);
+    let prefix = prefix_dir();
+    let driver_env = driver.environment(&prefix);
+    let tweak_env = tweaks.environment();
+    let game_env = &container.default_env;
+    let mut child_env = env::build(&EnvironmentSpec {
+        prefix: &prefix,
+        container: &container.path,
+        arch: container.arch,
+        mode: session.mode,
+        display: display.as_deref(),
+        wayland_display: wayland_display.as_deref(),
+        driver_env: &driver_env,
+        dxvk: dxvk_profile.is_some(),
+        tweak_env: &tweak_env,
+        game_env,
+    });
+    env::apply_runtime_environment(&mut child_env, &runtime.wine, runtime.wrapper.as_deref());
+    for (key, value) in &options.extra_env {
+        child_env.insert(key.clone(), value.clone());
+    }
+
+    Ok(LaunchPlan {
+        program,
+        args,
+        env: child_env,
+        cwd: container.path.clone(),
+        mode: session.mode,
+        display,
+        virtual_desktop: false,
+        wineserver: runtime.wineserver.clone(),
+        wineserver_wrapper: runtime.wineserver_wrapper.clone(),
+    })
+}
+
+/// Build the command for an ad-hoc `.exe` inside a container.
+pub fn plan_ad_hoc_exe(
+    paths: &DeckPaths,
+    container: &str,
+    exe_path: &Path,
+    session: &SessionInfo,
+    options: &ContainerLaunchOptions,
+) -> Result<LaunchPlan> {
+    let container = ensure_container(paths, container, WineArch::Win64)?;
+    build_ad_hoc_plan_for(paths, &container, exe_path, session, None, options)
+}
+
+/// Run an ad-hoc `.exe` with only driver/DXVK overrides.
+pub fn run_ad_hoc_exe(
+    paths: &DeckPaths,
+    container: &str,
+    exe_path: &Path,
+    driver: Option<&str>,
+    dxvk: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<ExitStatus> {
+    let session = crate::session::detect();
+    let options = ContainerLaunchOptions {
+        driver: driver.map(str::to_string),
+        dxvk: dxvk.map(str::to_string),
+        ..ContainerLaunchOptions::default()
+    };
+    run_ad_hoc_exe_with(paths, container, exe_path, &session, &options, log)
+}
+
+/// Run an ad-hoc `.exe` with full launch options.
+pub fn run_ad_hoc_exe_with(
+    paths: &DeckPaths,
+    container: &str,
+    exe_path: &Path,
+    session: &SessionInfo,
+    options: &ContainerLaunchOptions,
+    log: &mut dyn FnMut(&str),
+) -> Result<ExitStatus> {
+    let mut x11 = None;
+
+    let container_info = ensure_container(paths, container, WineArch::Win64)?;
+    // Reject a missing executable before starting any X11 bridge; otherwise a
+    // terminal session would wait for a display it does not need.
+    let resolved = resolve_ad_hoc_exe(&container_info.path, exe_path);
+    if !resolved.is_file() {
+        return Err(Error::Launch(format!(
+            "executable not found: {}",
+            resolved.display()
+        )));
+    }
+    let x11_backend = effective_x11_backend(
+        options.x11_backend,
+        container_info.default_x11_backend,
+    );
+
+    let display = match session.mode {
+        SessionMode::Terminal => {
+            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
+        SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
+        SessionMode::Wayland => {
+            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
+    };
+
+    let plan = match build_ad_hoc_plan_for(
+        paths,
+        &container_info,
+        exe_path,
+        session,
+        display.as_deref(),
+        options,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if launch::is_box64_missing(&err) {
+                launch::log_box64_hint(log);
+            }
+            if let Some(guard) = x11.take() {
+                log("stopping the X11 session");
+                guard.stop(log);
+            }
+            return Err(err);
+        }
+    };
+
+    record_last_runner(
+        &container_info.path,
+        &effective_runner_name(&container_info, options),
+    );
+    log(&format!("container: {container}"));
+    log(&format!("mode: {} (ad-hoc executable)", session.mode));
+    log(&format!("exec: {}", plan.describe()));
+    launch::log_session_env(&plan, log);
+
+    launch::initialize_prefix(&plan, log);
+    let result = launch::execute(&plan, log);
+    launch::wait_for_wineserver(&plan, log);
+    launch::shutdown_wineserver(&plan, log);
+    if let Some(guard) = x11.take() {
+        log("stopping the X11 session");
+        guard.stop(log);
+    }
+    result
+}
+
 /// Summary of a global `KILL ALL WINE` sweep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WineKillSummary {
@@ -494,8 +787,8 @@ fn try_kill_wineserver(
 /// process is SIGKILLed afterwards and the result is always `Ok`.
 pub fn kill_container(paths: &DeckPaths, name: &str) -> Result<()> {
     let container = load_container(paths, name)?;
-    let runner_name = trimmed(container.default_runner.as_deref()).unwrap_or("wine");
-    let _ = try_kill_wineserver(paths, runner_name, &container.path, name);
+    let runner_name = kill_runner_name(&container);
+    let _ = try_kill_wineserver(paths, &runner_name, &container.path, name);
     kill_prefix_processes(&container.path);
     Ok(())
 }
@@ -518,9 +811,7 @@ pub fn kill_all_wine(paths: &DeckPaths) -> WineKillSummary {
                 summary.prefixes += 1;
                 let runner_name = load_container(paths, &name)
                     .ok()
-                    .and_then(|container| {
-                        trimmed(container.default_runner.as_deref()).map(str::to_string)
-                    })
+                    .map(|container| kill_runner_name(&container))
                     .unwrap_or_else(|| "wine".to_string());
                 if let Some(failure) = try_kill_wineserver(paths, &runner_name, &path, &name) {
                     summary.failures.push(failure);
@@ -577,6 +868,7 @@ mod tests {
     use crate::containers::{set_container_env, set_container_tweaks, set_services_mode};
     use std::collections::BTreeMap;
     use std::fs;
+    use std::time::{Duration, Instant};
 
     fn session(tmp: &std::path::Path, mode: SessionMode) -> SessionInfo {
         SessionInfo {
@@ -1200,6 +1492,189 @@ mod tests {
         assert!(
             err.to_string().contains("start termux-x11 :0"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ad_hoc_plan_runs_the_exe_without_explorer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        let info = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let exe = info.path.join("drive_c/game.exe");
+        fs::write(&exe, b"MZ").unwrap();
+
+        let options = ContainerLaunchOptions {
+            runner: Some("proton-wine".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_ad_hoc_exe(
+            &paths,
+            "direct",
+            &exe,
+            &session(tmp.path(), SessionMode::X11),
+            &options,
+        )
+        .unwrap();
+        assert!(plan.program.ends_with("runners/proton-wine/bin/wine"));
+        assert_eq!(plan.args.last().map(String::as_str), Some(exe.to_str().unwrap()));
+        assert!(!plan.args.iter().any(|arg| arg == "explorer"));
+        assert!(!plan.args.iter().any(|arg| arg.starts_with("/desktop=")));
+        assert!(!plan.virtual_desktop);
+    }
+
+    #[test]
+    fn ad_hoc_windows_path_maps_into_drive_c() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        let info = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let exe = info.path.join("drive_c/Games/test.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+
+        let plan = plan_ad_hoc_exe(
+            &paths,
+            "direct",
+            std::path::Path::new("C:\\Games\\test.exe"),
+            &session(tmp.path(), SessionMode::X11),
+            &ContainerLaunchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.args.last().map(String::as_str),
+            Some(exe.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn ad_hoc_missing_exe_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let err = plan_ad_hoc_exe(
+            &paths,
+            "direct",
+            std::path::Path::new("C:/missing.exe"),
+            &session(tmp.path(), SessionMode::X11),
+            &ContainerLaunchOptions::default(),
+        )
+        .unwrap_err();
+        match err {
+            Error::Launch(message) => assert!(message.contains("executable not found")),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn run_ad_hoc_exe_with_fails_fast_before_x11_for_missing_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let started = Instant::now();
+        let err = run_ad_hoc_exe_with(
+            &paths,
+            "direct",
+            std::path::Path::new("/nonexistent/game.exe"),
+            &session(tmp.path(), SessionMode::Terminal),
+            &ContainerLaunchOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "missing executable must not wait for X11"
+        );
+        match err {
+            Error::Launch(message) => assert!(message.contains("executable not found")),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn ad_hoc_extra_env_reaches_the_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        let info = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let exe = info.path.join("drive_c/game.exe");
+        fs::write(&exe, b"MZ").unwrap();
+
+        let options = ContainerLaunchOptions {
+            extra_env: BTreeMap::from([("HUD".to_string(), "1".to_string())]),
+            ..ContainerLaunchOptions::default()
+        };
+        let plan = plan_ad_hoc_exe(
+            &paths,
+            "direct",
+            &exe,
+            &session(tmp.path(), SessionMode::X11),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(plan.env["HUD"], "1");
+    }
+
+    #[test]
+    fn last_runner_round_trips_and_wins_for_kill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let info = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        assert_eq!(last_runner(&info.path), None);
+
+        record_last_runner(&info.path, "fast");
+        assert_eq!(last_runner(&info.path).as_deref(), Some("fast"));
+        assert_eq!(kill_runner_name(&info), "fast");
+
+        // Without a recorded launch the stored default is used.
+        create_container(&paths, "other", WineArch::Win64).unwrap();
+        set_container_runner(&paths, "other", Some("slow")).unwrap();
+        let other = load_container(&paths, "other").unwrap();
+        assert_eq!(last_runner(&other.path), None);
+        assert_eq!(kill_runner_name(&other), "slow");
+
+        // And an unconfigured container falls back to system wine.
+        let plain = create_container(&paths, "plain", WineArch::Win64).unwrap();
+        assert_eq!(kill_runner_name(&plain), "wine");
+    }
+
+    #[test]
+    fn resolution_precedence_falls_back_to_the_detector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let container = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let detect = || "1600x720".to_string();
+
+        let options = ContainerLaunchOptions::default();
+        assert_eq!(
+            effective_resolution_with(&options, &container, &detect),
+            "1600x720"
+        );
+
+        let mut with_default = container.clone();
+        with_default.default_resolution = Some("1920x1080".into());
+        assert_eq!(
+            effective_resolution_with(&options, &with_default, &detect),
+            "1920x1080"
+        );
+
+        let options = ContainerLaunchOptions {
+            resolution: Some("800x600".into()),
+            ..ContainerLaunchOptions::default()
+        };
+        assert_eq!(
+            effective_resolution_with(&options, &with_default, &detect),
+            "800x600"
         );
     }
 }

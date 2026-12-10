@@ -111,7 +111,23 @@ impl SystemRunnerStatus {
 /// Remote Hub into `runners/box64*` counts as present too.
 pub fn system_runner_status(paths: &DeckPaths) -> SystemRunnerStatus {
     let status = system_runner_status_in(&prefix_dir(), &|program| which(program));
+    let status = with_system_wine_candidates(status, &crate::runners::system_wine_candidates());
     with_hub_box64(status, paths)
+}
+
+/// Let a system prefix Wine that ships `wineserver` satisfy both requirements.
+fn with_system_wine_candidates(
+    mut status: SystemRunnerStatus,
+    candidates: &[crate::runners::SystemWine],
+) -> SystemRunnerStatus {
+    if candidates
+        .iter()
+        .any(|candidate| candidate.wineserver.is_some())
+    {
+        status.wine = true;
+        status.wineserver = true;
+    }
+    status
 }
 
 /// Let a Hub Box64 under `runners/box64*` satisfy the Box64 requirement.
@@ -270,5 +286,37 @@ mod tests {
             status.install_hint().as_deref(),
             Some("pkg install x11-repo tur-repo && pkg install wine-stable box64")
         );
+    }
+
+    #[test]
+    fn system_wine_candidates_satisfy_the_wine_requirement() {
+        let status = SystemRunnerStatus {
+            wine: false,
+            wineserver: false,
+            box64: true,
+            ..SystemRunnerStatus::default()
+        };
+        let candidates = [crate::runners::SystemWine {
+            name: "system-wine".to_string(),
+            label: "system wine".to_string(),
+            wine: PathBuf::from("/usr/bin/wine"),
+            wineserver: Some(PathBuf::from("/usr/bin/wineserver")),
+        }];
+        let status = with_system_wine_candidates(status, &candidates);
+        assert!(status.wine);
+        assert!(status.wineserver);
+        assert!(status.ready());
+
+        // A candidate without a wineserver cannot satisfy both requirements.
+        let mut status = SystemRunnerStatus::default();
+        let candidates = [crate::runners::SystemWine {
+            name: "system-wine".to_string(),
+            label: "system wine".to_string(),
+            wine: PathBuf::from("/usr/bin/wine"),
+            wineserver: None,
+        }];
+        status = with_system_wine_candidates(status, &candidates);
+        assert!(!status.wine);
+        assert!(!status.wineserver);
     }
 }

@@ -680,9 +680,7 @@ fn stream_child_output<R>(
             match reader.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    let text = line
-                        .trim_end_matches(|c| c == '\r' || c == '\n')
-                        .to_string();
+                    let text = line.trim_end_matches(['\r', '\n']).to_string();
                     if sender.send((stream, text)).is_err() {
                         break;
                     }
@@ -1102,9 +1100,7 @@ fn release_tarball_url(release_json: &str) -> Result<String> {
 ///
 /// `None` means the asset is a hard exclusion.
 fn profile_asset_score(profile: SourceProfile, name: &str) -> Option<i32> {
-    if archive_suffix(name).is_none() {
-        return None;
-    }
+    archive_suffix(name)?;
 
     let mut score = 10;
     match profile {

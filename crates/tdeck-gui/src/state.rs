@@ -21,15 +21,16 @@ use tdeck_core::hub::{
     ReleaseVersion,
 };
 use tdeck_core::launch::launch_game;
-use tdeck_core::runners::scan_runner_info;
+use tdeck_core::runners::scan_all_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::telemetry::{self, TelemetrySnapshot};
 use tdeck_core::{
     container_status, kill_all_wine as core_kill_all_wine, kill_container,
-    launch_container_desktop_with, launch_container_tool_with, set_container_defaults,
-    set_container_runner, ContainerDefaults, ContainerLaunchOptions, ContainerStatus,
-    ContainerTool, DeckPaths, DllOverride, DriverProfile, DxvkProfile, GameConfig, PerfPreset,
-    Result, RunnerInfo, RunnerKind, TaskLock, Tweaks, WineArch, X11Backend,
+    launch_container_desktop_with, launch_container_tool_with, run_ad_hoc_exe_with,
+    set_container_defaults, set_container_runner, test_driver_icd, ContainerDefaults,
+    ContainerLaunchOptions, ContainerStatus, ContainerTool, DeckPaths, DllOverride, DriverProfile,
+    DxvkProfile, GameConfig, PerfPreset, Result, RunnerInfo, TaskLock, Tweaks, WineArch,
+    X11Backend,
 };
 
 /// Tabs of the native launcher.
@@ -82,11 +83,11 @@ impl WindowKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Library => "Games",
-            Self::ModMenu => "Mod Menu: Graphics",
-            Self::EngineRoom => "Engine: Box64/Wine",
+            Self::Library => "Quick Test & Games",
+            Self::ModMenu => "Drivers & Hub",
+            Self::EngineRoom => "Advanced Overrides",
             Self::Hangar => "Containers",
-            Self::Telemetry => "Telemetry & Logs",
+            Self::Telemetry => "Logs",
         }
     }
 }
@@ -106,9 +107,9 @@ impl Default for WindowVisibility {
         Self {
             library: true,
             modmenu: true,
-            engine_room: true,
+            engine_room: false,
             hangar: true,
-            telemetry: true,
+            telemetry: false,
         }
     }
 }
@@ -167,19 +168,25 @@ impl LayoutPreset {
         match self {
             Self::DefaultCockpit => WindowVisibility {
                 library: true,
-                modmenu: false,
+                modmenu: true,
                 engine_room: false,
                 hangar: true,
-                telemetry: true,
+                telemetry: false,
             },
             Self::ContainersFocus => WindowVisibility {
                 library: false,
-                modmenu: false,
+                modmenu: true,
                 engine_room: false,
+                hangar: true,
+                telemetry: false,
+            },
+            Self::FullTuning => WindowVisibility {
+                library: true,
+                modmenu: true,
+                engine_room: true,
                 hangar: true,
                 telemetry: true,
             },
-            Self::FullTuning => WindowVisibility::default(),
         }
     }
 }
@@ -292,6 +299,7 @@ enum TaskEvent {
     Log(String),
     Releases(Vec<ReleaseVersion>),
     Progress(DownloadProgress),
+    DriverTest(tdeck_core::DriverTestReport),
     Done(std::result::Result<String, String>),
 }
 
@@ -310,6 +318,18 @@ pub struct GuiState {
     pub container_statuses: Vec<ContainerStatus>,
     pub container_search: String,
     pub driver_search: String,
+    /// Path entered in Quick Test for an out-of-library executable.
+    pub ad_hoc_exe: String,
+    /// Last Quick Test status line.
+    pub ad_hoc_status: String,
+    /// Whether the Quick Test launch adds the DXVK benchmark HUD.
+    pub benchmark_hud: bool,
+    /// Index into [`GuiState::drivers`] highlighted in Drivers & Hub.
+    pub selected_driver: usize,
+    /// Last Vulkan ICD probe result.
+    pub driver_test: Option<tdeck_core::DriverTestReport>,
+    /// Driver name belonging to [`GuiState::driver_test`].
+    pub driver_test_driver: String,
     pub task_label: String,
     pub dxvk_profiles: Vec<DxvkProfile>,
     pub runners: Vec<RunnerInfo>,
@@ -374,7 +394,7 @@ impl GuiState {
         let drivers = scan_drivers(&paths.drivers_dir());
         let containers = scan_containers(&paths, &games);
         let dxvk_profiles = scan_dxvk(&paths.dxvk_dir());
-        let runners = scan_runner_info(&paths);
+        let runners = scan_all_runner_info(&paths);
         let hub_sources = available_sources(&paths);
 
         let mut log = vec![format!(
@@ -399,6 +419,12 @@ impl GuiState {
             container_statuses: Vec::new(),
             container_search: String::new(),
             driver_search: String::new(),
+            ad_hoc_exe: String::new(),
+            ad_hoc_status: String::new(),
+            benchmark_hud: false,
+            selected_driver: 0,
+            driver_test: None,
+            driver_test_driver: String::new(),
             task_label: String::new(),
             dxvk_profiles,
             runners,
@@ -469,7 +495,7 @@ impl GuiState {
         self.drivers = scan_drivers(&self.paths.drivers_dir());
         self.containers = scan_containers(&self.paths, &self.games);
         self.dxvk_profiles = scan_dxvk(&self.paths.dxvk_dir());
-        self.runners = scan_runner_info(&self.paths);
+        self.runners = scan_all_runner_info(&self.paths);
         self.hub_sources = available_sources(&self.paths);
         if let Some(name) = self.hub_selected_source.as_deref() {
             if !self
@@ -494,6 +520,9 @@ impl GuiState {
         }
         if self.selected_container >= self.containers.len() {
             self.selected_container = self.containers.len().saturating_sub(1);
+        }
+        if self.selected_driver >= self.drivers.len() {
+            self.selected_driver = self.drivers.len().saturating_sub(1);
         }
         let selection_changed = selected_container.as_deref()
             != self
@@ -926,12 +955,157 @@ impl GuiState {
                 dxvk: container.default_dxvk.clone(),
                 resolution: container.default_resolution.clone(),
                 x11_backend: container.default_x11_backend,
+                extra_env: BTreeMap::new(),
             })
             .unwrap_or_default();
     }
 
     pub fn selected_container_info(&self) -> Option<&tdeck_core::ContainerInfo> {
         self.containers.get(self.selected_container)
+    }
+
+    /// Launch options for a Quick Test run, optionally adding the DXVK HUD.
+    pub fn ad_hoc_options(&self) -> ContainerLaunchOptions {
+        let mut options = self.launch_options.clone();
+        options.extra_env.clear();
+        if self.benchmark_hud {
+            options
+                .extra_env
+                .insert("DXVK_HUD".to_string(), "fps,gpuload,devinfo".to_string());
+        }
+        options
+    }
+
+    /// Name of the driver highlighted in Drivers & Hub.
+    pub fn selected_driver_name(&self) -> Option<&str> {
+        self.drivers
+            .get(self.selected_driver)
+            .map(|driver| driver.name.as_str())
+    }
+
+    /// Run the Quick Test executable in the selected container on a worker.
+    pub fn run_ad_hoc_exe(&mut self) {
+        if self.task_busy() || self.launching {
+            let message = "a background task is already running".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = message;
+            return;
+        }
+        let exe = self.ad_hoc_exe.trim().to_string();
+        if exe.is_empty() {
+            let message = "enter an .exe path".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = message;
+            return;
+        }
+        let Some(container) = self
+            .selected_container_info()
+            .map(|container| container.name.clone())
+        else {
+            let message = "no container selected".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = message;
+            return;
+        };
+        let paths = self.paths.clone();
+        let session = self.session.clone();
+        let options = self.ad_hoc_options();
+        let Some(guard) = self.task_lock.try_lock() else {
+            let message = "a background task is already running".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = message;
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.task_failed = false;
+        self.clear_download_progress();
+        self.task_label = format!("ad-hoc: {exe}");
+        self.task_rx = Some(rx);
+        let message = format!("running {exe} in '{container}'");
+        self.ad_hoc_status = message.clone();
+        self.status = message;
+        self.log(format!("-- ad-hoc exe: {exe} in {container} --"));
+
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let log_tx = tx.clone();
+            let mut log = move |line: &str| {
+                let _ = log_tx.send(TaskEvent::Log(line.to_string()));
+            };
+            let result = run_ad_hoc_exe_with(
+                &paths,
+                &container,
+                Path::new(&exe),
+                &session,
+                &options,
+                &mut log,
+            );
+            let result = match result {
+                Ok(status) => {
+                    let message = format!("ad-hoc '{exe}' exited with {status}");
+                    if status.success() {
+                        Ok(message)
+                    } else {
+                        log(&message);
+                        Err(message)
+                    }
+                }
+                Err(err) => {
+                    let message = format!("ad-hoc launch failed: {err}");
+                    log(&message);
+                    Err(message)
+                }
+            };
+            let _ = tx.send(TaskEvent::Done(result));
+        });
+    }
+
+    /// Probe the highlighted driver's Vulkan ICD on a worker thread.
+    pub fn test_selected_driver_icd(&mut self) {
+        if self.task_busy() {
+            self.status = "a background task is already running".to_string();
+            return;
+        }
+        let Some(name) = self.selected_driver_name().map(str::to_string) else {
+            self.status = "no driver selected".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let Some(guard) = self.task_lock.try_lock() else {
+            self.status = "a background task is already running".to_string();
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.task_failed = false;
+        self.clear_download_progress();
+        self.task_label = format!("driver test: {name}");
+        self.task_rx = Some(rx);
+        self.status = format!("testing Vulkan ICD '{name}'...");
+        self.log(format!("-- driver test: {name} --"));
+
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let result = test_driver_icd(&paths, &name);
+            match result {
+                Ok(report) => {
+                    let summary = format!(
+                        "driver '{}' {} (icd {}, library {}, vulkaninfo {})",
+                        report.name,
+                        if report.ok { "OK" } else { "FAILED" },
+                        report.icd_ok,
+                        report.library_ok,
+                        report.vulkaninfo_ok
+                    );
+                    let _ = tx.send(TaskEvent::DriverTest(report));
+                    let _ = tx.send(TaskEvent::Done(Ok(summary)));
+                }
+                Err(err) => {
+                    let message = format!("driver test failed: {err}");
+                    let _ = tx.send(TaskEvent::Log(message.clone()));
+                    let _ = tx.send(TaskEvent::Done(Err(message)));
+                }
+            }
+        });
     }
 
     /// Cached status for a container; a missing entry is "not running".
@@ -2026,16 +2200,30 @@ impl GuiState {
                     };
                     self.download_progress = Some(progress);
                 }
+                TaskEvent::DriverTest(report) => {
+                    let summary = format!(
+                        "driver '{}' {}",
+                        report.name,
+                        if report.ok { "OK" } else { "FAILED" }
+                    );
+                    self.driver_test_driver = report.name.clone();
+                    self.driver_test = Some(report);
+                    self.log(summary);
+                }
                 TaskEvent::Done(result) => {
                     done = true;
                     self.task_lock.force_unlock();
                     let hub_task = self.task_label.starts_with("hub");
+                    let ad_hoc_task = self.task_label.starts_with("ad-hoc");
                     let failed = result.is_err();
                     match result {
                         Ok(message) => {
                             self.task_failed = false;
                             self.log(message.clone());
                             self.status = message.clone();
+                            if ad_hoc_task {
+                                self.ad_hoc_status = message.clone();
+                            }
                             if hub_task {
                                 self.hub_status = message;
                                 self.hub_error = None;
@@ -2045,6 +2233,9 @@ impl GuiState {
                             self.task_failed = true;
                             self.status = format!("task failed: {err}");
                             self.log.push(format!("task failed: {err}"));
+                            if ad_hoc_task {
+                                self.ad_hoc_status = err.clone();
+                            }
                             if hub_task {
                                 self.hub_error = Some(err);
                             }
@@ -2279,16 +2470,6 @@ pub fn hub_kind_label(kind: HubKind) -> &'static str {
         HubKind::Driver => "driver",
         HubKind::Runner => "runner",
         HubKind::Dxvk => "dxvk",
-    }
-}
-
-pub fn runner_kind_label(kind: RunnerKind) -> &'static str {
-    match kind {
-        RunnerKind::Wine => "wine",
-        RunnerKind::Proton => "proton",
-        RunnerKind::Box64 => "box64",
-        RunnerKind::Fex => "fex",
-        RunnerKind::Custom => "custom",
     }
 }
 
@@ -2809,22 +2990,26 @@ mod tests {
         state.apply_layout(LayoutPreset::ContainersFocus);
         assert_eq!(state.layout, LayoutPreset::ContainersFocus);
         assert!(!state.windows.library);
-        assert!(!state.windows.modmenu);
+        assert!(state.windows.modmenu);
         assert!(!state.windows.engine_room);
         assert!(state.windows.hangar);
-        assert!(state.windows.telemetry);
+        assert!(!state.windows.telemetry);
 
         state.apply_layout(LayoutPreset::FullTuning);
         assert_eq!(state.layout, LayoutPreset::FullTuning);
-        assert_eq!(state.windows, WindowVisibility::default());
+        assert!(state.windows.library);
+        assert!(state.windows.modmenu);
+        assert!(state.windows.engine_room);
+        assert!(state.windows.hangar);
+        assert!(state.windows.telemetry);
 
         state.apply_layout(LayoutPreset::DefaultCockpit);
         assert_eq!(state.layout, LayoutPreset::DefaultCockpit);
         assert!(state.windows.library);
-        assert!(!state.windows.modmenu);
+        assert!(state.windows.modmenu);
         assert!(!state.windows.engine_room);
         assert!(state.windows.hangar);
-        assert!(state.windows.telemetry);
+        assert!(!state.windows.telemetry);
 
         assert_eq!(LayoutPreset::ALL.len(), 3);
         assert_eq!(WindowKind::ALL.len(), 5);
@@ -2836,15 +3021,58 @@ mod tests {
         assert_eq!(LayoutPreset::ContainersFocus.label(), "Containers Focus");
         assert_eq!(LayoutPreset::FullTuning.label(), "Full Tuning");
 
-        assert_eq!(WindowKind::Library.label(), "Games");
-        assert_eq!(WindowKind::ModMenu.label(), "Mod Menu: Graphics");
-        assert_eq!(WindowKind::EngineRoom.label(), "Engine: Box64/Wine");
+        assert_eq!(WindowKind::Library.label(), "Quick Test & Games");
+        assert_eq!(WindowKind::ModMenu.label(), "Drivers & Hub");
+        assert_eq!(WindowKind::EngineRoom.label(), "Advanced Overrides");
         assert_eq!(WindowKind::Hangar.label(), "Containers");
-        assert_eq!(WindowKind::Telemetry.label(), "Telemetry & Logs");
+        assert_eq!(WindowKind::Telemetry.label(), "Logs");
 
         let visibility = LayoutPreset::DefaultCockpit.visibility();
-        assert!(visibility.library && visibility.hangar && visibility.telemetry);
-        assert!(!visibility.modmenu && !visibility.engine_room);
+        assert!(visibility.library && visibility.hangar && visibility.modmenu);
+        assert!(!visibility.engine_room && !visibility.telemetry);
+    }
+
+    #[test]
+    fn default_visibility_has_three_work_areas() {
+        let visibility = WindowVisibility::default();
+        assert!(visibility.library);
+        assert!(visibility.hangar);
+        assert!(visibility.modmenu);
+        assert!(!visibility.engine_room);
+        assert!(!visibility.telemetry);
+    }
+
+    #[test]
+    fn ad_hoc_options_adds_benchmark_hud() {
+        let (_tmp, mut state) = state_with_games(&[]);
+
+        state.benchmark_hud = false;
+        assert!(state.ad_hoc_options().extra_env.is_empty());
+
+        state.benchmark_hud = true;
+        let options = state.ad_hoc_options();
+        assert_eq!(
+            options.extra_env.get("DXVK_HUD").map(String::as_str),
+            Some("fps,gpuload,devinfo")
+        );
+
+        // Launch-editor env never leaks into a Quick Test run.
+        state
+            .launch_options
+            .extra_env
+            .insert("OTHER".to_string(), "1".to_string());
+        let options = state.ad_hoc_options();
+        assert!(!options.extra_env.contains_key("OTHER"));
+        assert!(options.extra_env.contains_key("DXVK_HUD"));
+    }
+
+    #[test]
+    fn run_ad_hoc_exe_requires_a_path() {
+        let (_tmp, mut state) = state_with_games(&[]);
+        state.ad_hoc_exe = "   ".to_string();
+        state.run_ad_hoc_exe();
+        assert_eq!(state.ad_hoc_status, "enter an .exe path");
+        assert!(!state.task_busy());
     }
 
     #[test]

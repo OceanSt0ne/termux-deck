@@ -58,6 +58,8 @@ pub struct DiscoverReport {
     pub items: Vec<Discovered>,
     /// Non-fatal failures, one human-readable line each.
     pub errors: Vec<String>,
+    /// System Wine installations found in the live prefix.
+    pub system_runners: Vec<String>,
 }
 
 /// Conventional locations that may contain unpacked components.
@@ -111,7 +113,13 @@ pub fn auto_discover_in(paths: &DeckPaths, roots: &[PathBuf]) -> Result<Discover
     let own_root = fs::canonicalize(paths.root()).unwrap_or_else(|_| paths.root().to_path_buf());
     let home = home_dir();
 
-    let mut report = DiscoverReport::default();
+    let mut report = DiscoverReport {
+        system_runners: crate::runners::system_wine_candidates()
+            .into_iter()
+            .map(|candidate| candidate.name)
+            .collect(),
+        ..DiscoverReport::default()
+    };
     for root in roots {
         if !root.is_dir() {
             continue;
@@ -674,7 +682,7 @@ mod tests {
         scan_tree(&scan);
         let paths = DeckPaths::new(tmp.path().join("deck"));
 
-        let report = auto_discover_in(&paths, &[scan.clone()]).unwrap();
+        let report = auto_discover_in(&paths, std::slice::from_ref(&scan)).unwrap();
         assert_eq!(report.scanned, vec![scan]);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.items.len(), 3);
@@ -692,8 +700,8 @@ mod tests {
         scan_tree(&scan);
         let paths = DeckPaths::new(tmp.path().join("deck"));
 
-        auto_discover_in(&paths, &[scan.clone()]).unwrap();
-        let report = auto_discover_in(&paths, &[scan]).unwrap();
+        auto_discover_in(&paths, std::slice::from_ref(&scan)).unwrap();
+        let report = auto_discover_in(&paths, std::slice::from_ref(&scan)).unwrap();
         assert_eq!(report.items.len(), 3);
         assert!(report.items.iter().all(|item| !item.imported));
         assert!(report.errors.is_empty(), "{:?}", report.errors);

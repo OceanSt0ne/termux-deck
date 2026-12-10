@@ -41,7 +41,7 @@ pub struct DxvkSyncReport {
 }
 
 fn has_dlls(dir: &Path) -> bool {
-    collect_dlls(dir).is_empty() == false
+    !collect_dlls(dir).is_empty()
 }
 
 fn collect_dlls(dir: &Path) -> Vec<PathBuf> {

@@ -119,7 +119,7 @@ mod tests {
         state.apply_layout(LayoutPreset::FullTuning);
         {
             let ui = context.frame();
-            draw(&ui, &mut state);
+            draw(ui, &mut state);
         }
         let _draw_data = context.render();
 
@@ -127,7 +127,7 @@ mod tests {
         state.apply_layout(LayoutPreset::ContainersFocus);
         {
             let ui = context.frame();
-            draw(&ui, &mut state);
+            draw(ui, &mut state);
         }
         let _draw_data = context.render();
 
@@ -136,7 +136,7 @@ mod tests {
         state.open_modal(FormKind::AddGame);
         {
             let ui = context.frame();
-            draw(&ui, &mut state);
+            draw(ui, &mut state);
         }
         let _draw_data = context.render();
     }
@@ -153,7 +153,7 @@ mod tests {
         state.open_modal(FormKind::NewContainer);
         {
             let ui = context.frame();
-            draw(&ui, &mut state);
+            draw(ui, &mut state);
         }
         let _draw_data = context.render();
 
@@ -198,7 +198,7 @@ mod tests {
         state.download_progress = Some(sample_download_progress());
         {
             let ui = context.frame();
-            draw(&ui, &mut state);
+            draw(ui, &mut state);
         }
         let _draw_data = context.render();
         assert!(
@@ -220,7 +220,7 @@ mod tests {
             state.toggle_window(kind);
             {
                 let ui = context.frame();
-                draw(&ui, &mut state);
+                draw(ui, &mut state);
             }
             let _draw_data = context.render();
         }
@@ -231,7 +231,7 @@ mod tests {
         }
         {
             let ui = context.frame();
-            draw(&ui, &mut state);
+            draw(ui, &mut state);
         }
         let _draw_data = context.render();
     }

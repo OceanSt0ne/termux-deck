@@ -17,6 +17,9 @@ const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
 const DIM: Color = Color::DarkGray;
 
+/// Upper bound for ICD test output lines shown in the Drivers detail panel.
+const MAX_DRIVER_OUTPUT_LINES: usize = 10;
+
 const LOGO: [&str; 3] = [
     "╔╦╗╔═╗╦═╗╔╦╗╦ ╦═╗ ╔╦╗╔═╗╔═╗╦╔═",
     " ║ ║╣ ╠╦╝ ║ ║ ║ ║  ║║║║╣ ║  ╠╩╗",
@@ -42,6 +45,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     match app.tab {
         Tab::Library => draw_library(frame, rows[2], app),
         Tab::Containers => draw_containers(frame, rows[2], app),
+        Tab::Drivers => draw_drivers(frame, rows[2], app),
         Tab::Hub => draw_hub(frame, rows[2], app),
         Tab::Logs => draw_logs(frame, rows[2], app),
     }
@@ -63,6 +67,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let columns = Layout::horizontal([Constraint::Length(38), Constraint::Min(0)]).split(area);
+    let home = std::env::var("HOME").ok();
+    let root = shorten_root(&app.paths.root().display().to_string(), home.as_deref());
 
     let logo: Vec<Line> = LOGO
         .iter()
@@ -95,15 +101,35 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             Span::raw(format!("{}", app.containers.len())),
             Span::raw("   "),
             Span::styled("root ", Style::default().fg(DIM)),
-            Span::raw(app.paths.root().display().to_string()),
+            Span::raw(root),
         ]),
     ];
     frame.render_widget(Paragraph::new(summary), columns[1]);
 }
 
+/// Replace a leading `$HOME` with `~` so the header root stays short.
+fn shorten_root(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|home| !home.is_empty()) else {
+        return path.to_string();
+    };
+    if path == home {
+        return "~".to_string();
+    }
+    match path.strip_prefix(home).and_then(|rest| rest.strip_prefix('/')) {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_string(),
+    }
+}
+
 fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
-    let tabs = [Tab::Library, Tab::Containers, Tab::Hub, Tab::Logs]
-        .iter()
+    let tabs = [
+        Tab::Library,
+        Tab::Containers,
+        Tab::Drivers,
+        Tab::Hub,
+        Tab::Logs,
+    ]
+    .iter()
         .map(|tab| format!("[{}] {}", tab.number(), tab.title()))
         .collect::<Vec<_>>();
     let tabs = Tabs::new(tabs)
@@ -244,7 +270,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, game: Option<&tdeck_co
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter launches · e edit · t tweaks · d cycles driver · c cycles container · Tab switches to Logs",
+        "Enter launches · e edit · t tweaks · d cycles driver · c cycles container · y cycles runner · Tab switches to Logs",
         Style::default().fg(DIM),
     )));
 
@@ -456,7 +482,8 @@ fn draw_container_details(
         ("g", "Regedit"),
         ("c", "Cmd"),
         ("d", "Driver"),
-        ("r", "Runner"),
+        ("r", "Run .exe"),
+        ("y", "Runner"),
         ("x", "DXVK"),
         ("t", "Tweaks"),
         ("k", "Kill"),
@@ -481,6 +508,188 @@ fn draw_container_details(
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// Bordered list of isolated drivers plus the last ICD test result.
+fn draw_drivers(frame: &mut Frame, area: Rect, app: &App) {
+    let columns =
+        Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)]).split(area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DIM))
+        .title(format!(" Drivers ({}) ", app.drivers.len()));
+    if app.drivers.is_empty() {
+        let hint = Paragraph::new(vec![
+            Line::from("No drivers imported yet."),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Press i on Library to import one.",
+                Style::default().fg(DIM),
+            )),
+        ])
+        .block(block)
+        .wrap(Wrap { trim: true });
+        frame.render_widget(hint, columns[0]);
+        draw_driver_details(frame, columns[1], app, None);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .drivers
+        .iter()
+        .map(|driver| {
+            let location = if driver.kind == tdeck_core::DriverKind::System {
+                "host Vulkan".to_string()
+            } else {
+                driver.path.display().to_string()
+            };
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        driver.name.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(driver.kind.as_str(), Style::default().fg(ACCENT)),
+                ]),
+                Line::from(Span::styled(location, Style::default().fg(DIM))),
+            ])
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(20, 55, 70))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default().with_selected(Some(app.selected_driver));
+    frame.render_stateful_widget(list, columns[0], &mut state);
+
+    draw_driver_details(frame, columns[1], app, app.drivers.get(app.selected_driver));
+}
+
+fn draw_driver_details(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    driver: Option<&tdeck_core::DriverProfile>,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DIM))
+        .title(" Driver Details ");
+
+    let Some(driver) = driver else {
+        frame.render_widget(
+            Paragraph::new("Select a driver.")
+                .style(Style::default().fg(DIM))
+                .block(block),
+            area,
+        );
+        return;
+    };
+
+    let location = if driver.kind == tdeck_core::DriverKind::System {
+        "host Vulkan".to_string()
+    } else {
+        driver.path.display().to_string()
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            driver.name.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        field("Kind", driver.kind.as_str()),
+        field("API", &driver.api_version),
+        field("Path", &location),
+    ];
+
+    if let Some(report) = &app.driver_test {
+        let verdict = if report.ok { "OK" } else { "FAILED" };
+        let verdict_style = if report.ok {
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Result",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(field("State", &app.driver_test_driver));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<12}", "Verdict"), Style::default().fg(DIM)),
+            Span::styled(verdict, verdict_style),
+        ]));
+        lines.push(field("ICD", ok_label(report.icd_ok)));
+        lines.push(field("Library", ok_label(report.library_ok)));
+        lines.push(field("Vulkaninfo", ok_label(report.vulkaninfo_ok)));
+        if let Some(code) = report.exit_code {
+            lines.push(field("Exit code", &code.to_string()));
+        }
+        if !report.message.is_empty() {
+            lines.push(field("Message", &report.message));
+        }
+        if !report.output.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Output",
+                Style::default().fg(ACCENT),
+            )));
+            for output in report.output.lines().take(MAX_DRIVER_OUTPUT_LINES) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {output}"),
+                    Style::default().fg(DIM),
+                )));
+            }
+        }
+    }
+
+    let system = tdeck_core::system_wine_candidates();
+    if !system.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "SYSTEM RUNNERS",
+            Style::default().fg(ACCENT),
+        )));
+        for wine in system.iter().take(4) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} → ", wine.label), Style::default().fg(DIM)),
+                Span::raw(wine.wine.display().to_string()),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "v test ICD · Up/Down select",
+        Style::default().fg(DIM),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn ok_label(ok: bool) -> &'static str {
+    if ok {
+        "ok"
+    } else {
+        "failed"
+    }
 }
 
 fn draw_hub(frame: &mut Frame, area: Rect, app: &App) {
@@ -736,10 +945,10 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("e", "edit"),
             ("t", "tweaks"),
             ("Del", "delete"),
-            ("r", "runner"),
+            ("y", "runner"),
             ("x", "dxvk"),
             ("d/c", "driver/container"),
-            ("1-4/Tab", "tabs"),
+            ("1-5/Tab", "tabs"),
             ("q", "quit"),
         ],
         Tab::Containers => &[
@@ -753,11 +962,18 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("K", "kill all"),
             ("n", "new"),
             ("d/D", "driver"),
-            ("r/R", "runner"),
+            ("r", "run .exe"),
+            ("y/Y", "runner"),
             ("x/X", "dxvk"),
             ("Del", "delete"),
             ("t", "tweaks"),
-            ("1-4/Tab", "tabs"),
+            ("1-5/Tab", "tabs"),
+            ("q", "quit"),
+        ],
+        Tab::Drivers => &[
+            ("Up/Down", "select"),
+            ("v", "test ICD"),
+            ("1-5/Tab", "tabs"),
             ("q", "quit"),
         ],
         Tab::Hub => &[
@@ -766,10 +982,10 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("v", "versions"),
             ("i", "latest"),
             ("/", "custom"),
-            ("1-4/Tab", "tabs"),
+            ("1-5/Tab", "tabs"),
             ("q", "quit"),
         ],
-        Tab::Logs => &[("1-4/Tab", "tabs"), ("q", "quit")],
+        Tab::Logs => &[("1-5/Tab", "tabs"), ("q", "quit")],
     };
     let visible = fitted_hint_count(entries, width, "  ");
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -1176,7 +1392,23 @@ fn draw_tweaks_editor(frame: &mut Frame, area: Rect, editor: &TweaksEditor) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_hint_count, truncate_start};
+    use super::{fitted_hint_count, shorten_root, truncate_start};
+
+    #[test]
+    fn roots_under_home_are_shortened() {
+        let home = Some("/data/data/com.termux/files/home");
+        assert_eq!(
+            shorten_root("/data/data/com.termux/files/home", home),
+            "~"
+        );
+        assert_eq!(
+            shorten_root("/data/data/com.termux/files/home/.local/share/tdeck", home),
+            "~/.local/share/tdeck"
+        );
+        assert_eq!(shorten_root("/sdcard/tdeck", home), "/sdcard/tdeck");
+        assert_eq!(shorten_root("/home/other", Some("")), "/home/other");
+        assert_eq!(shorten_root("/home/other", None), "/home/other");
+    }
 
     #[test]
     fn hints_are_omitted_whole_when_width_runs_out() {

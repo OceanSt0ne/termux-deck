@@ -7,11 +7,11 @@ use crate::theme;
 
 /// Palette entries in display order: `(kind, short label)`.
 const PALETTE: [(WindowKind, &str); 5] = [
-    (WindowKind::Library, "Games"),
+    (WindowKind::Library, "Quick Test"),
     (WindowKind::Hangar, "Containers"),
-    (WindowKind::ModMenu, "Mod Menu"),
-    (WindowKind::EngineRoom, "Engine"),
-    (WindowKind::Telemetry, "Telemetry"),
+    (WindowKind::ModMenu, "Drivers"),
+    (WindowKind::EngineRoom, "Advanced"),
+    (WindowKind::Telemetry, "Logs"),
 ];
 
 /// Draw the fixed 48 px top bar. Call from the frame loop after the theme is applied.

@@ -271,7 +271,7 @@ fn draw_windows(ui: &Ui, state: &mut GuiState) {
     ui.same_line();
     if ui.combo_simple_string("##windows-version", &mut version_index, WINDOWS_VERSIONS) {
         if let Some(version) = WINDOWS_VERSIONS.get(version_index) {
-            state.set_container_windows_version(&container.name, *version);
+            state.set_container_windows_version(&container.name, version);
         }
     }
 

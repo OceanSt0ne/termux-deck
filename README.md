@@ -50,23 +50,24 @@ flag.
   normal compositor-managed window instead.
 * **Clean environment.** The child process starts from an explicit whitelist,
   not from the whole Termux environment. Per-game `[env]` values have the final
-  say.
-* **Cockpit control.** Five floating windows — Flight Deck, Mod Menu, Engine
-  Room, Hangar and Avionics Telemetry — share one fixed top bar with layout
-  presets, live telemetry and `KILL ALL WINE`. The TUI remains for terminal-only
-  sessions.
+  say, apart from the forced session invariants.
+* **Cockpit control.** Three primary work areas — Quick Test & Games, Containers
+  and Drivers & Hub — plus the secondary Advanced Overrides and Logs windows
+  share one fixed top bar with layout presets, live telemetry and `KILL ALL WINE`.
+  The TUI remains for terminal-only sessions.
 * **Per-game tuning.** A typed `[tweaks]` table covers Turnip/Mesa,
   DXVK/VKD3D, Box64 and Wine. Named presets write the same variables the cockpit
-  edits; `[env]` still has the final word.
+  edits; `[env]` still has the final word, apart from the forced temp, DRI3 and
+  preload invariants.
 
 ## Architecture
 
 | Crate | Role |
 |---|---|
-| `tdeck-core` | models, TOML store, tweaks, telemetry, `container_runner` for standalone container launches, session detection, isolation, launch pipeline |
+| `tdeck-core` | models, TOML store, tweaks, telemetry, system runner discovery, album resolution, ad-hoc `.exe` launches, the ICD smoke test, `container_runner` for standalone container launches, session detection, isolation, launch pipeline |
 | `tdeck-tui` | `ratatui` + `crossterm` terminal frontend |
-| `tdeck-gui` | cockpit frontend: `imgui-rs` over SDL2 + GLES; `theme`, `topbar` and five windows in the `win_*` modules, with `win_containers` for the Hangar window |
-| `tdeck-cli` | the `tdeck` binary, subcommands, frontend auto-selection, and the `container` and `runners` commands over `container_runner` |
+| `tdeck-gui` | cockpit frontend: `imgui-rs` over SDL2 + GLES; `theme`, `topbar` and three work areas plus the secondary Advanced Overrides and Logs windows in the `win_*` modules |
+| `tdeck-cli` | the `tdeck` binary, subcommands, frontend auto-selection, and the `container` (including `container exe`), `driver` and `runners` commands over `container_runner` |
 
 `crates/tdeck-cli` defaults to `default = ["sdl2"]`, so a plain
 `cargo build --release` includes both the TUI and the cockpit. Build with
@@ -91,6 +92,7 @@ pkg install sdl2 mesa                # native GUI (SDL2 + GLES), default build
 pkg install wine                     # a system Wine runner
 pkg install termux-x11-nightly       # standard X11 client for desktop launches
 pkg install x11-repo                 # if a package needs the X11 repository
+pkg install vulkan-tools             # tdeck driver test / Test Vulkan ICD
 pkg install curl tar unzip zstd xz binutils   # discovery / Remote Hub helpers
 ```
 
@@ -138,6 +140,8 @@ install -Dm755 target/release/tdeck "$PREFIX/bin/tdeck"
 tdeck                               # first run bootstraps the data root and opens a frontend
 tdeck init --sample                 # optional: write games/example.toml
 tdeck import-driver turnip-25 ~/drivers/turnip   # add a custom driver
+tdeck driver test system            # smoke-test host Vulkan through the virtual driver
+tdeck container exe default /sdcard/Download/game.exe   # run an ad-hoc .exe
 tdeck list                          # every profile and its components
 tdeck doctor                        # session, tools, paths, /dev/shm
 tdeck --tui                         # force the terminal UI
@@ -161,6 +165,15 @@ A virtual `system` driver is always first in the driver list. It runs without
 and Mesa. `example.toml` and new profiles use `driver = "system"` and work
 before any custom driver is imported.
 
+System Wine builds are registered as runners without symlinks. `auto_discover`
+and `doctor` scan `<PREFIX>/opt/hangover-wine/bin/hangover-wine`,
+`<PREFIX>/bin/hangover-wine`, `<PREFIX>/glibc/bin/wine` and `<PREFIX>/bin/wine`
+(and `wine64` when `wine` is absent), then register the ready runners
+`hangover-wine`, `glibc-wine` and `system-wine` — labelled `system hangover-wine`
+and so on — with the sibling `wineserver` or `$PREFIX/bin/wineserver`. `resolve`
+recognises those names, and `tdeck runners`, `tdeck doctor` and both frontends
+list them before installed `runners/` entries. No manual symlink is needed.
+
 Auto-discovery scans `/sdcard/Download`, `$HOME`, `$HOME/TermuxDeck`,
 `$PREFIX/lib`, `$PREFIX/opt`, `$HOME/mesa*` and `$HOME/kgsl*`. It recognises
 driver directories with `lib/libvulkan_*.so` or AdrenoTools `meta.json` + `vulkan.*.so`, runner directories with
@@ -168,7 +181,7 @@ driver directories with `lib/libvulkan_*.so` or AdrenoTools `meta.json` + `vulka
 `.tzst`, `.tar.xz`, `.txz`, `.tar.gz`, `.tgz`, `.zip` and `.deb` form are
 extracted into `cache/` and then imported. Discovery is idempotent, local-only,
 and skips hidden directories, `.git`, `target`, `node_modules` and its own data
-root. Entry points: TUI `i`; cockpit Flight Deck **Import / Scan**.
+root. Entry points: TUI `i`; cockpit Quick Test & Games **Import / Scan**.
 
 ## Remote Hub
 
@@ -255,12 +268,12 @@ repository with its description, its `Driver`/`Runner`/`DXVK` category and an
 **Fetch Versions** loads the release list in the background, a
 `Version / Release` selector shows each tag with its suitable assets, and
 **Install Selected Version** installs the pinned tag; status and errors stream
-to Avionics Telemetry → `LIVE LOG`. Large downloads show a live progress bar in
-both the Remote Hub modal and Avionics Telemetry, with the item name, percentage,
+to Logs → `LIVE LOG`. Large downloads show a live progress bar in
+both the Remote Hub modal and Logs, with the item name, percentage,
 transferred/total size and speed; after the transfer it reports `Extracting` and,
 for a Box64 source build, `Compiling Box64 (CMake)`. The existing latest-release
 install stays.
-In the TUI, open tab `[3] Remote Hub` and press `v` or `Enter` on the highlighted
+In the TUI, open tab `[4] Remote Hub` and press `v` or `Enter` on the highlighted
 source to open the version picker; `Up`/`Down` (`j`/`k`) selects a tag, `Enter`
 installs it and `Esc` closes the picker. `i` still installs the latest release,
 and `/` opens the custom-source form; `m` still jumps there from the Library.
@@ -271,32 +284,39 @@ downloads one source.
 
 ## Cockpit GUI
 
-The `imgui` frontend is a Lazarus-style cockpit: five independent floating
-windows on a deep tactical desktop, each movable and collapsible. The fixed top
-bar is a Lazarus Component Palette with `[1] Games`, `[2] Containers`,
-`[3] Mod Menu`, `[4] Engine` and `[5] Telemetry`; it toggles every window and
-also carries the session indicator, live telemetry chips and `KILL ALL WINE`.
+The `imgui` frontend is a Lazarus-style cockpit on a deep tactical desktop.
+Three primary work areas are visible by default; each is a movable, collapsible
+window, and two secondary windows start hidden.
 
-| Window | Contents |
-|---|---|
-| **Flight Deck** | library, search, game details, add/edit/delete, launch and perf preset |
-| **Mod Menu** | drivers, Turnip/Mesa flags, DXVK/VKD3D and display settings |
-| **Engine Room** | Box64/FEX dynarec and Wine/Proton tuning; presets are labelled Stability / Balanced / Performance / Mobox Extreme / Unity Fix / Custom |
-| **Containers & Overrides** | searchable container cards, launch tools, clone/delete, Windows version, drive maps, DLL overrides and `[env]` |
-| **Avionics Telemetry** | filtered live log, RAM, CPU, KGSL GPU, uptime and Wine/box64 process counts |
+| Area | Window title | Contents |
+|---|---|---|
+| **Quick Test & Games** | `Quick Test & Games` | games list, search, details, add/edit/delete, launch, perf preset, plus a `QUICK TEST` input for an arbitrary `.exe` (hint `/sdcard/Download/game.exe`), a `Run .exe` button and a `Benchmark HUD (DXVK_HUD=fps,gpuload,devinfo)` checkbox |
+| **Containers** | `Hangar - Containers & Overrides` | searchable prefixes, status, `Launch Desktop`, `File Manager`, `WineCfg`, `Regedit`, `Cmd`, `Kill Prefix`, `Delete Container`, and the saved Driver/Runner/DXVK/X11/resolution defaults |
+| **Drivers & Hub** | `Drivers & Hub` | driver search/list, `Test Vulkan ICD`, a bounded result panel, a compact HUB source list with `Open Remote Hub` and `Auto-Scan`, DXVK builds, container/runner for the selected game, Turnip/Mesa, DXVK/VKD3D and Display settings |
 
-The top bar has three layout presets: `Default Cockpit`, `Containers Focus` and
-`Full Tuning`. `F5` launches the selected game.
+Secondary windows, hidden by default:
 
-The Hangar window is now **Containers & Overrides**: searchable container cards
-show arch, game count, status (`RUNNING` with a process count, or `stopped`),
-Windows version and the default driver, runner, DXVK, resolution, X11 client and
-preset. **LAUNCH DEFAULTS** adds a `Runner` dropdown sourced from `runners/` plus
-the system `PATH`, and an `X11 Client` combo with `Auto`, `termux-x11-extra` and
-`termux-x11`, saved with the rest of the container defaults. The `Runner`
-dropdown shows installed versions with architecture/Box64 hints such as
-`hangover-termux-11.23 [aarch64]` (an imported x86_64 runner shows
-`[x86_64 -> box64]`); the saved value remains the raw runner
+* **Advanced Overrides** (`Advanced Overrides`) — Box64/Wine tuning;
+  `Box64 DynaRec (Advanced)` is a collapsed header by default.
+* **Logs** (`Avionics Telemetry - Live Logs & System Monitor`) — filtered live
+  log and system monitor.
+
+The fixed top bar is a Lazarus Component Palette with `[1] Quick Test`,
+`[2] Containers`, `[3] Drivers`, `[4] Advanced` and `[5] Logs`; it toggles every
+window and also carries the session indicator and live telemetry chips.
+`KILL ALL WINE` remains in the top bar. The three layout presets are
+`Default Cockpit`, which shows areas 1-3, `Containers Focus`, which shows 2-3,
+and `Full Tuning`, which shows all five. `F5` launches the selected game.
+
+The Containers area is **Hangar - Containers & Overrides**: searchable container
+cards show arch, game count, status (`RUNNING` with a process count, or
+`stopped`), Windows version and the default driver, runner, DXVK, resolution,
+X11 client and preset. **LAUNCH DEFAULTS** adds a `Runner` dropdown sourced from
+`runners/` plus the system `PATH`, and an `X11 Client` combo with `Auto`,
+`termux-x11-extra` and `termux-x11`, saved with the rest of the container
+defaults. The `Runner` dropdown shows installed versions with
+architecture/Box64 hints such as `hangover-termux-11.23 [aarch64]` (an imported
+x86_64 runner shows `[x86_64 -> box64]`); the saved value remains the raw runner
 name. Driver choices show full versioned names such as
 `purple-turnip-v26.1.0`. A short status line under the action buttons reports the
 last action.
@@ -308,23 +328,21 @@ Visible actions are **Launch Desktop**
 **Delete Container** click arms it as `Confirm Delete '<name>'`; the second
 click deletes the container, while **Cancel** or `Esc` aborts. Games that used
 the container are moved to the `default` container and their profiles are
-saved. These actions use the current unsaved UI
-values for driver, runner, DXVK, resolution and X11 client, so you can try a
-combination without saving it. From code,
-`tdeck_core::containers::delete_container(paths, name, force, games)` deletes
-the directory; with `force == false` it detaches games to `default` first, with
-`force == true` it leaves game profiles untouched. **File Manager** runs
-`winefile` first and, if
-that command exits with a failure, retries the same launch plan with
-`explorer.exe`. Launch stdout, stderr and errors stream into Avionics Telemetry
-→ `LIVE LOG`. Window glyphs are plain ASCII (`|`, `>`, `-`, `*`) so they render
-in the SDL font.
+saved. These actions use the current unsaved UI values for driver, runner, DXVK,
+resolution and X11 client, so you can try a combination without saving it. From
+code, `tdeck_core::containers::delete_container(paths, name, force, games)`
+deletes the directory; with `force == false` it detaches games to `default`
+first, with `force == true` it leaves game profiles untouched. **File Manager**
+runs `winefile` first and, if that command exits with a failure, retries the
+same launch plan with `explorer.exe`. Launch stdout, stderr and errors stream
+into Logs → `LIVE LOG`. Window glyphs are plain ASCII (`|`, `>`, `-`, `*`) so
+they render in the SDL font.
 
 Each container stores its launch defaults in `.tdeck-container.toml`: default
 driver, runner, DXVK build, resolution, Box64 perf preset and X11 client
 (`default_x11_backend`). They are used for direct launches with no game profile,
 so a container can be launched without any `.exe`; CLI overrides apply to that
-launch and do not rewrite the stored defaults. The **Mod Menu** can change the
+launch and do not rewrite the stored defaults. **Drivers & Hub** can change the
 selected game's container and Wine runner.
 
 Modal forms cover **Add Game**, **New Container**, **Auto-Scan/Import**,
@@ -333,9 +351,9 @@ repository with its description, its `Driver`/`Runner`/`DXVK` category and an
 **Install** button, plus **Fetch Versions**, a `Version / Release` selector
 showing each tag with its suitable assets, and **Install Selected Version**; the
 existing latest-release install stays. It keeps custom `owner/repo` and URL
-input, and status or errors stream to Avionics Telemetry → `LIVE LOG`. The
-theme is a deep tactical desktop (`#0B0E14`), `#121721` panels, cyan `#00E5FF`
-accent and amber `#FFB300` warnings.
+input, and status or errors stream to Logs → `LIVE LOG`. The theme is a deep
+tactical desktop (`#0B0E14`), `#121721` panels, cyan `#00E5FF` accent and amber
+`#FFB300` warnings.
 
 A real window needs a live Wayland or X11 session; `--gui` is refused in a
 terminal session. The default build includes SDL2. For a TUI-only fallback,
@@ -360,10 +378,10 @@ is written, so older files load unchanged.
   `perf_preset`.
 
 Presets are **Battery**, **Balanced**, **Overdrive**, **Mobox Extreme**,
-**Unity Fix** and **Custom**. The Engine Room labels Battery as *Stability* and
-Overdrive as *Performance*. The generated environment includes `TU_DEBUG`,
-`MESA_*`, `DXVK_*`, `VKD3D_CONFIG`, `WINE_DPI`, `WINE_OFFSCREEN_MODE`,
-`WINE_VIDEO_MEMORY_MB`, `WINE_MOUSE_WARP`, `BOX64_*`,
+**Unity Fix** and **Custom**. The Advanced Overrides window labels Battery as
+*Stability* and Overdrive as *Performance*. The generated environment includes
+`TU_DEBUG`, `MESA_*`, `DXVK_*`, `VKD3D_CONFIG`, `WINE_DPI`,
+`WINE_OFFSCREEN_MODE`, `WINE_VIDEO_MEMORY_MB`, `WINE_MOUSE_WARP`, `BOX64_*`,
 `WINEESYNC`/`WINEFSYNC`/`WINE_LARGE_ADDRESS_AWARE`/`STAGING_SHARED_MEMORY`,
 `WINE_CPU_TOPOLOGY`, `WINE_AUDIO_DRIVER`, `PULSE_LATENCY_MSEC` and
 `WINEDLLOVERRIDES`. It is applied after the driver and DXVK variables and before
@@ -374,13 +392,13 @@ selecting Windows 10, 11, 7 or XP updates `system.reg`. `C:` is the prefix,
 while `D:` → `/sdcard/Download` and `E:` → `/sdcard/Games` are auto-mapped for a
 new container only when those targets exist; any drive can be remapped.
 Containers can be cloned, and DLL overrides plus custom `[env]` entries are
-editable from the Hangar. Per-container defaults are stored in each container's
-`.tdeck-container.toml`, separately from a game's `[tweaks]`; a direct container
-launch takes the driver, runner, DXVK, resolution, X11 client, full tweak table
-and `[env]` map from that metadata, and CLI overrides do not rewrite it. The TUI
-`t` Mod Menu edits every game tweak, DLL override and `[env]` entry, or the
-selected container's stored defaults, with the same presets and knobs as the
-cockpit.
+editable from the Containers area. Per-container defaults are stored in each
+container's `.tdeck-container.toml`, separately from a game's `[tweaks]`; a
+direct container launch takes the driver, runner, DXVK, resolution, X11 client,
+full tweak table and `[env]` map from that metadata, and CLI overrides do not
+rewrite it. The TUI `t` tweaks editor edits every game tweak, DLL override and
+`[env]` entry, or the selected container's stored defaults, with the same presets
+and knobs as the cockpit.
 
 ## Game profiles
 
@@ -470,17 +488,20 @@ WINEDEBUG = "-all"
 | `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | launch one profile and forward its output |
 | `tdeck init [--sample]` | create the layout, `default` container and optional example |
 | `tdeck import-driver <name> <dir> [--force]` | copy a driver and generate `icd.json` |
+| `tdeck driver list` | print every driver, including the virtual `system` driver |
+| `tdeck driver test <name>` | validate that driver's `icd.json`, resolve its `library_path`, then run `vulkaninfo --summary` with its Vulkan environment; exit `0` on success, `1` on failure |
 | `tdeck list` | print every profile with container, driver, DXVK and resolution |
-| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, and `/dev/shm` |
+| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), a `system runners` section with candidate names and paths, a `vulkaninfo` line, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, and `/dev/shm` |
 | `tdeck hub list` | print the built-in and `hub.toml` sources with id, kind and repository |
 | `tdeck hub versions <id_or_repo>` | print up to 15 release tags, dates and suitable assets; source-build releases are marked `(source build)` |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | download and install one Remote Hub source; latest by default, or pin a release tag or exact asset |
 | `tdeck container list` | print every container with architecture, default driver, runner, resolution and game count |
-| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | open that container's Wine desktop directly, no game profile |
+| `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | open that container's Wine desktop directly, no game profile; when neither the launch nor the container specifies a resolution, it auto-detects the container's album resolution |
+| `tdeck container exe <name> <exe> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | run an ad-hoc `.exe` in that container, without a game profile |
 | `tdeck container tool <name> <winefile\|winecfg\|regedit\|cmd> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | run one Wine utility in that container |
-| `tdeck container kill <name>` | scoped `wineserver -k` for that prefix only |
+| `tdeck container kill <name>` | scoped `wineserver -k` for that prefix only, using `.tdeck-last-runner` first, then the container default, then `wine` |
 | `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | create a container and record its defaults |
-| `tdeck runners` | list system wine/proton and installed `runners/<name>` entries usable with `--runner`, plus a `box64 <path>` line when Box64 is found |
+| `tdeck runners` | print the `wine`/`proton` aliases, then the combined scan (`hangover-wine`, `glibc-wine`, `system-wine`, then installed `runners/<name>` entries) usable with `--runner`, plus a `box64 <path>` line when Box64 is found |
 | `tdeck --version` / `tdeck --help` | version and full help |
 
 `--root` is global and works with every subcommand. `--tui` and `--gui`
@@ -497,28 +518,33 @@ Terminal keys:
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift+Tab` | cycle `[1] Library` → `[2] Containers` → `[3] Remote Hub` → `[4] Logs` |
-| `1`..`4` | select a tab directly |
+| `Tab` / `Shift+Tab` | cycle `[1] Library` → `[2] Containers` → `[3] Drivers` → `[4] Remote Hub` → `[5] Logs` |
+| `1`..`5` | select a tab directly |
 | `Up` / `k` (outside Containers), `Down` / `j` | move through the active list |
-| `Enter` | launch the selected game, open the selected container desktop, or open the Hub version picker |
+| `Enter` | launch the selected game, open the selected container desktop, open the Hub version picker, or run the ICD test on `[3] Drivers` |
 | `a` / `e` | add a game / edit the selected game (Library) |
 | `i` | import or auto-scan (Library); install the latest release (Remote Hub) |
-| `v` | open the version picker for the highlighted Hub source |
+| `v` | open the version picker for the highlighted Hub source (Remote Hub); run the Vulkan ICD test (Drivers) |
 | `Up` / `Down` or `j` / `k` (version picker) | select a release tag |
 | `Enter` (version picker) | install the selected tag |
-| `d` / `D`, `r` / `R`, `x` / `X` | next / previous driver, runner or DXVK (Library) |
-| `d` / `D`, `r` / `R`, `x` / `X` | next / previous driver, runner or DXVK for the selected container (Containers) |
+| `y` / `Y` | next / previous runner (Library and Containers) |
+| `d` / `D`, `x` / `X` | next / previous driver or DXVK (Library and Containers) |
 | `c` / `C` | next / previous container (Library) |
+| `r` | open the ad-hoc `.exe` modal with a path field (Containers) |
 | `m` | open Remote Hub from the Library |
+| `/` | open the custom-source form (Remote Hub) |
 | `f` / `w` / `g` / `c` / `k` / `K` | File Manager / WineCfg / Regedit / Command Prompt / kill prefix / kill all Wine (Containers) |
 | `Delete` / `Backspace` (Library) | delete the selected game; prompts `delete game '<title>'? y = yes, n/Esc = cancel`, `y` removes the game TOML |
 | `Delete` / `Backspace` (Containers) | delete the selected container; prompts `delete '<name>'? y = yes, n/Esc = cancel`, `y` deletes and re-homes games to `default`, `n`/`Esc` cancels |
 | `n` | new container |
-| `t` | Tweaks / Mod Menu for the selected game (Library) or container defaults (Containers) |
-| `q` / `Esc` | quit; `Esc` closes the version picker first |
+| `t` | Tweaks for the selected game (Library) or container defaults (Containers) |
+| `q` / `Esc` | quit; `Esc` closes modals and pickers first |
 
-`[4] Logs` remains the progress pane for launches and downloads. A live Hub
-download also renders a cyan `Gauge` above the footer on every tab until two
+The header shortens the data root with `~`, for example
+`root ~/.local/share/termux-deck`. On `[3] Drivers`, `Up` / `Down` selects a
+driver and the detail panel shows the last Vulkan ICD test result plus the system
+runners. `[5] Logs` remains the progress pane for launches and downloads. A live
+Hub download also renders a cyan `Gauge` above the footer on every tab until two
 seconds after `Done`.
 
 Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
@@ -534,11 +560,13 @@ Cockpit actions:
 
 | Input | Action |
 |---|---|
-| `[1]`..`[5]` top-bar buttons | toggle Flight Deck, Containers & Overrides, Mod Menu, Engine Room and Avionics Telemetry |
+| `[1]`..`[5]` top-bar buttons | toggle Quick Test & Games, Containers, Drivers & Hub, Advanced Overrides and Logs |
 | layout combo | apply `Default Cockpit`, `Containers Focus` or `Full Tuning` |
-| `F5` / Flight Deck **Launch** | launch the selected game |
-| Flight Deck **Delete** | first click arms **Confirm Delete Game '<title>'**, then confirms; **Cancel** or `Esc` cancels |
-| **Launch Desktop** / **File Manager** / **WineCfg** / **Regedit** / **Cmd** / **Kill Prefix** | visible buttons in Containers & Overrides; open the container desktop or tool, or stop that prefix |
+| `F5` / Quick Test & Games **Launch** | launch the selected game |
+| Quick Test & Games **Delete** | first click arms **Confirm Delete Game '<title>'**, then confirms; **Cancel** or `Esc` cancels |
+| **QUICK TEST** + **Run .exe** | run an arbitrary `.exe` in the selected container |
+| **Test Vulkan ICD** | validate the selected driver and run `vulkaninfo --summary` |
+| **Launch Desktop** / **File Manager** / **WineCfg** / **Regedit** / **Cmd** / **Kill Prefix** | visible buttons in Containers; open the container desktop or tool, or stop that prefix |
 | `KILL ALL WINE` | stop `wineserver` and stray Wine processes |
 | modal **OK** / **Cancel** | submit or close the form; `Esc` also closes |
 | window title bar / collapse arrow | move or collapse that window |
@@ -578,11 +606,19 @@ server is adopted as-is; only a server TermuxDeck started is stopped after the
 launch.
 
 A container desktop still starts `explorer /desktop=TermuxDeck,<resolution>
-explorer.exe`, so its shell stays alive until the user closes the window.
+explorer.exe`, so its shell stays alive until the user closes the window. The
+container desktop resolution is auto-detected with `wm size` when neither the
+launch nor the container specifies one: it prefers `Override size`, then
+`Physical size`, normalizes to `max(w,h)xmin(w,h)` and falls back to `1600x720`.
+An ad-hoc `.exe` is checked before any X11 startup, so a missing file fails in
+tens of milliseconds with `launch error: executable not found: <path>`.
 Container tools (File Manager, WineCfg, Regedit and Command Prompt) always open
 as normal windows, never inside a virtual desktop. A fresh prefix runs
 `wineboot -u` once before the real launch. After the main process exits
 TermuxDeck waits up to 60 seconds for `wineserver -w`, then runs `wineserver -k`.
+Kill operations read the container's `.tdeck-last-runner` first, then its
+`default_runner`, then `wine`, and run that runner's own `wineserver -k`
+(Box64-wrapped when needed); a game launch records its runner too.
 
 GUI and TUI background work is guarded by `tdeck_core::TaskLock`: a worker holds
 a guard for its whole lifetime and a `Drop` guard clears the busy flag even if
@@ -646,11 +682,31 @@ At launch the game receives `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` and a
 private `LD_LIBRARY_PATH`. `$PREFIX/lib` is never written. The virtual `system`
 driver bypasses this path and uses the host Vulkan stack.
 
+**Vulkan ICD smoke test.** `tdeck driver test <name>` validates `icd.json` as
+JSON, resolves its `library_path` to an existing file, then runs
+`vulkaninfo --summary` with that driver's `VK_ICD_FILENAMES`, `VK_DRIVER_FILES`
+and `LD_LIBRARY_PATH`; the timeout is 20 seconds. The report shows the
+ICD/library/vulkaninfo booleans, exit code, message and output. The virtual
+`system` driver tests host Vulkan with no private ICD. The same check is
+`tdeck driver test <name>` from the CLI, **Test Vulkan ICD** in the Drivers & Hub
+area, and `v` (or `Enter`) on `[3] Drivers` in the TUI. If `vulkaninfo` is
+absent it reports that with the hint `pkg install vulkan-tools`; the command
+exits `0` on success and `1` on failure.
+
 ## Runners
 
-`tdeck runners` lists `wine` and `proton` found on `PATH` plus every directory
-under `runners/`. The `runner` field selects the Wine invocation:
+`tdeck runners` first prints the `wine` and `proton` aliases from `PATH`, then
+the combined scan: `hangover-wine`, `glibc-wine` and `system-wine`, then every
+installed `runners/` directory. `tdeck doctor` prints them in a `system runners`
+section with candidate names and paths. The `runner` field selects the Wine
+invocation:
 
+* `hangover-wine`, `glibc-wine`, `system-wine` — ready system runners found
+  without symlinks by `auto_discover` and `doctor` in
+  `<PREFIX>/opt/hangover-wine/bin/hangover-wine`, `<PREFIX>/bin/hangover-wine`,
+  `<PREFIX>/glibc/bin/wine` and `<PREFIX>/bin/wine` (and `wine64` when `wine` is
+  absent). Each uses the sibling `wineserver` or `$PREFIX/bin/wineserver`;
+  `resolve` recognises the names.
 * `wine` or `system` — the `wine` and `wineserver` found on `PATH`. If system
   Wine is absent, TermuxDeck selects the first valid installed directory under
   `runners/` deterministically, not a hard-coded name. With no installed runner
@@ -666,8 +722,8 @@ Direct container launches resolve the runner in this order: the CLI `--runner`
 flag, then the container's `.tdeck-container.toml` `default_runner`, then `wine`.
 `--driver`, `--dxvk`, `--resolution` and `--x11-backend` likewise override the
 container defaults, and `--dxvk none` disables a stored DXVK build. Without an
-override the defaults are driver `system`, runner `wine`, DXVK off, resolution
-`1280x720` and X11 client `auto`.
+override the defaults are driver `system`, runner `wine`, DXVK off, an
+auto-detected album resolution (fallback `1600x720`) and X11 client `auto`.
 
 Installed directories keep the release tag, so multiple versions of the same
 runner, driver or DXVK build sit side by side: `runners/hangover-termux-11.23`,
@@ -696,11 +752,14 @@ When Box64 is required, both Wine and `wineserver` run through it:
 `box64 wine ...` and `box64 wineserver -k`. Native aarch64 Wine, for example
 Hangover, runs directly with no Box64 wrapper even when Box64 is installed.
 
-`KILL ALL WINE` and `Kill Prefix` shut Wine down through the container runner's
-own `wineserver` — wrapped in `box64` when the runner is x86_64 — then SIGKILL
+The container directory stores `.tdeck-last-runner`. `KILL ALL WINE`, `Kill
+Prefix` and `tdeck container kill <name>` read it first, then the container's
+`default_runner`, then `wine`, and shut Wine down through that runner's own
+`wineserver` — wrapped in `box64` when the runner is x86_64 — then SIGKILL
 whatever Wine processes remain in the prefix or on the host. They never need a
 system `wineserver` from `PATH`, so the old
-`No such file or directory (os error 2)` failure is gone.
+`No such file or directory (os error 2)` failure is gone. A game launch records
+its runner too.
 
 ## DXVK and VKD3D
 
@@ -724,7 +783,15 @@ locale, `TERM`, `TMPDIR`/`TEMP`/`TMP`, `USER`, `LOGNAME`, `SHELL`,
    plus the runner tree's `WINEDLLPATH` and prepended library directories;
 3. `WINEDLLOVERRIDES` when DXVK is selected;
 4. the variables generated by the profile's `[tweaks]` table;
-5. the profile's `[env]` block, which overrides everything above.
+5. the profile's `[env]` block, which overrides everything above;
+6. hard invariants forced after `[env]`: `TMPDIR`, `TEMP`, `TMP` and
+   `XDG_RUNTIME_DIR` set to `<PREFIX>/tmp`, `LIBGL_DRI3_DISABLE=1`, and
+   `LD_PRELOAD` starting with `<PREFIX>/lib/libandroid-shmem.so`. The shim path is
+   set even when the file is absent; inherited and game preload entries follow,
+   de-duplicated.
+
+`[env]` still wins for every other variable, but cannot override these temp vars
+or `LIBGL_DRI3_DISABLE`; it can add preload entries after the shim.
 
 The runtime follows the scheme mobox and xow64-wine use: Wine and Box64 get a
 self-contained environment instead of the host's. `BOX64_PATH` points at the
@@ -732,10 +799,11 @@ Wine `bin` directory, and `BOX64_LD_LIBRARY_PATH` lists the runner's
 `lib/wine/x86_64-unix` and `lib/wine/i386-unix` ahead of its `lib`/`lib64`;
 without those unix directories an x86_64 Wine build fails under Box64 with
 `could not load ntdll.so`. `BOX64_MMAP32=1` is set and the remaining `BOX64_*`
-defaults stay quiet. The session gets `TMPDIR` and `XDG_RUNTIME_DIR` under
-`$PREFIX/tmp`, `DISPLAY` for the detected X11/Wayland session (unset in a
-terminal session) and `$PREFIX/lib/libandroid-shmem.so` in `LD_PRELOAD` when it
-exists. The driver
+defaults stay quiet. Every launch forces `TMPDIR`, `TEMP`, `TMP` and
+`XDG_RUNTIME_DIR` to `$PREFIX/tmp`, sets `LIBGL_DRI3_DISABLE=1`, and starts
+`LD_PRELOAD` with `$PREFIX/lib/libandroid-shmem.so` — always, even if the file is
+absent. `DISPLAY` is set for the detected X11/Wayland session (unset in a
+terminal session). The driver
 supplies its Vulkan and GL paths, and the Zink set
 (`MESA_LOADER_DRIVER_OVERRIDE`, `GALLIUM_DRIVER`, `ZINK_DESCRIPTORS`,
 `TU_DEBUG`, `MESA_VK_WSI_PRESENT_MODE`) applies only to Turnip/KGSL drivers,
@@ -748,11 +816,14 @@ BOX64_LD_LIBRARY_PATH="<runner>/lib/wine/x86_64-unix:<runner>/lib/wine/i386-unix
 BOX64_MMAP32=1
 # other BOX64_* defaults keep box64 quiet
 
-# session
+# session (forced after [env])
 TMPDIR="$PREFIX/tmp"
+TEMP="$PREFIX/tmp"
+TMP="$PREFIX/tmp"
 XDG_RUNTIME_DIR="$PREFIX/tmp"
 DISPLAY=:0
-LD_PRELOAD="$PREFIX/lib/libandroid-shmem.so"
+LIBGL_DRI3_DISABLE=1
+LD_PRELOAD="$PREFIX/lib/libandroid-shmem.so:<inherited and game entries>"
 
 # driver (Turnip/KGSL)
 VK_ICD_FILENAMES="<driver>/icd.json"
@@ -804,17 +875,27 @@ on the next launch or plan.
 * **`driver '<name>' not found`** — import it with `tdeck import-driver`, or set
   `driver = "system"` to use the host Vulkan stack. `tdeck list` reports the
   components of every profile.
+* **`vulkaninfo` not found or the driver test fails** — install
+  `pkg install vulkan-tools`, then run `tdeck driver test system` to check host
+  Vulkan with no private ICD. A failed check lists the ICD, library and
+  `vulkaninfo` booleans, the exit code, message and output, so the missing piece
+  is visible. `tdeck driver list` shows every driver.
 * **Remote Hub download fails** — install `curl`, `tar`, `unzip`, `zstd`, `xz`
   and `binutils`; the Box64 source-build fallback also needs `cmake` and a
   compiler. Check the network and the entries in `hub.toml`.
 * **Discovery finds nothing** — check the scan roots, place an unpacked driver
   containing `lib/libvulkan_*.so` or AdrenoTools `meta.json` + `vulkan.*.so`,
-  or use **Import / Scan** in the cockpit Flight Deck. In the TUI press `i`.
+  or use **Import / Scan** in the cockpit Quick Test & Games. In the TUI press `i`.
 * **`wine` not found** — install Wine (`pkg install wine`) or place a build in
   `runners/<name>/`. With `runner = "wine"` or `"system"` and no system Wine,
   TermuxDeck uses the first valid installed `runners/` directory and, if none
   exists, stops with an error and a Remote Hub hint such as
   `tdeck hub install hangover-termux`. `tdeck doctor` lists what it can see.
+* **System Wine is not listed** — `tdeck doctor` scans the prefix and prints a
+  `system runners` section with candidate names and paths for `hangover-wine`,
+  `glibc-wine` and `system-wine`. The same names appear in `tdeck runners` and
+  both frontends; no symlink is needed. Install Wine or place a build in
+  `runners/<name>/` if none is found.
 * **`Syntax error: word unexpected (expecting ")")` from an `amd64`/`amd64-wow64`
   Wine build** — Box64 is missing. Install `box64` from Remote Hub, or make sure
   `runners/box64*/bin/box64` or `$PREFIX/bin/box64` exists. The launch error is
@@ -840,7 +921,7 @@ on the next launch or plan.
   affects new launches.
 * **D: or E: is missing** — Android drives are auto-mapped when a container is
   created and only if `/sdcard/Download` or `/sdcard/Games` exists; add the map
-  in the Hangar otherwise.
+  in the Containers area otherwise.
 * **Direct container launch does nothing** — **Launch Desktop** and the tool
   buttons need a working Wine runner; from the terminal they start Termux:X11
   automatically, and `tdeck doctor` shows what is detected.
@@ -852,6 +933,11 @@ on the next launch or plan.
   TermuxDeck waits for `wineserver -w` up to 60 seconds and sends `wineserver -k`.
   A `Not connected` canvas usually means the X11 client and server disagree
   about `$PREFIX/tmp` or the Android activity is not running.
+* **Ad-hoc `.exe` says `executable not found`** — the path did not resolve. Pass
+  an absolute host path such as `/sdcard/Download/game.exe`, a `C:/...` path
+  inside the container's `drive_c`, or a path relative to the current directory.
+  The check runs before X11 startup, so it fails in tens of milliseconds with
+  `launch error: executable not found: <path>`.
 * **A `--runner` name is not found** — names must resolve; `tdeck runners` shows
   them. A missing named runner fails before launch. For `wine` or `system`,
   TermuxDeck falls back to the first installed `runners/` directory, then to a
@@ -864,8 +950,12 @@ on the next launch or plan.
   `wineserver -k` only for that container's `WINEPREFIX`.
 * **Container defaults are not what you picked** — with no default driver the
   container uses `system`, no default DXVK means off, the default resolution is
-  `1280x720`, the default X11 client is `auto` and the default preset is
-  `Balanced`.
+  auto-detected from `wm size` (fallback `1600x720`), the default X11 client is
+  `auto` and the default preset is `Balanced`.
+* **Unexpected desktop resolution** — when neither the launch nor the container
+  specifies one, TermuxDeck reads `wm size`, prefers `Override size`, then
+  `Physical size`, normalizes to `max(w,h)xmin(w,h)` and falls back to
+  `1600x720`. Set `--resolution WxH` or the container default to pin it.
 * **Telemetry shows `n/a` or zero** — `/proc` and `/sys` reads are best effort,
   and some kernels omit those files.
 * **Profile errors** — `tdeck list` and `tdeck doctor` print the file and the

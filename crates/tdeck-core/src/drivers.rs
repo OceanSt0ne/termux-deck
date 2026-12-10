@@ -9,7 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -67,7 +70,7 @@ impl PreparedDriver {
             ("MESA_NO_ERROR", "1"),
             ("MESA_VK_WSI_PRESENT_MODE", "mailbox"),
             ("TU_DEBUG", "noconform"),
-            ("LIBGL_DRI3_DISABLE", "0"),
+            ("LIBGL_DRI3_DISABLE", "1"),
         ] {
             env.entry(key.to_string())
                 .or_insert_with(|| value.to_string());
@@ -304,6 +307,207 @@ pub fn default_driver_environment(profile: &DriverProfile) -> BTreeMap<String, S
     driver_environment(profile, &prefix_dir())
 }
 
+/// Upper bound for the `vulkaninfo --summary` smoke test.
+pub const VULKANINFO_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Result of exercising one driver's Vulkan stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverTestReport {
+    pub name: String,
+    pub ok: bool,
+    pub icd_ok: bool,
+    pub library_ok: bool,
+    pub vulkaninfo_ok: bool,
+    pub exit_code: Option<i32>,
+    pub message: String,
+    /// Trimmed stdout + stderr, capped to keep the report readable.
+    pub output: String,
+}
+
+fn cap_output(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Resolve the `ICD.library_path` from a manifest, relative to the manifest.
+fn manifest_library(icd_path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(icd_path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let library = value.get("ICD")?.get("library_path")?.as_str()?;
+    let path = PathBuf::from(library);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        icd_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(path)
+    })
+}
+
+/// Check the driver manifest, its library and run `vulkaninfo --summary`.
+pub fn test_driver_icd(paths: &DeckPaths, name: &str) -> Result<DriverTestReport> {
+    test_driver_icd_with(paths, name, &|program| crate::runners::which(program))
+}
+
+/// Testable [`test_driver_icd`] with an injectable `vulkaninfo` lookup.
+fn test_driver_icd_with(
+    paths: &DeckPaths,
+    name: &str,
+    lookup: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<DriverTestReport> {
+    let profile = load_driver(&paths.drivers_dir(), name)?;
+    let prefix = prefix_dir();
+
+    let (icd_ok, library_ok, driver_env) = if profile.kind == DriverKind::System {
+        (true, true, BTreeMap::new())
+    } else {
+        // Best effort: the checks below decide whether the manifest is usable.
+        let _ = generate_icd(&profile);
+        let icd_path = profile.icd_path.clone();
+        let lib_dir = profile.lib_dir.clone();
+        let resolved_library = manifest_library(&icd_path);
+        let manifest_file_ok = resolved_library.as_ref().is_some_and(|path| path.is_file());
+        let icd_ok = icd_path.is_file() && resolved_library.is_some() && manifest_file_ok;
+        let library_ok = detect_vulkan_library(&lib_dir).is_some() && manifest_file_ok;
+        let prepared = PreparedDriver {
+            profile: profile.clone(),
+            icd_path,
+            lib_dir,
+        };
+        (icd_ok, library_ok, prepared.environment(&prefix))
+    };
+
+    let mut command_env = driver_env;
+    if let Ok(path) = std::env::var("PATH") {
+        command_env.insert("PATH".into(), path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        command_env.insert("HOME".into(), home);
+    }
+    let tmp = prefix.join("tmp").to_string_lossy().to_string();
+    command_env.insert("TMPDIR".into(), tmp.clone());
+    command_env.insert("XDG_RUNTIME_DIR".into(), tmp);
+    command_env.insert(
+        "LD_PRELOAD".into(),
+        prefix
+            .join("lib/libandroid-shmem.so")
+            .to_string_lossy()
+            .to_string(),
+    );
+
+    let Some(vulkaninfo) = lookup("vulkaninfo") else {
+        return Ok(DriverTestReport {
+            name: profile.name,
+            ok: false,
+            icd_ok,
+            library_ok,
+            vulkaninfo_ok: false,
+            exit_code: None,
+            message: "vulkaninfo is missing; install it with `pkg install vulkan-tools`"
+                .to_string(),
+            output: String::new(),
+        });
+    };
+
+    let child = ProcessCommand::new(&vulkaninfo)
+        .arg("--summary")
+        .env_clear()
+        .envs(&command_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(err) => {
+            return Ok(DriverTestReport {
+                name: profile.name,
+                ok: false,
+                icd_ok,
+                library_ok,
+                vulkaninfo_ok: false,
+                exit_code: None,
+                message: format!("could not start vulkaninfo: {err}"),
+                output: String::new(),
+            });
+        }
+    };
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= VULKANINFO_TIMEOUT {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    let mut combined = stdout;
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    let output = cap_output(combined.trim(), 8000);
+
+    let vulkaninfo_ok =
+        !timed_out && status.as_ref().is_some_and(|status| status.success());
+    let exit_code = status.and_then(|status| status.code());
+
+    let mut problems = Vec::new();
+    if !icd_ok {
+        problems.push("ICD manifest is invalid");
+    }
+    if !library_ok {
+        problems.push("Vulkan library is missing");
+    }
+    if timed_out {
+        problems.push("vulkaninfo timed out");
+    } else if !vulkaninfo_ok {
+        problems.push("vulkaninfo failed");
+    }
+    let message = if problems.is_empty() {
+        "all checks passed".to_string()
+    } else {
+        problems.join("; ")
+    };
+
+    Ok(DriverTestReport {
+        name: profile.name,
+        ok: icd_ok && library_ok && vulkaninfo_ok,
+        icd_ok,
+        library_ok,
+        vulkaninfo_ok,
+        exit_code,
+        message,
+        output,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,7 +687,7 @@ mod tests {
             assert_eq!(env["MESA_NO_ERROR"], "1", "{name}");
             assert_eq!(env["MESA_VK_WSI_PRESENT_MODE"], "mailbox", "{name}");
             assert_eq!(env["TU_DEBUG"], "noconform", "{name}");
-            assert_eq!(env["LIBGL_DRI3_DISABLE"], "0", "{name}");
+            assert_eq!(env["LIBGL_DRI3_DISABLE"], "1", "{name}");
             assert!(env["LD_LIBRARY_PATH"].ends_with("files/usr/lib"));
         }
 
@@ -546,5 +750,103 @@ mod tests {
         assert!(prepared
             .environment(Path::new("/data/data/com.termux/files/usr"))
             .is_empty());
+    }
+
+    fn shell_path() -> PathBuf {
+        for candidate in ["/bin/sh", "/system/bin/sh"] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return path;
+            }
+        }
+        crate::runners::which("sh").unwrap_or_else(|| PathBuf::from("/bin/sh"))
+    }
+
+    fn fake_vulkaninfo(tmp: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = tmp.join(name);
+        fs::write(&path, format!("#!{}\n{}\n", shell_path().display(), body)).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[test]
+    fn driver_test_passes_with_a_working_vulkaninfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        fake_driver(tmp.path(), "turnip", "libvulkan_freedreno.so");
+        let script = fake_vulkaninfo(
+            tmp.path(),
+            "vulkaninfo-ok",
+            "echo Vulkan Instance Version: 1.3.0\nexit 0",
+        );
+
+        let report =
+            test_driver_icd_with(&paths, "turnip", &|_| Some(script.clone())).unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(report.icd_ok);
+        assert!(report.library_ok);
+        assert!(report.vulkaninfo_ok);
+        assert_eq!(report.exit_code, Some(0));
+        assert!(report.output.contains("Vulkan Instance Version"));
+    }
+
+    #[test]
+    fn driver_test_reports_a_failing_vulkaninfo_exit_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        fake_driver(tmp.path(), "turnip", "libvulkan_freedreno.so");
+        let script = fake_vulkaninfo(tmp.path(), "vulkaninfo-fail", "exit 3");
+
+        let report =
+            test_driver_icd_with(&paths, "turnip", &|_| Some(script.clone())).unwrap();
+        assert!(!report.ok);
+        assert!(report.icd_ok);
+        assert!(report.library_ok);
+        assert!(!report.vulkaninfo_ok);
+        assert_eq!(report.exit_code, Some(3));
+        assert!(report.message.contains("vulkaninfo"));
+    }
+
+    #[test]
+    fn driver_test_reports_missing_vulkaninfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        fake_driver(tmp.path(), "turnip", "libvulkan_freedreno.so");
+
+        let report = test_driver_icd_with(&paths, "turnip", &|_| None).unwrap();
+        assert!(!report.ok);
+        assert!(report.icd_ok);
+        assert!(report.library_ok);
+        assert!(!report.vulkaninfo_ok);
+        assert_eq!(report.exit_code, None);
+        assert!(report.message.contains("vulkaninfo"));
+        assert!(report.message.contains("vulkan-tools"));
+    }
+
+    #[test]
+    fn driver_test_rejects_a_missing_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let err = test_driver_icd_with(&paths, "ghost", &|_| None).unwrap_err();
+        assert!(matches!(err, Error::NotFound { kind: "driver", .. }));
+    }
+
+    #[test]
+    fn driver_test_accepts_the_system_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let script = fake_vulkaninfo(tmp.path(), "vulkaninfo-ok", "exit 0");
+
+        let report =
+            test_driver_icd_with(&paths, "system", &|_| Some(script.clone())).unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(report.icd_ok);
+        assert!(report.library_ok);
+        assert!(report.vulkaninfo_ok);
+        assert_eq!(report.exit_code, Some(0));
     }
 }

@@ -816,8 +816,10 @@ mod tests {
 
     #[test]
     fn essential_services_disable_overrides() {
-        let mut t = Tweaks::default();
-        t.services_mode = ServicesMode::Essential;
+        let mut t = Tweaks {
+            services_mode: ServicesMode::Essential,
+            ..Tweaks::default()
+        };
         t.dll_overrides.push(DllOverride {
             dll: "d3d11".to_string(),
             mode: "b".to_string(),

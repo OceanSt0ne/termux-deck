@@ -87,11 +87,6 @@ pub fn build_with(
     for key in ["TMPDIR", "TEMP", "TMP"] {
         env.insert(key.to_string(), tmp.clone());
     }
-    // xow64 exports `XDG_RUNTIME_DIR=${TMPDIR}`; Termux has no login session,
-    // so the X11/Wayland sockets live under `$PREFIX/tmp`.
-    env.entry("XDG_RUNTIME_DIR".into())
-        .or_insert_with(|| tmp.clone());
-
     env.insert("PREFIX".into(), spec.prefix.to_string_lossy().to_string());
     env.insert(
         "WINEPREFIX".into(),
@@ -150,21 +145,28 @@ pub fn build_with(
         env.insert(key.clone(), value.clone());
     }
 
-    // mobox / termux-box always keep Termux's shm shim in front so Termux X11
-    // and box64 can share memory without `/dev/shm`.
-    let shim = spec.prefix.join("lib/libandroid-shmem.so");
-    if shim.is_file() {
-        let library = shim.to_string_lossy().to_string();
-        let merged = prepend_preload(env.get("LD_PRELOAD").map(String::as_str), &library);
-        if !merged.is_empty() {
-            env.insert("LD_PRELOAD".into(), merged);
-        }
-    }
-
     // mobox's patched esync maps its shared memory into `$PREFIX/tmp`.
     if env.get("WINEESYNC").map(String::as_str) == Some("1") {
         env.entry("WINEESYNC_TERMUX".into())
             .or_insert_with(|| "1".into());
+    }
+
+    // Hard invariants: graphics and temp paths stay inside the prefix even when
+    // the host or a game profile tries to override them.
+    let tmp = spec.prefix.join("tmp").to_string_lossy().to_string();
+    for key in ["TMPDIR", "TEMP", "TMP", "XDG_RUNTIME_DIR"] {
+        env.insert(key.to_string(), tmp.clone());
+    }
+    env.insert("LIBGL_DRI3_DISABLE".into(), "1".into());
+
+    // mobox / termux-box always keep Termux's shm shim in front so Termux X11
+    // and box64 can share memory without `/dev/shm`. The shim is preloaded even
+    // when the file is not installed yet; the loader then reports it as missing.
+    let shim = spec.prefix.join("lib/libandroid-shmem.so");
+    let library = shim.to_string_lossy().to_string();
+    let merged = prepend_preload(env.get("LD_PRELOAD").map(String::as_str), &library);
+    if !merged.is_empty() {
+        env.insert("LD_PRELOAD".into(), merged);
     }
 
     env
@@ -860,21 +862,20 @@ mod tests {
     }
 
     #[test]
-    fn libandroid_shmem_is_preloaded_only_when_present() {
+    fn libandroid_shmem_is_always_preloaded() {
         let tmp = tempfile::tempdir().unwrap();
         let prefix = tmp.path().join("prefix");
-        std::fs::create_dir_all(prefix.join("lib")).unwrap();
         let empty_tweaks = BTreeMap::new();
         let empty_game = BTreeMap::new();
-
-        let without = build_basic(&prefix, &empty_tweaks, &empty_game, &env_lookup(&[]));
-        assert!(!without.contains_key("LD_PRELOAD"));
-
-        std::fs::write(prefix.join("lib/libandroid-shmem.so"), b"ELF").unwrap();
         let shim = prefix
             .join("lib/libandroid-shmem.so")
             .to_string_lossy()
             .to_string();
+
+        // The file does not exist yet, but the loader entry is still emitted.
+        let without = build_basic(&prefix, &empty_tweaks, &empty_game, &env_lookup(&[]));
+        assert_eq!(without["LD_PRELOAD"], shim);
+
         let with = build_basic(
             &prefix,
             &empty_tweaks,
@@ -890,6 +891,36 @@ mod tests {
             &env_lookup(&[("LD_PRELOAD", shim.as_str())]),
         );
         assert_eq!(duplicate["LD_PRELOAD"], shim);
+    }
+
+    #[test]
+    fn graphics_invariants_are_forced() {
+        let prefix = Path::new("/prefix");
+        let empty_tweaks = BTreeMap::new();
+        let game_env = BTreeMap::from([
+            ("TMPDIR".to_string(), "/wrong/tmp".to_string()),
+            ("TEMP".to_string(), "/wrong/temp".to_string()),
+            ("TMP".to_string(), "/wrong/tmp".to_string()),
+            ("XDG_RUNTIME_DIR".to_string(), "/wrong/run".to_string()),
+            ("LIBGL_DRI3_DISABLE".to_string(), "0".to_string()),
+        ]);
+        let env = build_basic(
+            prefix,
+            &empty_tweaks,
+            &game_env,
+            &env_lookup(&[
+                ("TMPDIR", "/host/tmp"),
+                ("TEMP", "/host/temp"),
+                ("TMP", "/host/tmp"),
+                ("XDG_RUNTIME_DIR", "/host/run"),
+                ("LIBGL_DRI3_DISABLE", "0"),
+            ]),
+        );
+        let tmp = prefix.join("tmp").to_string_lossy().to_string();
+        for key in ["TMPDIR", "TEMP", "TMP", "XDG_RUNTIME_DIR"] {
+            assert_eq!(env[key], tmp, "{key} must use $PREFIX/tmp");
+        }
+        assert_eq!(env["LIBGL_DRI3_DISABLE"], "1");
     }
 
     #[test]

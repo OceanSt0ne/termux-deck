@@ -73,25 +73,16 @@ fn draw_task_status(ui: &Ui, state: &GuiState) {
 
 /// Mod Menu - graphics, drivers and shaders.
 pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
-    ui.window("Mod Menu - Graphics, Drivers & Shaders")
+    ui.window("Drivers & Hub")
         .position([592.0, 70.0], Condition::FirstUseEver)
         .size([520.0, 520.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
         .build(|| {
             let mut changed = false;
 
-            let current_driver = state
-                .games
-                .get(state.selected)
-                .map(|game| game.driver.clone());
-
-            theme::heading(ui, "DRIVERS");
+            theme::heading(ui, "DRIVERS & HUB");
             if ui.button("+ Import Driver") {
                 state.open_modal(FormKind::Import);
-            }
-            ui.same_line();
-            if ui.button("Auto-Scan") {
-                state.start_discovery(None);
             }
             ui.same_line();
             if ui.button("Refresh") {
@@ -119,14 +110,14 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
                 .collect();
 
             ui.child_window("##drivers")
-                .size([0.0, 120.0])
+                .size([0.0, 110.0])
                 .border(true)
                 .build(|| {
                     if rows.is_empty() {
                         ui.text_disabled("No drivers match.");
                     }
                     for (index, name, kind, api_version) in &rows {
-                        let selected = current_driver.as_deref() == Some(name.as_str());
+                        let selected = *index == state.selected_driver;
                         let marker = if selected { ">" } else { " " };
                         let label = format!("{marker} {name} | {kind} | API {api_version}");
                         if ui
@@ -134,10 +125,92 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
                             .selected(selected)
                             .build()
                         {
-                            state.set_driver(name);
+                            state.selected_driver = *index;
                         }
                     }
                 });
+
+            let selected_driver = state.selected_driver_name().unwrap_or("system").to_string();
+            {
+                let _disabled = ui.begin_disabled(state.task_busy());
+                if ui.button("Test Vulkan ICD") {
+                    state.test_selected_driver_icd();
+                }
+            }
+            ui.same_line();
+            ui.text_disabled(format!("selected: {selected_driver}"));
+
+            if let Some(report) = state.driver_test.as_ref() {
+                let (verdict, color) = if report.ok {
+                    ("OK", theme::OK)
+                } else {
+                    ("FAILED", theme::DANGER)
+                };
+                ui.text_colored(color, format!("{} | {verdict}", state.driver_test_driver));
+                ui.same_line();
+                ui.text_disabled(format!(
+                    "icd {} | library {} | vulkaninfo {} | exit {}",
+                    report.icd_ok,
+                    report.library_ok,
+                    report.vulkaninfo_ok,
+                    report
+                        .exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                ));
+                if !report.message.is_empty() {
+                    ui.text_wrapped(&report.message);
+                }
+                ui.child_window("##driver-test-output")
+                    .size([0.0, 110.0])
+                    .border(true)
+                    .build(|| {
+                        if report.output.trim().is_empty() {
+                            ui.text_disabled("no output");
+                        } else {
+                            ui.text_wrapped(&report.output);
+                        }
+                    });
+            } else {
+                ui.text_disabled("No driver test yet.");
+            }
+
+            theme::section(ui, "HUB");
+            let sources: Vec<(String, tdeck_core::HubKind, Option<String>, Option<String>)> = state
+                .hub_sources
+                .iter()
+                .map(|source| {
+                    (
+                        source.name.clone(),
+                        source.kind,
+                        source.repo.clone(),
+                        source.url.clone(),
+                    )
+                })
+                .collect();
+            ui.child_window("##hub-sources")
+                .size([0.0, 90.0])
+                .border(true)
+                .build(|| {
+                    if sources.is_empty() {
+                        ui.text_disabled("No hub sources.");
+                    }
+                    for (name, kind, repo, url) in &sources {
+                        ui.text(name);
+                        ui.same_line();
+                        ui.text_disabled(crate::state::hub_kind_label(*kind));
+                        if let Some(location) = repo.as_ref().or(url.as_ref()) {
+                            ui.text_disabled(format!("    {location}"));
+                        }
+                    }
+                });
+            if ui.button("Open Remote Hub") {
+                state.open_modal(FormKind::Hub);
+            }
+            ui.same_line();
+            if ui.button("Auto-Scan") {
+                state.start_discovery(None);
+            }
 
             theme::section(ui, "DXVK BUILDS");
             let dxvk_count = state.dxvk_profiles.len();
@@ -367,7 +440,7 @@ pub fn draw_graphics(ui: &Ui, state: &mut GuiState) {
 
 /// Engine Room - Box64 / FEX and Wine tuning.
 pub fn draw_engine(ui: &Ui, state: &mut GuiState) {
-    ui.window("Engine Room - Box64 / FEX & Wine")
+    ui.window("Advanced Overrides")
         .position([1128.0, 70.0], Condition::FirstUseEver)
         .size([520.0, 520.0], Condition::FirstUseEver)
         .flags(WindowFlags::NO_SAVED_SETTINGS)
@@ -389,54 +462,55 @@ pub fn draw_engine(ui: &Ui, state: &mut GuiState) {
                 ui.text_disabled(preset.engine_label());
             }
 
-            theme::section(ui, "BOX64 DYNAREC");
-            if ui
-                .slider_config("BIGBLOCK", 0u8, 3u8)
-                .build(&mut state.tweaks.box64.bigblock)
-            {
-                changed = true;
-            }
-            if ui
-                .slider_config("STRONGMEM", 0u8, 3u8)
-                .build(&mut state.tweaks.box64.strongmem)
-            {
-                changed = true;
-            }
-            if ui
-                .slider_config("SAFEFLAGS", 0u8, 2u8)
-                .build(&mut state.tweaks.box64.safeflags)
-            {
-                changed = true;
-            }
-            if ui.checkbox("FASTNAN", &mut state.tweaks.box64.fastnan) {
-                changed = true;
-            }
-            if ui.checkbox("FASTROUND", &mut state.tweaks.box64.fastround) {
-                changed = true;
-            }
-            if ui.checkbox("X87DOUBLE", &mut state.tweaks.box64.x87double) {
-                changed = true;
-            }
-            if ui.checkbox("WAIT", &mut state.tweaks.box64.wait) {
-                changed = true;
-            }
-            if ui.checkbox("CALLRET", &mut state.tweaks.box64.callret) {
-                changed = true;
-            }
-            if ui.checkbox("ALIGNED_ATOMICS", &mut state.tweaks.box64.aligned_atomics) {
-                changed = true;
-            }
-            if ui
-                .slider_config("LOG", 0u8, 3u8)
-                .build(&mut state.tweaks.box64.log)
-            {
-                changed = true;
-            }
-            if ui.checkbox("NOBANNER", &mut state.tweaks.box64.nobanner) {
-                changed = true;
-            }
-            if ui.checkbox("SHOWSEGV", &mut state.tweaks.box64.showsegv) {
-                changed = true;
+            if ui.collapsing_header("Box64 DynaRec (Advanced)", imgui::TreeNodeFlags::empty()) {
+                if ui
+                    .slider_config("BIGBLOCK", 0u8, 3u8)
+                    .build(&mut state.tweaks.box64.bigblock)
+                {
+                    changed = true;
+                }
+                if ui
+                    .slider_config("STRONGMEM", 0u8, 3u8)
+                    .build(&mut state.tweaks.box64.strongmem)
+                {
+                    changed = true;
+                }
+                if ui
+                    .slider_config("SAFEFLAGS", 0u8, 2u8)
+                    .build(&mut state.tweaks.box64.safeflags)
+                {
+                    changed = true;
+                }
+                if ui.checkbox("FASTNAN", &mut state.tweaks.box64.fastnan) {
+                    changed = true;
+                }
+                if ui.checkbox("FASTROUND", &mut state.tweaks.box64.fastround) {
+                    changed = true;
+                }
+                if ui.checkbox("X87DOUBLE", &mut state.tweaks.box64.x87double) {
+                    changed = true;
+                }
+                if ui.checkbox("WAIT", &mut state.tweaks.box64.wait) {
+                    changed = true;
+                }
+                if ui.checkbox("CALLRET", &mut state.tweaks.box64.callret) {
+                    changed = true;
+                }
+                if ui.checkbox("ALIGNED_ATOMICS", &mut state.tweaks.box64.aligned_atomics) {
+                    changed = true;
+                }
+                if ui
+                    .slider_config("LOG", 0u8, 3u8)
+                    .build(&mut state.tweaks.box64.log)
+                {
+                    changed = true;
+                }
+                if ui.checkbox("NOBANNER", &mut state.tweaks.box64.nobanner) {
+                    changed = true;
+                }
+                if ui.checkbox("SHOWSEGV", &mut state.tweaks.box64.showsegv) {
+                    changed = true;
+                }
             }
 
             theme::section(ui, "WINE / PROTON");

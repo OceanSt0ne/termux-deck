@@ -94,6 +94,17 @@ impl WineRuntime {
     }
 }
 
+/// A Wine installation provided by the host prefix rather than `runners/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemWine {
+    /// Stable identifier used by the `runner` field.
+    pub name: String,
+    /// Human-readable label, e.g. `system hangover-wine`.
+    pub label: String,
+    pub wine: PathBuf,
+    pub wineserver: Option<PathBuf>,
+}
+
 /// Locate an executable on `PATH` without spawning `which`.
 pub fn which(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
@@ -112,6 +123,66 @@ pub fn which(program: &str) -> Option<PathBuf> {
 
 fn first_file(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// The `wineserver` that belongs to a system Wine binary.
+///
+/// Prefers the binary's own directory, then the well-known Termux prefix
+/// locations.
+fn existing_wineserver(prefix: &Path, wine: &Path) -> Option<PathBuf> {
+    let same_dir = wine.parent().map(|dir| dir.join("wineserver"));
+    let candidates: Vec<PathBuf> = same_dir
+        .into_iter()
+        .chain([
+            prefix.join("bin/wineserver"),
+            prefix.join("glibc/bin/wineserver"),
+            prefix.join("opt/hangover-wine/bin/wineserver"),
+        ])
+        .collect();
+    first_file(&candidates)
+}
+
+/// Discover Wine installations provided by `prefix`, in preference order.
+///
+/// Entries are only returned when the Wine binary exists, and each `name`
+/// appears once (the first match wins).
+pub fn system_wine_candidates_in(prefix: &Path) -> Vec<SystemWine> {
+    let mut entries: Vec<(&str, PathBuf)> = vec![
+        (
+            "hangover-wine",
+            prefix.join("opt/hangover-wine/bin/hangover-wine"),
+        ),
+        ("hangover-wine", prefix.join("bin/hangover-wine")),
+        ("glibc-wine", prefix.join("glibc/bin/wine")),
+        ("system-wine", prefix.join("bin/wine")),
+    ];
+    if !prefix.join("bin/wine").is_file() {
+        entries.push(("system-wine", prefix.join("bin/wine64")));
+    }
+
+    let mut candidates: Vec<SystemWine> = Vec::new();
+    for (name, wine) in entries {
+        if !wine.is_file() || candidates.iter().any(|c| c.name == name) {
+            continue;
+        }
+        let wineserver = existing_wineserver(prefix, &wine);
+        let label = match name {
+            "system-wine" => "system wine".to_string(),
+            other => format!("system {other}"),
+        };
+        candidates.push(SystemWine {
+            name: name.to_string(),
+            label,
+            wine,
+            wineserver,
+        });
+    }
+    candidates
+}
+
+/// [`system_wine_candidates_in`] for the live Termux prefix.
+pub fn system_wine_candidates() -> Vec<SystemWine> {
+    system_wine_candidates_in(&crate::paths::prefix_dir())
 }
 
 const BOX64_REQUIRED: &str =
@@ -230,6 +301,19 @@ pub fn resolve(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
             name: name.to_string(),
         })?;
         return proton_runtime(paths, &proton);
+    }
+
+    if paths.runners_dir().join(name).is_dir() {
+        return resolve_named(paths, name);
+    }
+
+    if let Some(candidate) = system_wine_candidates()
+        .into_iter()
+        .find(|candidate| candidate.name == name)
+    {
+        let mut runtime = resolve_system(paths, Some(candidate.wine), candidate.wineserver)?;
+        runtime.label = candidate.label;
+        return Ok(runtime);
     }
 
     resolve_named(paths, name)
@@ -449,6 +533,42 @@ pub fn scan_runner_info(paths: &DeckPaths) -> Vec<RunnerInfo> {
 /// Scan `runners/` for directories with a Wine binary (used by the UIs).
 pub fn scan_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<PathBuf>)> {
     scan_runner_info(paths)
+        .into_iter()
+        .map(|info| (info.name, info.kind, info.wineserver))
+        .collect()
+}
+
+/// System Wine candidates followed by every installed runner.
+///
+/// A system candidate is skipped when a `runners/<name>` directory already
+/// provides the same name.
+pub fn scan_all_runner_info(paths: &DeckPaths) -> Vec<RunnerInfo> {
+    let mut runners = Vec::new();
+    for candidate in system_wine_candidates() {
+        if paths.runners_dir().join(&candidate.name).is_dir() {
+            continue;
+        }
+        let arch = detect_binary_arch(&candidate.wine);
+        let box64 = if arch.is_some_and(BinaryArch::is_x86) {
+            find_box64(paths)
+        } else {
+            None
+        };
+        runners.push(RunnerInfo {
+            name: candidate.name,
+            kind: RunnerKind::Wine,
+            wineserver: candidate.wineserver,
+            arch,
+            box64,
+        });
+    }
+    runners.extend(scan_runner_info(paths));
+    runners
+}
+
+/// [`scan_all_runner_info`] reduced to `(name, kind, wineserver)`.
+pub fn scan_all_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<PathBuf>)> {
+    scan_all_runner_info(paths)
         .into_iter()
         .map(|info| (info.name, info.kind, info.wineserver))
         .collect()
@@ -898,5 +1018,82 @@ mod tests {
             proton_runtime(&paths, &proton).unwrap_err(),
             Error::Launch(_)
         ));
+    }
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+    }
+
+    #[test]
+    fn system_wine_candidates_discover_hangover_glibc_and_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("usr");
+        touch(&prefix.join("opt/hangover-wine/bin/hangover-wine"));
+        // A second hangover-wine in `bin/` must not replace the opt one.
+        touch(&prefix.join("bin/hangover-wine"));
+        touch(&prefix.join("glibc/bin/wine"));
+        touch(&prefix.join("bin/wine"));
+        // Ignored because `bin/wine` exists.
+        touch(&prefix.join("bin/wine64"));
+        // Fallback wineserver for the glibc binary (and the system one).
+        touch(&prefix.join("bin/wineserver"));
+
+        let candidates = system_wine_candidates_in(&prefix);
+        let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["hangover-wine", "glibc-wine", "system-wine"]);
+
+        assert_eq!(
+            candidates[0].wine,
+            prefix.join("opt/hangover-wine/bin/hangover-wine")
+        );
+        assert_eq!(candidates[0].label, "system hangover-wine");
+        assert_eq!(
+            candidates[0].wineserver.as_deref(),
+            Some(prefix.join("bin/wineserver").as_path())
+        );
+
+        assert_eq!(candidates[1].label, "system glibc-wine");
+        assert_eq!(
+            candidates[1].wineserver.as_deref(),
+            Some(prefix.join("bin/wineserver").as_path())
+        );
+
+        assert_eq!(candidates[2].label, "system wine");
+        assert_eq!(
+            candidates[2].wineserver.as_deref(),
+            Some(prefix.join("bin/wineserver").as_path())
+        );
+    }
+
+    #[test]
+    fn system_wine_candidates_prefer_wine64_only_without_wine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("usr");
+        touch(&prefix.join("bin/wine64"));
+        touch(&prefix.join("glibc/bin/wineserver"));
+
+        let candidates = system_wine_candidates_in(&prefix);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, "system-wine");
+        assert_eq!(candidates[0].wine, prefix.join("bin/wine64"));
+        // Same-directory wineserver is missing, then `bin/`, then `glibc/bin/`.
+        assert_eq!(
+            candidates[0].wineserver.as_deref(),
+            Some(prefix.join("glibc/bin/wineserver").as_path())
+        );
+    }
+
+    #[test]
+    fn scan_all_runner_info_includes_installed_runners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = fake_runner(tmp.path(), "proton-wine", false);
+        let info = scan_all_runner_info(&paths);
+        assert!(
+            info.iter().any(|runner| runner.name == "proton-wine"),
+            "installed runner missing from {info:?}"
+        );
+        let all = scan_all_runners(&paths);
+        assert!(all.iter().any(|(name, _, _)| name == "proton-wine"));
     }
 }

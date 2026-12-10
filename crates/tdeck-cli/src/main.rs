@@ -1,6 +1,7 @@
 //! The `tdeck` binary: environment-aware launcher frontend and commands.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
@@ -13,13 +14,13 @@ use tdeck_core::hub::{
     available_sources, download_url, fetch_repo_releases, fetch_source_releases, install_from_hub,
     HubKind, HubSource,
 };
-use tdeck_core::runners::{find_box64, resolve, scan_runners, which};
+use tdeck_core::runners::{find_box64, resolve, scan_all_runner_info, system_wine_candidates, which};
 use tdeck_core::session::detect;
 use tdeck_core::{
     kill_container, launch_container_desktop_with, launch_container_tool_with,
-    launch_game_with_x11_backend, set_container_defaults, set_container_runner, ContainerDefaults,
-    ContainerLaunchOptions, ContainerTool, DeckPaths, GameConfig, SessionMode, WineArch,
-    X11Backend, VERSION,
+    launch_game_with_x11_backend, run_ad_hoc_exe_with, set_container_defaults,
+    set_container_runner, test_driver_icd, ContainerDefaults, ContainerLaunchOptions, ContainerTool,
+    DeckPaths, GameConfig, SessionMode, WineArch, X11Backend, VERSION,
 };
 
 #[derive(Debug, Parser)]
@@ -93,11 +94,24 @@ enum Command {
     },
     /// List available Wine/Proton runners
     Runners,
+    /// List drivers or smoke-test one driver's Vulkan stack
+    Driver {
+        #[command(subcommand)]
+        action: DriverCommand,
+    },
     /// List, inspect and install drivers, Wine runners and DXVK builds
     Hub {
         #[command(subcommand)]
         action: HubCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum DriverCommand {
+    /// Check the ICD manifest, Vulkan library and vulkaninfo for a driver
+    Test { name: String },
+    /// Print every driver with its kind
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -152,6 +166,7 @@ impl LaunchFlags {
             dxvk: self.dxvk.clone(),
             resolution: self.resolution.clone(),
             x11_backend: self.x11_backend,
+            extra_env: BTreeMap::new(),
         }
     }
 }
@@ -186,6 +201,14 @@ enum ContainerCommand {
         name: String,
         #[arg(value_name = "TOOL", value_parser = ["winefile","winecfg","regedit","cmd"])]
         tool: String,
+        #[command(flatten)]
+        launch: LaunchFlags,
+    },
+    /// Run an ad-hoc .exe inside a container
+    Exe {
+        name: String,
+        #[arg(value_name = "EXE")]
+        exe: PathBuf,
         #[command(flatten)]
         launch: LaunchFlags,
     },
@@ -240,6 +263,9 @@ fn run() -> Result<u8> {
             ContainerCommand::Tool { name, tool, launch } => {
                 container_tool(&paths, &name, &tool, &launch)
             }
+            ContainerCommand::Exe { name, exe, launch } => {
+                container_exe(&paths, &name, &exe, &launch)
+            }
             ContainerCommand::Kill { name } => container_kill(&paths, &name),
             ContainerCommand::Create {
                 name,
@@ -249,6 +275,7 @@ fn run() -> Result<u8> {
             } => container_create(&paths, &name, &arch, runner.as_deref(), driver.as_deref()),
         },
         Some(Command::Runners) => runners_command(&paths),
+        Some(Command::Driver { action }) => driver_command(&paths, action),
         Some(Command::Hub { action }) => match action {
             HubCommand::List => hub_list(&paths),
             HubCommand::Versions { id_or_repo } => hub_versions(&paths, &id_or_repo),
@@ -306,7 +333,7 @@ fn init(paths: &DeckPaths, sample: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn import(paths: &DeckPaths, name: &str, source: &PathBuf, force: bool) -> Result<u8> {
+fn import(paths: &DeckPaths, name: &str, source: &Path, force: bool) -> Result<u8> {
     let profile = import_driver(paths, name, source, force)
         .with_context(|| format!("import driver '{name}' from {}", source.display()))?;
     println!(
@@ -404,6 +431,24 @@ fn container_tool(paths: &DeckPaths, name: &str, tool: &str, flags: &LaunchFlags
     let options = flags.options();
     let mut log = |line: &str| println!("{line}");
     let status = launch_container_tool_with(paths, name, tool, &session, &options, &mut log)?;
+    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+fn container_exe(
+    paths: &DeckPaths,
+    name: &str,
+    exe: &Path,
+    flags: &LaunchFlags,
+) -> Result<u8> {
+    let session = detect();
+    eprintln!(
+        "tdeck: session {} — container '{name}' exe {}",
+        session.mode.label(),
+        exe.display()
+    );
+    let options = flags.options();
+    let mut log = |line: &str| println!("{line}");
+    let status = run_ad_hoc_exe_with(paths, name, exe, &session, &options, &mut log)?;
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
@@ -638,6 +683,57 @@ fn hub_kind_label(kind: HubKind) -> &'static str {
     }
 }
 
+fn driver_command(paths: &DeckPaths, action: DriverCommand) -> Result<u8> {
+    match action {
+        DriverCommand::Test { name } => driver_test(paths, &name),
+        DriverCommand::List => driver_list(paths),
+    }
+}
+
+fn driver_test(paths: &DeckPaths, name: &str) -> Result<u8> {
+    let report = test_driver_icd(paths, name)?;
+    println!("driver:      {}", report.name);
+    println!(
+        "status:      {}",
+        if report.ok { "ok" } else { "fail" }
+    );
+    println!(
+        "icd:         {}",
+        if report.icd_ok { "ok" } else { "fail" }
+    );
+    println!(
+        "library:     {}",
+        if report.library_ok { "ok" } else { "fail" }
+    );
+    println!(
+        "vulkaninfo:  {}",
+        if report.vulkaninfo_ok { "ok" } else { "fail" }
+    );
+    match report.exit_code {
+        Some(code) => println!("exit code:   {code}"),
+        None => println!("exit code:   -"),
+    }
+    println!("message:     {}", report.message);
+    if !report.output.is_empty() {
+        println!("output:");
+        println!("{}", report.output);
+    }
+    Ok(if report.ok { 0 } else { 1 })
+}
+
+fn driver_list(paths: &DeckPaths) -> Result<u8> {
+    let drivers = scan_drivers(&paths.drivers_dir());
+    if drivers.is_empty() {
+        println!("no drivers in {}", paths.drivers_dir().display());
+        return Ok(0);
+    }
+    println!("{:<24} KIND", "NAME");
+    for driver in &drivers {
+        println!("{:<24} {}", driver.name, driver.kind.as_str());
+    }
+    Ok(0)
+}
+
 fn runners_command(paths: &DeckPaths) -> Result<u8> {
     for alias in ["wine", "proton"] {
         println!(
@@ -648,14 +744,14 @@ fn runners_command(paths: &DeckPaths) -> Result<u8> {
         );
     }
 
-    let runners = scan_runners(paths);
+    let runners = scan_all_runner_info(paths);
     println!("{:<24} {:<8} WINESERVER", "NAME", "KIND");
-    for (name, kind, wineserver) in &runners {
+    for info in &runners {
         println!(
             "{:<24} {:<8} {}",
-            name,
-            kind.as_str(),
-            wineserver
+            info.name,
+            info.kind.as_str(),
+            info.wineserver
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "-".to_string())
@@ -759,6 +855,31 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
     println!("games         {} ({} errors)", games.len(), errors.len());
     println!("drivers       {}", drivers.len());
     println!("containers    {}", containers.len());
+    println!("runners       {}", scan_all_runner_info(paths).len());
+    println!(
+        "{:<13} {}",
+        "vulkaninfo",
+        which("vulkaninfo")
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "not found".to_string())
+    );
+    let system_runners = system_wine_candidates();
+    println!("system runners");
+    if system_runners.is_empty() {
+        println!("  (none)");
+    }
+    for candidate in &system_runners {
+        println!(
+            "  {:<16} wine={} wineserver={}",
+            candidate.name,
+            candidate.wine.display(),
+            candidate
+                .wineserver
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+    }
     for (label, backend) in [
         ("x11 extra", X11Backend::TermuxX11Extra),
         ("x11 standard", X11Backend::TermuxX11),
@@ -1025,6 +1146,44 @@ mod tests {
 
         let cli = Cli::try_parse_from(["tdeck", "runners"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Runners)));
+    }
+
+    #[test]
+    fn parses_driver_and_container_exe_commands() {
+        let cli = Cli::try_parse_from(["tdeck", "driver", "test", "turnip"]).unwrap();
+        match cli.command {
+            Some(Command::Driver {
+                action: DriverCommand::Test { name },
+            }) => assert_eq!(name, "turnip"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "driver", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Driver {
+                action: DriverCommand::List
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "tdeck",
+            "container",
+            "exe",
+            "default",
+            "/tmp/game.exe",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Container {
+                action: ContainerCommand::Exe { name, exe, launch },
+            }) => {
+                assert_eq!(name, "default");
+                assert_eq!(exe, PathBuf::from("/tmp/game.exe"));
+                assert!(launch.options().extra_env.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

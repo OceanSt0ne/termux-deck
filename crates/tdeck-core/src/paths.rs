@@ -48,9 +48,7 @@ impl DeckPaths {
                 PathBuf::from(home).join(".local/share/termux-deck"),
             ));
         }
-        Ok(Self::new(
-            PathBuf::from(prefix_dir()).join("var/lib/termux-deck"),
-        ))
+        Ok(Self::new(prefix_dir().join("var/lib/termux-deck")))
     }
 
     pub fn root(&self) -> &Path {
