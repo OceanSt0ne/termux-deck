@@ -121,6 +121,20 @@ fn shorten_root(path: &str, home: Option<&str>) -> String {
     }
 }
 
+/// Shorten a driver path under `$HOME` the same way the header root does.
+fn shorten_driver_path(path: &str, home: Option<&str>) -> String {
+    shorten_root(path, home)
+}
+
+/// Location shown for a driver, shared by the list row and the details pane.
+fn driver_location(driver: &tdeck_core::DriverProfile, home: Option<&str>) -> String {
+    if driver.kind == tdeck_core::DriverKind::System {
+        "host Vulkan".to_string()
+    } else {
+        shorten_driver_path(&driver.path.display().to_string(), home)
+    }
+}
+
 fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
     let tabs = [
         Tab::Library,
@@ -535,15 +549,12 @@ fn draw_drivers(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    let home = std::env::var("HOME").ok();
     let items: Vec<ListItem> = app
         .drivers
         .iter()
         .map(|driver| {
-            let location = if driver.kind == tdeck_core::DriverKind::System {
-                "host Vulkan".to_string()
-            } else {
-                driver.path.display().to_string()
-            };
+            let location = driver_location(driver, home.as_deref());
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(
@@ -596,11 +607,8 @@ fn draw_driver_details(
         return;
     };
 
-    let location = if driver.kind == tdeck_core::DriverKind::System {
-        "host Vulkan".to_string()
-    } else {
-        driver.path.display().to_string()
-    };
+    let home = std::env::var("HOME").ok();
+    let location = driver_location(driver, home.as_deref());
     let mut lines = vec![
         Line::from(Span::styled(
             driver.name.clone(),
@@ -981,6 +989,7 @@ fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
             ("Enter", "versions"),
             ("v", "versions"),
             ("i", "latest"),
+            ("r", "refresh"),
             ("/", "custom"),
             ("1-5/Tab", "tabs"),
             ("q", "quit"),
@@ -1392,7 +1401,7 @@ fn draw_tweaks_editor(frame: &mut Frame, area: Rect, editor: &TweaksEditor) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_hint_count, shorten_root, truncate_start};
+    use super::{fitted_hint_count, shorten_driver_path, shorten_root, truncate_start};
 
     #[test]
     fn roots_under_home_are_shortened() {
@@ -1429,5 +1438,24 @@ mod tests {
         assert!(shortened.ends_with("/containers/default"));
         assert_eq!(truncate_start("short", 24), "short");
         assert_eq!(truncate_start("abcdef", 3), "...");
+    }
+
+    #[test]
+    fn driver_paths_under_home_are_shortened() {
+        assert_eq!(
+            shorten_driver_path(
+                "/data/data/com.termux/files/home/.local/share/termux-deck/drivers/turnip",
+                Some("/data/data/com.termux/files/home")
+            ),
+            "~/.local/share/termux-deck/drivers/turnip"
+        );
+        assert_eq!(
+            shorten_driver_path("/opt/drivers/turnip", Some("/data/data/com.termux/files/home")),
+            "/opt/drivers/turnip"
+        );
+        assert_eq!(
+            shorten_driver_path("/opt/drivers/turnip", None),
+            "/opt/drivers/turnip"
+        );
     }
 }

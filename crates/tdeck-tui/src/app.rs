@@ -971,13 +971,30 @@ impl App {
     }
 
     pub fn open_version_picker(&mut self) {
+        self.open_version_picker_with_refresh(false);
+    }
+
+    /// Re-run the selected hub source's release lookup, bypassing the cache.
+    pub fn refresh_selected_hub_versions(&mut self) {
+        self.open_version_picker_with_refresh(true);
+    }
+
+    fn open_version_picker_with_refresh(&mut self, force_refresh: bool) {
         if self.version_rx.is_some() {
             self.status = "releases are already loading".to_string();
             return;
         }
-        let Some(source) = self.selected_hub_source().cloned() else {
-            self.status = "no hub source selected".to_string();
-            return;
+        // Refreshing an open picker reloads that same source; otherwise use the
+        // highlighted hub row.
+        let source = match self.version_picker.as_ref() {
+            Some(picker) => picker.source.clone(),
+            None => match self.selected_hub_source().cloned() {
+                Some(source) => source,
+                None => {
+                    self.status = "no hub source selected".to_string();
+                    return;
+                }
+            },
         };
         let paths = self.paths.clone();
         let name = source.name.clone();
@@ -991,8 +1008,13 @@ impl App {
             error: None,
         });
         self.version_rx = Some(rx);
-        self.status = format!("fetching releases for {name}");
-        self.push_log(format!("── hub: fetching releases for '{name}' ──"));
+        if force_refresh {
+            self.status = format!("refreshing releases for {name}");
+            self.push_log(format!("── hub: refreshing releases for '{name}' ──"));
+        } else {
+            self.status = format!("fetching releases for {name}");
+            self.push_log(format!("── hub: fetching releases for '{name}' ──"));
+        }
 
         #[cfg(test)]
         let release_hook = self.release_hook.clone();
@@ -1011,7 +1033,7 @@ impl App {
                     } else {
                         let client = HubClient::new(&paths);
                         client
-                            .fetch_source_releases(&source, 15)
+                            .fetch_source_releases_cached(&source, 15, force_refresh)
                             .map_err(|err| err.to_string())
                     }
                 }
@@ -1019,7 +1041,7 @@ impl App {
                 {
                     let client = HubClient::new(&paths);
                     client
-                        .fetch_source_releases(&source, 15)
+                        .fetch_source_releases_cached(&source, 15, force_refresh)
                         .map_err(|err| err.to_string())
                 }
             };
@@ -1061,6 +1083,7 @@ impl App {
                 self.version_picker = None;
                 self.install_selected_hub_source();
             }
+            KeyCode::Char('r') => self.refresh_selected_hub_versions(),
             _ => {}
         }
     }
@@ -3158,6 +3181,49 @@ mod tests {
         assert_eq!(picker.versions, expected);
         assert_eq!(picker.selected, 0);
         assert!(app.log.iter().any(|line| line.contains("2 releases for")));
+    }
+
+    #[test]
+    fn refresh_selected_hub_versions_reloads_the_picker() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        app.release_hook = Some(std::sync::Arc::new(
+            move |_source: &HubSource, limit: usize| {
+                assert_eq!(limit, 15);
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![release("v1.0.0", None)])
+            },
+        ));
+
+        let selected_name = app.selected_hub_source().unwrap().name.clone();
+        app.select_tab(Tab::Hub);
+        app.open_version_picker();
+        wait_for_idle(&mut app);
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(app.version_picker_open());
+        assert!(!app.version_picker.as_ref().unwrap().loading);
+
+        app.refresh_selected_hub_versions();
+        assert!(app.version_picker_open());
+        assert_eq!(
+            app.version_picker.as_ref().unwrap().source.name,
+            selected_name
+        );
+
+        wait_for_idle(&mut app);
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let picker = app.version_picker.as_ref().unwrap();
+        assert!(!picker.loading);
+        assert!(picker.error.is_none());
+        assert_eq!(picker.versions.len(), 1);
+        assert_eq!(picker.source.name, selected_name);
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.contains("refreshing releases for")));
     }
 
     #[test]

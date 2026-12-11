@@ -5,15 +5,16 @@
 //! fetches it with `curl`, then reuses the discovery helpers to extract and
 //! import it. Tests never touch the network.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,9 @@ use crate::util::atomic_write;
 
 /// File name of the hub catalogue inside the data root.
 pub const HUB_FILE: &str = "hub.toml";
+
+/// How long GitHub release metadata stays cached, in memory and on disk.
+pub const HUB_RELEASE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Component categories offered by the hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +310,24 @@ impl HubClient {
         fetch_repo_releases(repo, limit)
     }
 
+    pub fn fetch_source_releases_cached(
+        &self,
+        source: &HubSource,
+        limit: usize,
+        force_refresh: bool,
+    ) -> Result<Vec<ReleaseVersion>> {
+        fetch_source_releases_cached(&self.paths, source, limit, force_refresh)
+    }
+
+    pub fn fetch_repo_releases_cached(
+        &self,
+        repo: &str,
+        limit: usize,
+        force_refresh: bool,
+    ) -> Result<Vec<ReleaseVersion>> {
+        fetch_repo_releases_cached(&self.paths, repo, limit, force_refresh)
+    }
+
     pub fn download_url(
         &self,
         url: &str,
@@ -382,7 +404,7 @@ pub fn install_from_hub_with_progress(
     })?;
 
     let profile = source_profile(repo);
-    let release = fetch_release_json_for(repo, version, log)?;
+    let release = fetch_release_json_cached(paths, repo, version, log)?;
     let tag = release_tag(&release)?;
 
     if profile == SourceProfile::Box64 {
@@ -399,7 +421,7 @@ pub fn install_from_hub_with_progress(
         None => select_source_asset(source, &release)?,
     };
     let (tag, url, asset) = selected
-        .ok_or_else(|| Error::Hub(format!("no release asset for hub source '{}'", source.name)))?;
+        .ok_or_else(|| no_binary_asset_error(&source.name, &tag, source.asset.as_deref()))?;
     log(&format!("selected {asset} ({tag})"));
     let name = versioned_component_name(&source.name, &tag);
     download_url_with_progress(
@@ -959,6 +981,9 @@ pub fn select_asset(
             Some(url) => url,
             None => continue,
         };
+        if !is_downloadable_asset(name) {
+            continue;
+        }
         let lower = name.to_ascii_lowercase();
         if let Some(filter) = &filter {
             if !lower.contains(filter.as_str()) {
@@ -975,10 +1000,13 @@ pub fn select_asset(
 
     best.map(|(_, tag, url, name)| (tag, url, name))
         .ok_or_else(|| {
-            Error::Hub(match asset_filter {
-                Some(filter) => format!("no release asset matching '{filter}'"),
-                None => "no release asset for this component".to_string(),
-            })
+            let matching = match asset_filter {
+                Some(filter) if !filter.is_empty() => format!(" matching '{filter}'"),
+                _ => String::new(),
+            };
+            Error::Hub(format!(
+                "release '{tag}' has no downloadable binary asset{matching} (only source archives); choose another tag or a direct asset/URL"
+            ))
         })
 }
 
@@ -990,14 +1018,27 @@ fn select_source_asset(
 ) -> Result<Option<(String, String, String)>> {
     let profile = source_profile(source.repo.as_deref().unwrap_or(""));
     if profile == SourceProfile::Generic {
-        let (tag, url, name) = select_asset(release_json, source.asset.as_deref(), source.kind)?;
-        return Ok(Some((tag, url, name)));
+        let tag = release_tag(release_json);
+        return match select_asset(release_json, source.asset.as_deref(), source.kind) {
+            Ok(selection) => Ok(Some(selection)),
+            Err(error) => match tag {
+                Ok(tag) => Err(no_binary_asset_error(
+                    &source.name,
+                    &tag,
+                    source.asset.as_deref(),
+                )),
+                Err(_) => Err(error),
+            },
+        };
     }
 
     let (tag, assets) = parse_release(release_json)?;
     let filter = source.asset.as_deref().map(|f| f.to_ascii_lowercase());
     let mut best: Option<(i32, String, String)> = None;
     for (name, url) in assets {
+        if !is_downloadable_asset(&name) {
+            continue;
+        }
         let lower = name.to_ascii_lowercase();
         if let Some(filter) = &filter {
             if !lower.contains(filter.as_str()) {
@@ -1018,11 +1059,23 @@ fn select_source_asset(
     match best {
         Some((_, url, name)) => Ok(Some((tag, url, name))),
         None if profile == SourceProfile::Box64 => Ok(None),
-        None => Err(Error::Hub(format!(
-            "no release asset for hub source '{}'",
-            source.name
-        ))),
+        None => Err(no_binary_asset_error(
+            &source.name,
+            &tag,
+            source.asset.as_deref(),
+        )),
     }
+}
+
+/// Error shown when a release only publishes source archives.
+fn no_binary_asset_error(source_name: &str, tag: &str, asset_filter: Option<&str>) -> Error {
+    let matching = match asset_filter {
+        Some(filter) if !filter.is_empty() => format!(" matching '{filter}'"),
+        _ => String::new(),
+    };
+    Error::Hub(format!(
+        "release '{tag}' for hub source '{source_name}' has no downloadable binary asset{matching} (only source archives); choose another tag or a direct asset/URL"
+    ))
 }
 
 /// Match an asset by exact name (case-insensitive), ignoring profile filters.
@@ -1094,6 +1147,21 @@ fn release_tarball_url(release_json: &str) -> Result<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| Error::Hub("release JSON has no tarball_url".to_string()))
+}
+
+/// GitHub's auto-generated source archives are never installable binaries.
+fn is_source_archive(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("source")
+}
+
+/// Whether an asset name points at a downloadable binary or archive rather
+/// than release metadata or a GitHub source archive.
+fn is_downloadable_asset(name: &str) -> bool {
+    if is_source_archive(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    archive_suffix(&lower).is_some() || lower.ends_with(".7z") || lower.ends_with(".so")
 }
 
 /// Score an asset for a specific source profile. `name` must be lowercase.
@@ -1278,8 +1346,8 @@ fn is_tar_archive(name: &str) -> bool {
 
 /// Parse a GitHub `/releases` array into versions with suitable assets.
 ///
-/// Releases with no suitable asset stay in the list with an empty asset list;
-/// Box64 can then fall back to building from source.
+/// Releases with no suitable downloadable asset are dropped. GitHub's
+/// auto-generated source archives never count as assets.
 fn parse_repo_releases(repo: &str, json: &str) -> Result<Vec<ReleaseVersion>> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| Error::Hub(format!("invalid GitHub releases JSON: {e}")))?;
@@ -1306,9 +1374,12 @@ fn parse_repo_releases(repo: &str, json: &str) -> Result<Vec<ReleaseVersion>> {
                 let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                if !is_downloadable_asset(name) {
+                    continue;
+                }
                 let lower = name.to_ascii_lowercase();
                 let suitable = if profile == SourceProfile::Generic {
-                    archive_suffix(name).is_some()
+                    true
                 } else {
                     profile_asset_score(profile, &lower).is_some()
                 };
@@ -1321,6 +1392,9 @@ fn parse_repo_releases(repo: &str, json: &str) -> Result<Vec<ReleaseVersion>> {
                     size: asset.get("size").and_then(|v| v.as_u64()),
                 });
             }
+        }
+        if assets.is_empty() {
+            continue;
         }
         versions.push(ReleaseVersion {
             tag: tag.to_string(),
@@ -1374,7 +1448,16 @@ pub fn fetch_source_releases(source: &HubSource, limit: usize) -> Result<Vec<Rel
             source.name
         ))
     })?;
-    let mut versions = fetch_repo_releases(repo, limit)?;
+    let versions = fetch_repo_releases(repo, limit)?;
+    Ok(apply_source_asset_filter(source, versions))
+}
+
+/// Keep only assets matching the source filter, then drop releases that no
+/// longer have a downloadable binary.
+fn apply_source_asset_filter(
+    source: &HubSource,
+    mut versions: Vec<ReleaseVersion>,
+) -> Vec<ReleaseVersion> {
     if let Some(filter) = source.asset.as_deref().filter(|f| !f.is_empty()) {
         let filter = filter.to_ascii_lowercase();
         for version in &mut versions {
@@ -1383,7 +1466,155 @@ pub fn fetch_source_releases(source: &HubSource, limit: usize) -> Result<Vec<Rel
                 .retain(|asset| asset.name.to_ascii_lowercase().contains(&filter));
         }
     }
+    versions.retain(|version| !version.assets.is_empty());
+    versions
+}
+
+type ReleaseListCache = Mutex<HashMap<String, (Instant, Vec<ReleaseVersion>)>>;
+type ReleaseJsonCache = Mutex<HashMap<String, (Instant, String)>>;
+
+static RELEASE_MEMORY: OnceLock<ReleaseListCache> = OnceLock::new();
+static RELEASE_JSON_MEMORY: OnceLock<ReleaseJsonCache> = OnceLock::new();
+
+fn release_memory() -> &'static ReleaseListCache {
+    RELEASE_MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn release_json_memory() -> &'static ReleaseJsonCache {
+    RELEASE_JSON_MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(repo: &str, limit: usize) -> String {
+    format!("{}::{limit}", repo.to_ascii_lowercase())
+}
+
+fn release_cache_dir(paths: &DeckPaths) -> PathBuf {
+    paths.cache_dir().join("hub-releases")
+}
+
+fn cache_path(paths: &DeckPaths, repo: &str, limit: usize) -> PathBuf {
+    let repo = sanitize_name(&repo.to_ascii_lowercase());
+    release_cache_dir(paths).join(format!("list-{repo}-{limit}.json"))
+}
+
+fn release_json_cache_path(paths: &DeckPaths, repo: &str, version: Option<&str>) -> PathBuf {
+    let repo = sanitize_name(&repo.to_ascii_lowercase());
+    let tag = sanitize_name(version.unwrap_or("latest"));
+    release_cache_dir(paths).join(format!("release-{repo}-{tag}.json"))
+}
+
+fn release_json_cache_key(repo: &str, version: Option<&str>) -> String {
+    format!(
+        "{}::{}",
+        repo.to_ascii_lowercase(),
+        version.unwrap_or("latest")
+    )
+}
+
+fn cache_fresh(path: &Path) -> bool {
+    let Ok(modified) = fs::metadata(path).and_then(|metadata| metadata.modified()) else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|age| age < HUB_RELEASE_CACHE_TTL)
+        .unwrap_or(false)
+}
+
+fn read_memory_release_list(key: &str) -> Option<Vec<ReleaseVersion>> {
+    let cache = release_memory();
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(key)
+        .filter(|(stored, _)| stored.elapsed() < HUB_RELEASE_CACHE_TTL)
+        .map(|(_, versions)| versions.clone())
+}
+
+fn write_memory_release_list(key: &str, versions: &[ReleaseVersion]) {
+    let cache = release_memory();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key.to_string(), (Instant::now(), versions.to_vec()));
+}
+
+fn read_memory_release_json(key: &str) -> Option<String> {
+    let cache = release_json_memory();
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(key)
+        .filter(|(stored, _)| stored.elapsed() < HUB_RELEASE_CACHE_TTL)
+        .map(|(_, text)| text.clone())
+}
+
+fn write_memory_release_json(key: &str, text: &str) {
+    let cache = release_json_memory();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key.to_string(), (Instant::now(), text.to_string()));
+}
+
+/// List GitHub releases for a repository through the memory and disk caches.
+///
+/// A cached list is returned without invoking `curl`. `force_refresh` bypasses
+/// both caches, fetches GitHub, then refreshes both.
+pub fn fetch_repo_releases_cached(
+    paths: &DeckPaths,
+    repo: &str,
+    limit: usize,
+    force_refresh: bool,
+) -> Result<Vec<ReleaseVersion>> {
+    let limit = limit.clamp(1, 30);
+    let key = cache_key(repo, limit);
+    if !force_refresh {
+        if let Some(versions) = read_memory_release_list(&key) {
+            return Ok(versions);
+        }
+        let path = cache_path(paths, repo, limit);
+        if cache_fresh(&path) {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(versions) = serde_json::from_str::<Vec<ReleaseVersion>>(&text) {
+                    write_memory_release_list(&key, &versions);
+                    return Ok(versions);
+                }
+            }
+        }
+    }
+
+    let versions = fetch_repo_releases(repo, limit)?;
+    write_memory_release_list(&key, &versions);
+    if let Ok(text) = serde_json::to_string(&versions) {
+        let _ = atomic_write(&cache_path(paths, repo, limit), text);
+    }
     Ok(versions)
+}
+
+/// Cached variant of [`fetch_source_releases`] that also drops releases left
+/// without assets after the source filter runs.
+pub fn fetch_source_releases_cached(
+    paths: &DeckPaths,
+    source: &HubSource,
+    limit: usize,
+    force_refresh: bool,
+) -> Result<Vec<ReleaseVersion>> {
+    if source.url.is_some() {
+        return Err(Error::Hub(
+            "release listing requires a GitHub repository source".to_string(),
+        ));
+    }
+    let repo = source.repo.as_deref().ok_or_else(|| {
+        Error::Hub(format!(
+            "release listing requires a GitHub repository source for '{}'",
+            source.name
+        ))
+    })?;
+    let versions = fetch_repo_releases_cached(paths, repo, limit, force_refresh)?;
+    Ok(apply_source_asset_filter(source, versions))
 }
 
 /// Minimal percent encoding for a release tag used in a URL path.
@@ -1438,6 +1669,33 @@ fn fetch_release_json_for(
     }
     String::from_utf8(output.stdout)
         .map_err(|e| Error::Hub(format!("GitHub release response is not UTF-8: {e}")))
+}
+
+/// Cached single-release fetch used by installs, so repeated installs of the
+/// same tag (including `latest`) reuse the stored JSON within the TTL.
+fn fetch_release_json_cached(
+    paths: &DeckPaths,
+    repo: &str,
+    version: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let key = release_json_cache_key(repo, version);
+    if let Some(text) = read_memory_release_json(&key) {
+        return Ok(text);
+    }
+
+    let path = release_json_cache_path(paths, repo, version);
+    if cache_fresh(&path) {
+        if let Ok(text) = fs::read_to_string(&path) {
+            write_memory_release_json(&key, &text);
+            return Ok(text);
+        }
+    }
+
+    let text = fetch_release_json_for(repo, version, log)?;
+    write_memory_release_json(&key, &text);
+    let _ = atomic_write(&path, &text);
+    Ok(text)
 }
 
 /// Minimum gap between progress callbacks (~10 per second).
@@ -2107,7 +2365,7 @@ mod tests {
         .to_string();
 
         let versions = parse_repo_releases("Kron4ek/Wine-Builds", &json).unwrap();
-        assert_eq!(versions.len(), 2);
+        assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].tag, "11.23");
         assert_eq!(
             versions[0].published_at.as_deref(),
@@ -2119,13 +2377,10 @@ mod tests {
             .assets
             .iter()
             .all(|asset| asset.name.contains("amd64")));
-        assert_eq!(versions[1].tag, "11.22");
-        assert!(versions[1].published_at.is_none());
-        assert!(versions[1].assets.is_empty());
     }
 
     #[test]
-    fn generic_repo_keeps_archive_assets_and_empty_releases() {
+    fn generic_repo_keeps_archive_assets_and_drops_empty_releases() {
         let json = serde_json::json!([
             {
                 "tag_name": "2.5.3",
@@ -2154,14 +2409,36 @@ mod tests {
         .to_string();
 
         let versions = parse_repo_releases("doitsujin/dxvk", &json).unwrap();
-        assert_eq!(versions.len(), 2);
+        assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].assets.len(), 1);
         assert_eq!(versions[0].assets[0].name, "dxvk-2.5.3.tar.gz");
-        assert!(versions[1].assets.is_empty());
     }
 
     #[test]
-    fn box64_release_without_arm_asset_is_kept_for_source_build() {
+    fn source_only_release_is_skipped() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "v1.0.0",
+                "assets": [
+                    {
+                        "name": "Source code (zip)",
+                        "browser_download_url": "https://e/source.zip"
+                    },
+                    {
+                        "name": "Source code (tar.gz)",
+                        "browser_download_url": "https://e/source.tar.gz"
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let versions = parse_repo_releases("someone/project", &json).unwrap();
+        assert!(versions.is_empty());
+    }
+
+    #[test]
+    fn box64_release_without_arm_asset_is_dropped_from_list() {
         let json = serde_json::json!([
             {
                 "tag_name": "v0.3.6",
@@ -2176,9 +2453,103 @@ mod tests {
         .to_string();
 
         let versions = parse_repo_releases("ptitSeb/box64", &json).unwrap();
+        assert!(versions.is_empty());
+    }
+
+    #[test]
+    fn generic_repo_keeps_so_and_7z_assets() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "v2",
+                "assets": [
+                    {
+                        "name": "libvulkan_freedreno.so",
+                        "browser_download_url": "https://e/libvulkan_freedreno.so"
+                    },
+                    {
+                        "name": "driver.7z",
+                        "browser_download_url": "https://e/driver.7z"
+                    },
+                    {
+                        "name": "Source code (zip)",
+                        "browser_download_url": "https://e/source.zip"
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let versions = parse_repo_releases("someone/drivers", &json).unwrap();
         assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0].tag, "v0.3.6");
-        assert!(versions[0].assets.is_empty());
+        assert_eq!(versions[0].assets.len(), 2);
+    }
+
+    #[test]
+    fn fetch_source_releases_drops_empty_after_asset_filter() {
+        let source = source("someone/project", HubKind::Runner, Some("arm64"));
+        let versions = vec![
+            ReleaseVersion {
+                tag: "v1".to_string(),
+                published_at: None,
+                assets: vec![ReleaseAsset {
+                    name: "tool-arm64.tar.gz".to_string(),
+                    url: "https://e/arm.tar.gz".to_string(),
+                    size: None,
+                }],
+            },
+            ReleaseVersion {
+                tag: "v2".to_string(),
+                published_at: None,
+                assets: vec![ReleaseAsset {
+                    name: "tool-x86_64.tar.gz".to_string(),
+                    url: "https://e/x86.tar.gz".to_string(),
+                    size: None,
+                }],
+            },
+            ReleaseVersion {
+                tag: "v3".to_string(),
+                published_at: None,
+                assets: Vec::new(),
+            },
+        ];
+
+        let filtered = apply_source_asset_filter(&source, versions);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].tag, "v1");
+    }
+
+    #[test]
+    fn release_list_cache_round_trips_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = install(tmp.path());
+        let repo = "cache-check/list-round-trip";
+        let cached = vec![ReleaseVersion {
+            tag: "v1".to_string(),
+            published_at: Some("2026-01-01T00:00:00Z".to_string()),
+            assets: vec![ReleaseAsset {
+                name: "tool-arm64.tar.gz".to_string(),
+                url: "https://e/arm.tar.gz".to_string(),
+                size: Some(42),
+            }],
+        }];
+        let path = cache_path(&paths, repo, 15);
+        atomic_write(&path, serde_json::to_string(&cached).unwrap()).unwrap();
+
+        let fetched = fetch_repo_releases_cached(&paths, repo, 15, false).unwrap();
+        assert_eq!(fetched, cached);
+    }
+
+    #[test]
+    fn release_json_cache_round_trips_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = install(tmp.path());
+        let repo = "cache-check/json-round-trip";
+        let raw = r#"{"tag_name":"v9.9","assets":[]}"#;
+        let path = release_json_cache_path(&paths, repo, Some("v9.9"));
+        atomic_write(&path, raw).unwrap();
+
+        let fetched = fetch_release_json_cached(&paths, repo, Some("v9.9"), &mut |_| {}).unwrap();
+        assert_eq!(fetched, raw);
     }
 
     #[test]

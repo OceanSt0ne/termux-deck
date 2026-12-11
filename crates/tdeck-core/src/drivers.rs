@@ -55,7 +55,8 @@ impl PreparedDriver {
         env.insert("LIBGL_DRIVERS_PATH".into(), join_library_path(&libgl));
 
         let gbm = self.lib_dir.join("gbm");
-        let mut ld = vec![lib];
+        let driver_dirs = driver_library_dirs(&self.profile, &self.icd_path);
+        let mut ld: Vec<&Path> = driver_dirs.iter().map(|dir| dir.as_path()).collect();
         if gbm.is_dir() {
             ld.push(gbm.as_path());
         }
@@ -290,6 +291,91 @@ pub fn import_driver(
     }
     generate_icd(&profile)?;
     Ok(profile)
+}
+
+/// Does `dir` contain at least one file whose name looks like a shared library?
+fn contains_shared_library(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let is_dir = entry.file_type().is_ok_and(|file_type| file_type.is_dir());
+        !is_dir
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains(".so")
+    })
+}
+
+/// Collect every subdirectory of `root` that holds a shared library.
+///
+/// The walk is bounded to `depth` levels, skips symlinks and visits entries in
+/// sorted order so the resulting search path is deterministic.
+fn collect_so_dirs(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for child in children {
+        if contains_shared_library(&child) {
+            out.push(child.clone());
+        }
+        collect_so_dirs(&child, depth - 1, out);
+    }
+}
+
+/// Directories that must be on `LD_LIBRARY_PATH` for a driver, in order:
+/// driver root, `lib`, `lib64`, the manifest library's parent, then every
+/// subdirectory under the driver root that contains a `.so` file.
+pub fn driver_library_dirs(profile: &DriverProfile, icd_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if profile.kind == DriverKind::System || profile.path.as_os_str().is_empty() {
+        return dirs;
+    }
+
+    let root = profile.path.as_path();
+    // The declared root and library directory are always on the path, even if
+    // the driver has not been materialised on disk yet.
+    for declared in [root, profile.lib_dir.as_path()] {
+        if declared.as_os_str().is_empty() {
+            continue;
+        }
+        if !dirs.iter().any(|existing| existing.as_path() == declared) {
+            dirs.push(declared.to_path_buf());
+        }
+    }
+
+    let mut conditional = vec![root.join("lib64")];
+    if let Some(parent) =
+        manifest_library(icd_path).and_then(|library| library.parent().map(Path::to_path_buf))
+    {
+        conditional.push(parent);
+    }
+    for candidate in conditional {
+        if candidate.is_dir() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+
+    let mut scanned = Vec::new();
+    collect_so_dirs(root, 3, &mut scanned);
+    for dir in scanned {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+
+    dirs
 }
 
 /// Environment for a driver, with `$PREFIX/lib` as a fallback search path.
@@ -711,11 +797,78 @@ mod tests {
         let dri = profile.lib_dir.join("dri").to_string_lossy().to_string();
         let gbm = profile.lib_dir.join("gbm").to_string_lossy().to_string();
         assert_eq!(env["LIBGL_DRIVERS_PATH"], format!("{lib}:{dri}"));
+        let root = profile.path.to_string_lossy().to_string();
         let ld = env["LD_LIBRARY_PATH"].split(':').collect::<Vec<_>>();
-        assert_eq!(ld[0], lib.as_str());
-        assert_eq!(ld[1], gbm.as_str());
-        assert_eq!(ld[2], dri.as_str());
-        assert!(ld.contains(&"/prefix/lib"));
+        assert_eq!(ld[0], root.as_str());
+        assert_eq!(ld[1], lib.as_str());
+        assert_eq!(ld[2], gbm.as_str());
+        assert_eq!(ld[3], dri.as_str());
+        let prefix_position = ld.iter().position(|entry| *entry == "/prefix/lib").unwrap();
+        assert!(prefix_position > 3);
+    }
+
+    #[test]
+    fn driver_environment_includes_every_bundled_library_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip", "libvulkan_freedreno.so");
+        fs::write(profile.lib_dir.join("libdrm.so.2"), b"ELF").unwrap();
+        fs::create_dir_all(profile.path.join("lib64")).unwrap();
+        fs::write(profile.path.join("lib64/libextra.so"), b"ELF").unwrap();
+        fs::write(profile.path.join("bundled.so"), b"ELF").unwrap();
+
+        let env = driver_environment(&profile, Path::new("/prefix"));
+        let ld: Vec<String> = env["LD_LIBRARY_PATH"]
+            .split(':')
+            .map(str::to_string)
+            .collect();
+        let root = profile.path.to_string_lossy().to_string();
+        let lib = profile.lib_dir.to_string_lossy().to_string();
+        let lib64 = profile.path.join("lib64").to_string_lossy().to_string();
+
+        assert!(ld.iter().any(|entry| entry == &root), "{ld:?}");
+        assert!(ld.iter().any(|entry| entry == &lib), "{ld:?}");
+        assert!(ld.iter().any(|entry| entry == &lib64), "{ld:?}");
+        assert!(
+            ld.iter().any(|entry| entry.as_str() == "/prefix/lib"),
+            "{ld:?}"
+        );
+
+        let prefix_position = ld
+            .iter()
+            .position(|entry| entry.as_str() == "/prefix/lib")
+            .unwrap();
+        for driver_dir in [&root, &lib, &lib64] {
+            let position = ld.iter().position(|entry| entry == driver_dir).unwrap();
+            assert!(
+                position < prefix_position,
+                "{driver_dir} must precede /prefix/lib in {ld:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn driver_test_vulkaninfo_sees_bundled_driver_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let profile = fake_driver(tmp.path(), "driver-name", "libvulkan_freedreno.so");
+        fs::write(profile.lib_dir.join("libdrm.so.2"), b"ELF").unwrap();
+        let script = fake_vulkaninfo(
+            tmp.path(),
+            "vulkaninfo-env",
+            "printf '%s\\n' \"$LD_LIBRARY_PATH\"",
+        );
+
+        let report =
+            test_driver_icd_with(&paths, "driver-name", &|_| Some(script.clone())).unwrap();
+        let lib = profile.lib_dir.to_string_lossy().to_string();
+        assert!(report.ok, "{report:?}");
+        assert!(report.output.contains(&lib), "{report:?}");
+        // The directory holding `libdrm.so.2` must be ahead of the prefix lib.
+        let ld: Vec<&str> = report.output.split(':').collect();
+        let lib_position = ld.iter().position(|entry| *entry == lib).unwrap();
+        if let Some(prefix_position) = ld.iter().position(|entry| entry.ends_with("/usr/lib")) {
+            assert!(lib_position < prefix_position, "{report:?}");
+        }
     }
 
     #[test]

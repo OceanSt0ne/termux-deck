@@ -277,6 +277,13 @@ In the TUI, open tab `[4] Remote Hub` and press `v` or `Enter` on the highlighte
 source to open the version picker; `Up`/`Down` (`j`/`k`) selects a tag, `Enter`
 installs it and `Esc` closes the picker. `i` still installs the latest release,
 and `/` opens the custom-source form; `m` still jumps there from the Library.
+
+Release lists are cached per source for 10 minutes. Press `r` on `[4] Remote Hub`
+(or inside the release picker) to force a GitHub refresh; normal opening and
+installing reuse the cache. Releases with no downloadable binary assets are
+omitted, and pinning such an upstream tag returns an actionable "no downloadable
+binary asset" error.
+
 From a shell, `tdeck hub list` prints the catalogue,
 `tdeck hub versions <id_or_repo>` prints releases, and
 `tdeck hub install <id_or_repo> [--kind driver|runner|dxvk] [--version <tag>] [--asset <name>]`
@@ -530,7 +537,7 @@ Terminal keys:
 | `y` / `Y` | next / previous runner (Library and Containers) |
 | `d` / `D`, `x` / `X` | next / previous driver or DXVK (Library and Containers) |
 | `c` / `C` | next / previous container (Library) |
-| `r` | open the ad-hoc `.exe` modal with a path field (Containers) |
+| `r` | open the ad-hoc `.exe` modal with a path field (Containers); force-refresh the selected Hub source's release list (Remote Hub and release picker) |
 | `m` | open Remote Hub from the Library |
 | `/` | open the custom-source form (Remote Hub) |
 | `f` / `w` / `g` / `c` / `k` / `K` | File Manager / WineCfg / Regedit / Command Prompt / kill prefix / kill all Wine (Containers) |
@@ -692,6 +699,11 @@ ICD/library/vulkaninfo booleans, exit code, message and output. The virtual
 area, and `v` (or `Enter`) on `[3] Drivers` in the TUI. If `vulkaninfo` is
 absent it reports that with the hint `pkg install vulkan-tools`; the command
 exits `0` on success and `1` on failure.
+
+Launch plans and the ICD smoke test put the driver root, `lib`, `lib64`, the ICD
+library's parent and every driver subdirectory containing a `.so` ahead of
+`$PREFIX/lib` in `LD_LIBRARY_PATH`, so bundled dependencies such as `libdrm.so.2`
+resolve before the system prefix.
 
 ## Runners
 

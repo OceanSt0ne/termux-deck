@@ -161,6 +161,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('/') if hub => app.open_modal(FormKind::Hub),
         KeyCode::Char('v') if hub => app.open_version_picker(),
         KeyCode::Char('i') if hub => app.install_selected_hub_source(),
+        KeyCode::Char('r') if hub => app.refresh_selected_hub_versions(),
         KeyCode::Char('n') if library || containers => app.open_modal(FormKind::NewContainer),
         KeyCode::Char('d') if library => app.cycle_driver(true),
         KeyCode::Char('D') if library => app.cycle_driver(false),

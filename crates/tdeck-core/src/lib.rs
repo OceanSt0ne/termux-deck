@@ -44,9 +44,10 @@ pub use drivers::{test_driver_icd, DriverTestReport, VULKANINFO_TIMEOUT};
 pub use error::{Error, Result};
 pub use hub::{
     available_sources, builtin_sources, download_url_with_progress, fetch_repo_releases,
-    fetch_source_releases, install_from_hub, install_from_hub_with_progress, load_hub, save_hub,
+    fetch_repo_releases_cached, fetch_source_releases, fetch_source_releases_cached,
+    install_from_hub, install_from_hub_with_progress, load_hub, save_hub,
     DownloadProgress, HubConfig, HubKind, HubSource, InstalledComponent, ReleaseAsset,
-    ReleaseVersion,
+    ReleaseVersion, HUB_RELEASE_CACHE_TTL,
 };
 pub use launch::{launch_game, launch_game_with_x11_backend, LaunchPlan};
 pub use models::{
