@@ -673,7 +673,10 @@ fn draw_driver_details(
         for wine in system.iter().take(4) {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {} → ", wine.label), Style::default().fg(DIM)),
-                Span::raw(wine.wine.display().to_string()),
+                Span::raw(shorten_root(
+                    &wine.wine.display().to_string(),
+                    home.as_deref(),
+                )),
             ]));
         }
     }
@@ -1456,6 +1459,17 @@ mod tests {
         assert_eq!(
             shorten_driver_path("/opt/drivers/turnip", None),
             "/opt/drivers/turnip"
+        );
+    }
+
+    #[test]
+    fn system_runner_paths_under_home_are_shortened() {
+        assert_eq!(
+            shorten_root(
+                "/data/data/com.termux/files/home/.local/share/termux-deck/runners/system-wine/bin/wine",
+                Some("/data/data/com.termux/files/home")
+            ),
+            "~/.local/share/termux-deck/runners/system-wine/bin/wine"
         );
     }
 }

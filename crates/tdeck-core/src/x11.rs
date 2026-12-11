@@ -8,6 +8,7 @@
 //! termux-x11 through [`X11Session::ensure_terminal_with`] and keeps its guard
 //! alive for the whole launch.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
@@ -25,6 +26,9 @@ use crate::session::{
 
 /// How long to wait for a freshly spawned X11 server socket.
 pub const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Upper bound for an Android `am start` / `cmd package` call.
+const ANDROID_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Android activity that shows the X11 canvas.
 pub const X11_ACTIVITY: &str = "com.termux.x11/com.termux.x11.MainActivity";
@@ -236,6 +240,11 @@ impl X11Session {
 
         let socket = x11_socket_path(runtime_dir, display)
             .ok_or_else(|| Error::Launch(format!("invalid X11 display '{display}'")))?;
+        // A killed server can leave its socket file behind. Remove it so the
+        // fresh client is not blocked by a path nobody is listening on.
+        if remove_stale_socket(&socket) {
+            log(&format!("removing stale X11 socket {}", socket.display()));
+        }
         let (resolved, binary) = resolve_binary(backend)?;
         let command = resolved.command().unwrap_or("termux-x11");
         // The activity must be in front before the server draws its first
@@ -502,6 +511,17 @@ fn wait_for_x11_display(runtime_dir: &Path, display: &str, timeout: Duration) ->
     x11_display_alive(runtime_dir, display)
 }
 
+/// Remove a socket file that exists but has no listener behind it.
+///
+/// Returns `true` when a stale socket was removed. A live socket (or a missing
+/// one) is left untouched so an adopted server is never disturbed.
+fn remove_stale_socket(path: &Path) -> bool {
+    if !path.exists() || socket_is_alive(path) {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
 /// Bring the Termux:X11 activity to the foreground. Best effort: a desktop
 /// session has no Android `am`, and that is fine.
 pub fn focus_android_activity(log: &mut dyn FnMut(&str)) {
@@ -533,23 +553,102 @@ fn focus_android_activity_for(backend: X11Backend, log: &mut dyn FnMut(&str)) {
 }
 
 fn start_android_activity(am: &Path, component: &str, log: &mut dyn FnMut(&str)) -> bool {
-    match Command::new(am)
+    let mut child = match Command::new(am)
         .args(["start", "-n", component])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
     {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
-            log(&format!("am start returned {status}"));
-            false
-        }
+        Ok(child) => child,
         Err(err) => {
             log(&format!("am start failed: {err}"));
-            false
+            return false;
+        }
+    };
+
+    // `am` can block indefinitely when the Android package is missing or the
+    // activity manager is wedged. Bound the wait so a launch cannot hang.
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return true,
+            Ok(Some(status)) => {
+                log(&format!("am start returned {status}"));
+                return false;
+            }
+            Ok(None) => {
+                if start.elapsed() >= ANDROID_COMMAND_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log(&format!(
+                        "am start timed out after {}s",
+                        ANDROID_COMMAND_TIMEOUT.as_secs()
+                    ));
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                log(&format!("am start failed: {err}"));
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
         }
     }
+}
+
+/// Run `command` bounded by `timeout`, returning its output only when it exits
+/// in time.
+///
+/// stdout/stderr are piped and read after the child has exited. The Android
+/// helper commands produce tiny output, so a full pipe cannot stall them before
+/// the poll observes the exit; a timeout kills the child instead.
+fn command_output_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_end(&mut stdout);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_end(&mut stderr);
+    }
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Exact `package/Activity` component for `termux-x11-extra`, when Android can
@@ -569,13 +668,9 @@ fn resolve_extra_activity(prefix: &Path) -> Option<String> {
     if !cmd.is_file() {
         return None;
     }
-    let output = Command::new(cmd)
-        .args(["package", "resolve-activity", "--brief", X11_EXTRA_PACKAGE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut command = Command::new(cmd);
+    command.args(["package", "resolve-activity", "--brief", X11_EXTRA_PACKAGE]);
+    let output = command_output_with_timeout(command, ANDROID_COMMAND_TIMEOUT)?;
     if !output.status.success() {
         return None;
     }
@@ -596,13 +691,9 @@ fn extra_package_installed(prefix: &Path) -> bool {
     if !pm.is_file() {
         return false;
     }
-    let output = Command::new(pm)
-        .args(["list", "packages", X11_EXTRA_PACKAGE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
+    let mut command = Command::new(pm);
+    command.args(["list", "packages", X11_EXTRA_PACKAGE]);
+    let Some(output) = command_output_with_timeout(command, ANDROID_COMMAND_TIMEOUT) else {
         return false;
     };
     if !output.status.success() {
@@ -699,5 +790,55 @@ mod tests {
         let guard = X11Session::ensure_wayland(&session, &mut |_| {}).unwrap();
         assert_eq!(guard.display(), ":3");
         assert!(!guard.owned());
+    }
+
+    #[test]
+    fn stale_socket_file_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join(".X11-unix/X7");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        drop(listener);
+        assert!(!socket_is_alive(&socket));
+        assert!(remove_stale_socket(&socket));
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn live_socket_is_never_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join(".X11-unix/X8");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _listener = UnixListener::bind(&socket).unwrap();
+        assert!(socket_is_alive(&socket));
+        assert!(!remove_stale_socket(&socket));
+        assert!(socket.exists());
+    }
+
+    #[test]
+    fn command_output_is_bounded_by_timeout() {
+        let sh = Path::new("/system/bin/sh");
+        if !sh.is_file() {
+            return;
+        }
+        let mut command = Command::new(sh);
+        command.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let output = command_output_with_timeout(command, Duration::from_millis(200));
+        assert!(output.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn command_output_returns_small_output() {
+        let sh = Path::new("/system/bin/sh");
+        if !sh.is_file() {
+            return;
+        }
+        let mut command = Command::new(sh);
+        command.args(["-c", "printf hello"]);
+        let output = command_output_with_timeout(command, ANDROID_COMMAND_TIMEOUT).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hello");
     }
 }

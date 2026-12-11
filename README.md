@@ -280,9 +280,10 @@ and `/` opens the custom-source form; `m` still jumps there from the Library.
 
 Release lists are cached per source for 10 minutes. Press `r` on `[4] Remote Hub`
 (or inside the release picker) to force a GitHub refresh; normal opening and
-installing reuse the cache. Releases with no downloadable binary assets are
-omitted, and pinning such an upstream tag returns an actionable "no downloadable
-binary asset" error.
+installing reuse the cache. `tdeck hub versions` uses the same cache; only the
+TUI `r` binding forces a GitHub refresh. Releases with no downloadable binary
+assets are omitted, and pinning such an upstream tag returns an actionable "no
+downloadable binary asset" error.
 
 From a shell, `tdeck hub list` prints the catalogue,
 `tdeck hub versions <id_or_repo>` prints releases, and
@@ -494,11 +495,11 @@ WINEDEBUG = "-all"
 | `tdeck --root DIR` | use an explicit data root for this run |
 | `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | launch one profile and forward its output |
 | `tdeck init [--sample]` | create the layout, `default` container and optional example |
-| `tdeck import-driver <name> <dir> [--force]` | copy a driver and generate `icd.json` |
+| `tdeck import-driver <name> <dir> [--force]` | copy a driver, preserve its `lib/` and `lib64/` directories, and generate `icd.json` |
 | `tdeck driver list` | print every driver, including the virtual `system` driver |
 | `tdeck driver test <name>` | validate that driver's `icd.json`, resolve its `library_path`, then run `vulkaninfo --summary` with its Vulkan environment; exit `0` on success, `1` on failure |
 | `tdeck list` | print every profile with container, driver, DXVK and resolution |
-| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), a `system runners` section with candidate names and paths, a `vulkaninfo` line, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, and `/dev/shm` |
+| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), a `system runners` section with candidate names and paths, a `vulkaninfo` line, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, a `shmem` line and `/dev/shm` |
 | `tdeck hub list` | print the built-in and `hub.toml` sources with id, kind and repository |
 | `tdeck hub versions <id_or_repo>` | print up to 15 release tags, dates and suitable assets; source-build releases are marked `(source build)` |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | download and install one Remote Hub source; latest by default, or pin a release tag or exact asset |
@@ -545,7 +546,7 @@ Terminal keys:
 | `Delete` / `Backspace` (Containers) | delete the selected container; prompts `delete '<name>'? y = yes, n/Esc = cancel`, `y` deletes and re-homes games to `default`, `n`/`Esc` cancels |
 | `n` | new container |
 | `t` | Tweaks for the selected game (Library) or container defaults (Containers) |
-| `q` / `Esc` | quit; `Esc` closes modals and pickers first |
+| `q` / `Esc` | quit; in the release picker `q` closes the picker and quits; `Esc` closes modals and pickers first |
 
 The header shortens the data root with `~`, for example
 `root ~/.local/share/termux-deck`. On `[3] Drivers`, `Up` / `Down` selects a
@@ -621,7 +622,10 @@ An ad-hoc `.exe` is checked before any X11 startup, so a missing file fails in
 tens of milliseconds with `launch error: executable not found: <path>`.
 Container tools (File Manager, WineCfg, Regedit and Command Prompt) always open
 as normal windows, never inside a virtual desktop. A fresh prefix runs
-`wineboot -u` once before the real launch. After the main process exits
+`wineboot -u` once before the real launch. The `wineboot` step is bounded by a
+60-second timeout, so a prefix that never finishes provisioning cannot hang the
+launcher. A stale `$PREFIX/tmp/.X11-unix/X<N>` socket is removed before a
+Termux:X11 client is started. After the main process exits
 TermuxDeck waits up to 60 seconds for `wineserver -w`, then runs `wineserver -k`.
 Kill operations read the container's `.tdeck-last-runner` first, then its
 `default_runner`, then `wine`, and run that runner's own `wineserver -k`
@@ -670,7 +674,8 @@ tdeck import-driver turnip-25 ~/Downloads/turnip
 ```
 
 The source may be the driver root (containing `lib/`) or the library directory
-itself. TermuxDeck copies the whole tree to `drivers/turnip-25/lib`, including
+itself. A source `lib64/` directory is preserved next to `lib/`. TermuxDeck
+copies the whole tree to `drivers/turnip-25/lib`, including
 `meta.json` and every helper `.so`, detects the Vulkan library (Turnip /
 Freedreno first, then Adreno / Purple) and writes an absolute-path
 `drivers/turnip-25/icd.json`:
@@ -771,7 +776,8 @@ Prefix` and `tdeck container kill <name>` read it first, then the container's
 whatever Wine processes remain in the prefix or on the host. They never need a
 system `wineserver` from `PATH`, so the old
 `No such file or directory (os error 2)` failure is gone. A game launch records
-its runner too.
+its runner too. A command-line prefix sweep also catches Wine children whose
+`WINEPREFIX` is not readable.
 
 ## DXVK and VKD3D
 

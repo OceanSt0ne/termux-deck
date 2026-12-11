@@ -255,11 +255,17 @@ fn is_wine_binary(arg: &str) -> bool {
 /// Build the full `wineboot -u` command for a plan.
 ///
 /// A Box64/FEX wrapper stays in front (`wrapper wine wineboot -u`); a direct
-/// Wine program yields `wine wineboot -u`.
+/// Wine program yields `wine wineboot -u`. Any other launcher keeps its own
+/// arguments, which are its command rather than a game executable.
 fn wineboot_arguments(plan: &LaunchPlan) -> Vec<String> {
     let mut parts = vec![plan.program.to_string_lossy().to_string()];
     if is_wrapper(&plan.program) && plan.args.first().is_some_and(|arg| is_wine_binary(arg)) {
         parts.push(plan.args[0].clone());
+    } else if !is_wrapper(&plan.program) {
+        let program_name = plan.program.to_string_lossy();
+        if !is_wine_binary(program_name.as_ref()) {
+            parts.extend(plan.args.iter().cloned());
+        }
     }
     parts.push("wineboot".to_string());
     parts.push("-u".to_string());
@@ -283,11 +289,27 @@ fn wineboot_environment(plan: &LaunchPlan) -> BTreeMap<String, String> {
     env
 }
 
+/// How long [`initialize_prefix`] waits for `wineboot -u` before continuing.
+pub const WINEBOOT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Initialize a fresh Wine prefix with `wineboot -u` before the real launch.
 ///
 /// Runs once when `system.reg` is missing. Best effort: failures are logged and
-/// the normal launch proceeds.
+/// the normal launch proceeds. Bounded by [`WINEBOOT_TIMEOUT`] so a fresh prefix
+/// that never finishes provisioning cannot hang the launch.
 pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
+    initialize_prefix_with_timeout(plan, log, WINEBOOT_TIMEOUT);
+}
+
+/// [`initialize_prefix`] with an explicit wineboot timeout.
+///
+/// The `wineboot -u` child is polled instead of waited on, so the launcher can
+/// kill it and continue to the real process when the prefix never settles.
+pub fn initialize_prefix_with_timeout(
+    plan: &LaunchPlan,
+    log: &mut dyn FnMut(&str),
+    timeout: Duration,
+) {
     let Some(prefix) = plan.env.get("WINEPREFIX") else {
         return;
     };
@@ -299,7 +321,7 @@ pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
     let env = wineboot_environment(plan);
     let mut parts = wineboot_arguments(plan);
     let program = parts.remove(0);
-    let status = Command::new(&program)
+    let mut child = match Command::new(&program)
         .args(&parts)
         .current_dir(&plan.cwd)
         .env_clear()
@@ -307,10 +329,38 @@ pub fn initialize_prefix(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    match status {
-        Ok(status) => log(&format!("wineboot -u exited with {status}")),
-        Err(err) => log(&format!("wineboot -u failed: {err}")),
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            log(&format!("wineboot -u failed: {err}"));
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                log(&format!("wineboot -u exited with {status}"));
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log(&format!("wineboot -u failed: {err}"));
+                return;
+            }
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            log(&format!(
+                "wineboot -u timed out after {}s; continuing",
+                timeout.as_secs()
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1270,5 +1320,54 @@ mod tests {
         let mut lines = Vec::new();
         initialize_prefix(&plan, &mut |line| lines.push(line.to_string()));
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn initialize_prefix_times_out_instead_of_hanging() {
+        assert_eq!(WINEBOOT_TIMEOUT.as_secs(), 60);
+        let shell = Path::new("/system/bin/sh");
+        if !shell.is_file() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "WINEPREFIX".to_string(),
+            tmp.path()
+                .join("prefix")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let plan = LaunchPlan {
+            program: shell.to_path_buf(),
+            args: vec!["-c".to_string(), "sleep 5".to_string()],
+            env,
+            cwd: tmp.path().to_path_buf(),
+            mode: SessionMode::X11,
+            display: Some(":0".to_string()),
+            virtual_desktop: false,
+            wineserver: None,
+            wineserver_wrapper: None,
+        };
+
+        let mut lines = Vec::new();
+        let start = Instant::now();
+        initialize_prefix_with_timeout(
+            &plan,
+            &mut |line| lines.push(line.to_string()),
+            Duration::from_millis(200),
+        );
+        let elapsed = start.elapsed();
+        println!("initialize_prefix_with_timeout returned after {elapsed:?}");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wineboot blocked the launch for {elapsed:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("timed out")),
+            "missing timeout log: {lines:?}"
+        );
     }
 }

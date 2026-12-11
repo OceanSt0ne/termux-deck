@@ -317,7 +317,9 @@ url = "https://example.com/wine-build.tar.zst"
 
 Списки релизов кешируются для каждого источника на 10 минут. Клавиша `r` на
 `[4] Remote Hub` (или внутри выбора версии) принудительно обновляет список с
-GitHub; обычное открытие и установка используют кеш. Релизы без скачиваемых
+GitHub; обычное открытие и установка используют кеш. `tdeck hub versions`
+использует тот же кеш; принудительно обновляет список только `r` в TUI.
+Релизы без скачиваемых
 бинарных ассетов не показываются, а установка такого тега возвращает понятную
 ошибку «no downloadable binary asset».
 
@@ -533,7 +535,7 @@ WINEDEBUG = "-all"
 | `tdeck --root DIR` | явный корень данных для этого запуска |
 | `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | запускает один профиль и передаёт его вывод |
 | `tdeck init [--sample]` | создаёт раскладку, контейнер `default` и пример |
-| `tdeck import-driver <name> <dir> [--force]` | копирует драйвер и генерирует `icd.json` |
+| `tdeck import-driver <name> <dir> [--force]` | копирует драйвер, сохраняет его каталоги `lib/` и `lib64/` и генерирует `icd.json` |
 | `tdeck driver list` | печатает известные драйверы, включая виртуальный `system` |
 | `tdeck driver test <name>` | смоук-тест Vulkan ICD: проверяет `icd.json`, файл библиотеки и `vulkaninfo`; код `0` при успехе, `1` при ошибке |
 | `tdeck list` | печатает профили с контейнером, драйвером, DXVK и разрешением |
@@ -547,7 +549,7 @@ WINEDEBUG = "-all"
 | `tdeck hub list` | печатает все источники Remote Hub |
 | `tdeck hub versions <id_or_repo>` | печатает до 15 тегов релизов, дату публикации, подходящие ассеты и `(source build)`, если подходящего бинарника нет |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | скачивает и устанавливает источник; без флагов берёт последний релиз, `--version` закрепляет тег, `--asset` выбирает точное имя ассета, а `--kind` нужен для прямого URL и источника вне каталога |
-| `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, раздел `system runners` с именами и путями кандидатов, оба X11-клиента, пути инструментов (включая установленный из Hub `runners/box64*/bin/box64`), статус `x11-repo`/`tur-repo`, строки `hint` и `no-pkg`, когда Wine или Box64 нет, строку `vulkaninfo` и `/dev/shm` |
+| `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, раздел `system runners` с именами и путями кандидатов, оба X11-клиента, пути инструментов (включая установленный из Hub `runners/box64*/bin/box64`), статус `x11-repo`/`tur-repo`, строки `hint` и `no-pkg`, когда Wine или Box64 нет, строку `vulkaninfo`, строку `shmem` и `/dev/shm` |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
 `--root` глобальный и работает с любой подкомандой. `--tui` и `--gui`
@@ -595,7 +597,7 @@ TUI доступен всегда. В живой сессии Wayland или X11
 | `Delete` / `Backspace` (Library) | удалить выбранную игру; запрос `delete game '<title>'? y = yes, n/Esc = cancel`, `y` удаляет TOML игры |
 | `Delete` / `Backspace` (Containers) | удалить выбранный контейнер; запрос `delete '<name>'? y = yes, n/Esc = cancel`, `y` удаляет и переводит игры в `default`, `n`/`Esc` отменяет |
 | `/` | форма своего источника (Remote Hub) |
-| `q` / `Esc` | выход; `Esc` также закрывает формы и пикеры |
+| `q` / `Esc` | выход; в выборе версии `q` закрывает выбор и завершает работу; `Esc` закрывает формы и пикеры |
 
 В модальном окне `Esc` закрывает его, `Tab`, `Shift+Tab`, `Up` и `Down`
 переводят фокус между полями, `Enter` отправляет форму, а `Backspace` и обычный
@@ -669,7 +671,10 @@ size`, нормализация `max(w,h)xmin(w,h)`, фоллбэк `1600x720`. 
 `launch error: executable not found: <path>`. Утилиты контейнера (File Manager,
 WineCfg, Regedit и Command Prompt) всегда открываются обычными окнами, никогда
 внутри виртуального рабочего стола. Для нового префикса один раз выполняется
-`wineboot -u`. После выхода основного процесса TermuxDeck ждёт `wineserver -w`
+`wineboot -u`. Шаг `wineboot` ограничен таймаутом 60 секунд, поэтому префикс,
+который не завершает инициализацию, не вешает лаунчер. Устаревший сокет
+`$PREFIX/tmp/.X11-unix/X<N>` удаляется перед запуском клиента Termux:X11.
+После выхода основного процесса TermuxDeck ждёт `wineserver -w`
 до 60 секунд, затем выполняет `wineserver -k`.
 
 Фоновые задачи GUI и TUI защищены `tdeck_core::TaskLock`: воркер держит guard
@@ -714,6 +719,7 @@ tdeck import-driver turnip-25 ~/Downloads/turnip
 ```
 
 Источником может быть корень драйвера (с `lib/`) или сам каталог библиотек.
+Каталог `lib64/` источника сохраняется рядом с `lib/`.
 TermuxDeck копирует всё дерево в `drivers/turnip-25/lib`, включая `meta.json`
 и вспомогательные `.so`, находит Vulkan-библиотеку (сначала Turnip /
 Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json` с
@@ -811,9 +817,10 @@ TermuxDeck читает ELF-заголовки `wine` и `wineserver` и смо�
 `.tdeck-last-runner` контейнера первым, затем `default_runner`, затем `wine`, и
 запускают `wineserver -k` именно этого раннера — под `box64`, если раннер
 x86_64, — а затем добивают через SIGKILL остатки процессов Wine в префиксе и на
-хосте. Запуск игры и ad-hoc `.exe` тоже записывают свой раннер в
-`.tdeck-last-runner`. Системный `wineserver` из `PATH` для этого не нужен, поэтому
-ошибка `No such file or directory (os error 2)` больше не появляется.
+хосте. Дополнительный проход по командной строке ловит дочерние процессы Wine,
+у которых `WINEPREFIX` не читается. Запуск игры и ad-hoc `.exe` тоже записывают
+свой раннер в `.tdeck-last-runner`. Системный `wineserver` из `PATH` для этого
+не нужен, поэтому ошибка `No such file or directory (os error 2)` больше не появляется.
 
 ## DXVK и VKD3D
 

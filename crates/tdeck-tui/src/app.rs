@@ -1072,6 +1072,10 @@ impl App {
     /// Route one key press while the release picker is open.
     pub fn handle_version_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('q') => {
+                self.version_picker = None;
+                self.should_quit = true;
+            }
             KeyCode::Esc => {
                 self.version_picker = None;
                 self.status = "release picker closed".to_string();
@@ -3364,6 +3368,26 @@ mod tests {
         assert!(!app.version_picker_open());
         assert!(!app.should_quit);
         assert!(app.status.contains("closed"));
+    }
+
+    #[test]
+    fn q_quits_while_version_picker_is_open() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let hook_versions = vec![release("v1.0.0", None)];
+        app.release_hook = Some(std::sync::Arc::new(
+            move |_source: &HubSource, _limit: usize| Ok(hook_versions.clone()),
+        ));
+
+        app.select_tab(Tab::Hub);
+        app.open_version_picker();
+        assert!(app.version_picker_open());
+        wait_for_idle(&mut app);
+        assert!(app.version_picker_open());
+
+        app.handle_version_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+
+        assert!(app.should_quit);
+        assert!(!app.version_picker_open());
     }
 
     #[test]

@@ -739,12 +739,62 @@ fn sigkill_pid(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// SIGKILL every process whose environment points at `prefix`, then fall back
-/// to matching the prefix path in the command line.
+/// Does a NUL-separated `/proc/<pid>/cmdline` contain `prefix`'s path bytes?
+///
+/// A trailing slash in `prefix` is ignored. The match must start and end on a
+/// path boundary so sibling prefixes (`containers/live` vs
+/// `containers/live-2`) are not confused.
+fn cmdline_has_prefix_bytes(cmdline: &[u8], prefix: &Path) -> bool {
+    let mut needle = prefix.as_os_str().as_encoded_bytes();
+    while let Some(stripped) = needle.strip_suffix(b"/") {
+        needle = stripped;
+    }
+    if needle.is_empty() {
+        return false;
+    }
+
+    let is_path_byte =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/');
+    cmdline
+        .windows(needle.len())
+        .enumerate()
+        .any(|(start, window)| {
+            if window != needle {
+                return false;
+            }
+            if start > 0 && is_path_byte(cmdline[start - 1]) {
+                return false;
+            }
+            match cmdline.get(start + needle.len()) {
+                None => true,
+                Some(&next) => next == 0 || next == b'/' || !is_path_byte(next),
+            }
+        })
+}
+
+/// SIGKILL Wine-family processes whose command line names `prefix`.
+///
+/// A Wine process can lose or never expose its `WINEPREFIX` environment while
+/// keeping the container path on its command line, so the environment scan is
+/// not enough on its own.
+fn kill_cmdline_prefix_processes(prefix: &Path) {
+    for pid in crate::telemetry::wine_process_ids() {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        if cmdline_has_prefix_bytes(&cmdline, prefix) {
+            let _ = sigkill_pid(pid);
+        }
+    }
+}
+
+/// SIGKILL every process whose environment points at `prefix`, then the Wine
+/// processes whose command line carries the prefix, then fall back to `pkill`.
 fn kill_prefix_processes(prefix: &Path) {
     for pid in crate::telemetry::prefix_process_ids(prefix) {
         let _ = sigkill_pid(pid);
     }
+    kill_cmdline_prefix_processes(prefix);
     let pattern = prefix.to_string_lossy().to_string();
     let _ = Command::new("pkill")
         .args(["-9", "-f", pattern.as_str()])
@@ -789,7 +839,13 @@ pub fn kill_container(paths: &DeckPaths, name: &str) -> Result<()> {
     let container = load_container(paths, name)?;
     let runner_name = kill_runner_name(&container);
     let _ = try_kill_wineserver(paths, &runner_name, &container.path, name);
+    // Give the server a moment to tear its services down before SIGKILLing.
+    std::thread::sleep(std::time::Duration::from_millis(200));
     kill_prefix_processes(&container.path);
+    // Services spawned while shutting down can outlive the first sweep; one
+    // bounded rescan catches them.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    kill_cmdline_prefix_processes(&container.path);
     Ok(())
 }
 
@@ -1133,6 +1189,50 @@ mod tests {
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
         assert!(kill_container(&paths, "ghost").is_err());
+    }
+
+    #[test]
+    fn cmdline_prefix_bytes_matches_the_container_path_only() {
+        let cmdline =
+            b"box64\0wine\0/data/deck/containers/live/drive_c/windows/explorer.exe\0";
+        let prefix = Path::new("/data/deck/containers/live");
+
+        assert!(cmdline_has_prefix_bytes(cmdline, prefix));
+        assert!(cmdline_has_prefix_bytes(
+            cmdline,
+            Path::new("/data/deck/containers/live/")
+        ));
+        assert!(!cmdline_has_prefix_bytes(
+            cmdline,
+            Path::new("/data/deck/containers/live-2")
+        ));
+        assert!(!cmdline_has_prefix_bytes(
+            cmdline,
+            Path::new("/data/deck/containers/sub")
+        ));
+    }
+
+    #[test]
+    fn cmdline_prefix_bytes_requires_a_path_boundary() {
+        let prefix = Path::new("/x/deck/containers/live");
+
+        assert!(cmdline_has_prefix_bytes(
+            b"wine\0/x/deck/containers/live\0",
+            prefix
+        ));
+        assert!(cmdline_has_prefix_bytes(
+            b"wine\0/x/deck/containers/live/drive_c\0",
+            prefix
+        ));
+        assert!(!cmdline_has_prefix_bytes(
+            b"wine\0/x/deck/containers/live2\0",
+            prefix
+        ));
+        assert!(!cmdline_has_prefix_bytes(
+            b"wine\0/x/deck/containers/live/drive_c\0",
+            Path::new("/deck/containers/live")
+        ));
+        assert!(!cmdline_has_prefix_bytes(b"wine\0--prefix=/other\0", prefix));
     }
 
     #[test]

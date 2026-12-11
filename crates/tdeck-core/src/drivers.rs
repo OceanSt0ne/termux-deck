@@ -274,12 +274,19 @@ pub fn import_driver(
             .map_err(|e| Error::io(format!("remove {}", target.display()), e))?;
     }
 
-    let source_lib = if source.join("lib").is_dir() {
-        source.join("lib")
+    let source_lib_dir = source.join("lib");
+    let source_has_lib = source_lib_dir.is_dir();
+    let source_lib = if source_has_lib {
+        source_lib_dir
     } else {
         source.to_path_buf()
     };
     copy_dir_all(&source_lib, &target.join("lib"))?;
+    // Mesa/Wine-style bundles keep extra libraries in a sibling `lib64/`;
+    // the driver search path already includes it, so copy it next to `lib/`.
+    if source_has_lib && source.join("lib64").is_dir() {
+        copy_dir_all(&source.join("lib64"), &target.join("lib64"))?;
+    }
 
     let profile = load_driver(&paths.drivers_dir(), name)?;
     if profile.vulkan_lib.is_none() {
@@ -745,6 +752,30 @@ mod tests {
         // Without --force a second import is refused.
         assert!(import_driver(&paths, "turnip", &source, false).is_err());
         import_driver(&paths, "turnip", &source, true).unwrap();
+    }
+
+    #[test]
+    fn import_preserves_lib64() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let source = tmp.path().join("turnip-full");
+        fs::create_dir_all(source.join("lib")).unwrap();
+        fs::create_dir_all(source.join("lib64")).unwrap();
+        fs::write(source.join("lib/libvulkan_freedreno.so"), b"ELF").unwrap();
+        fs::write(source.join("lib64/libextra.so"), b"ELF").unwrap();
+
+        let profile = import_driver(&paths, "turnip-full", &source, false).unwrap();
+        assert_eq!(profile.vulkan_lib.as_deref(), Some("libvulkan_freedreno.so"));
+        assert!(paths
+            .drivers_dir()
+            .join("turnip-full/lib/libvulkan_freedreno.so")
+            .is_file());
+        let lib64 = paths
+            .drivers_dir()
+            .join("turnip-full/lib64/libextra.so");
+        assert!(lib64.is_file(), "lib64 library was dropped");
+        assert!(fs::canonicalize(&lib64).unwrap().is_file());
     }
 
     #[test]

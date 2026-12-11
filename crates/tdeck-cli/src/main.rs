@@ -11,9 +11,10 @@ use tdeck_core::config::{load_games_report, save_game};
 use tdeck_core::containers::{create_container, load_container, scan_containers};
 use tdeck_core::drivers::{import_driver, scan_drivers};
 use tdeck_core::hub::{
-    available_sources, download_url, fetch_repo_releases, fetch_source_releases, install_from_hub,
-    HubKind, HubSource,
+    available_sources, download_url, fetch_repo_releases_cached, fetch_source_releases_cached,
+    install_from_hub, HubKind, HubSource,
 };
+use tdeck_core::paths::prefix_dir;
 use tdeck_core::runners::{find_box64, resolve, scan_all_runner_info, system_wine_candidates, which};
 use tdeck_core::session::detect;
 use tdeck_core::{
@@ -533,12 +534,12 @@ fn hub_versions(paths: &DeckPaths, query: &str) -> Result<u8> {
     let sources = available_sources(paths);
 
     let (label, versions) = if let Some(source) = find_hub_source(&sources, query) {
-        let versions = fetch_source_releases(source, 15)
+        let versions = fetch_source_releases_cached(paths, source, 15, false)
             .with_context(|| format!("list hub releases for '{}'", source.name))?;
         (source.name.clone(), versions)
     } else if is_hub_repo(query) {
         let repo = query.trim_end_matches('/');
-        let versions = fetch_repo_releases(repo, 15)
+        let versions = fetch_repo_releases_cached(paths, repo, 15, false)
             .with_context(|| format!("list GitHub releases for '{repo}'"))?;
         (repo.to_string(), versions)
     } else {
@@ -936,6 +937,16 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
             "no-pkg"
         );
     }
+    let shmem = prefix_dir().join("lib/libandroid-shmem.so");
+    println!(
+        "{:<13} {}",
+        "shmem",
+        if shmem.is_file() {
+            format!("present: {}", shmem.display())
+        } else {
+            "not found".to_string()
+        }
+    );
     println!(
         "/dev/shm      {}",
         if std::path::Path::new("/dev/shm").is_dir() {
@@ -1323,6 +1334,22 @@ mod tests {
         assert!(err.to_string().contains("hub source is empty"));
 
         assert!(hub_versions(&paths, "owner/repo/extra").is_err());
+    }
+
+    #[test]
+    fn hub_versions_uses_disk_cache_without_curl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let cache_dir = paths.cache_dir().join("hub-releases");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            cache_dir.join("list-cached-repo-15.json"),
+            r#"[{"tag":"v9.9.9","published_at":"2026-01-02T03:04:05Z","assets":[{"name":"cached.zip","url":"https://example.test/cached.zip"}]}]"#,
+        )
+        .unwrap();
+
+        // The repo does not exist on GitHub, so any real fetch would fail.
+        assert_eq!(hub_versions(&paths, "cached/repo").unwrap(), 0);
     }
 
     #[test]
