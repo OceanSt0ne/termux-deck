@@ -491,6 +491,8 @@ WINEDEBUG = "-all"
 |---|---|
 | `tdeck` | open the TUI outside a display session, the cockpit inside Wayland/X11; desktop, tool and game launches from that TUI start Termux:X11 automatically |
 | `tdeck --tui` | force the terminal interface |
+| `tdeck tui` | launch the terminal cockpit directly (same as `--tui`) |
+| `tdeck deps [--repair]` | print host runtime dependencies and optionally install missing X11/DRM/Vulkan packages |
 | `tdeck --gui` | force the cockpit window; errors if no live Wayland/X11 session |
 | `tdeck --root DIR` | use an explicit data root for this run |
 | `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | launch one profile and forward its output |
@@ -499,7 +501,7 @@ WINEDEBUG = "-all"
 | `tdeck driver list` | print every driver, including the virtual `system` driver |
 | `tdeck driver test <name>` | validate that driver's `icd.json`, resolve its `library_path`, then run `vulkaninfo --summary` with its Vulkan environment; exit `0` on success, `1` on failure |
 | `tdeck list` | print every profile with container, driver, DXVK and resolution |
-| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), a `system runners` section with candidate names and paths, a `vulkaninfo` line, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, a `shmem` line and `/dev/shm` |
+| `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), a `system runners` section with candidate names and paths, a `vulkaninfo` line, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, a `shmem` line and `/dev/shm`, and a runtime deps section (libxcb, libx11, libxshmfence, libdrm, vulkaninfo, termux-x11) |
 | `tdeck hub list` | print the built-in and `hub.toml` sources with id, kind and repository |
 | `tdeck hub versions <id_or_repo>` | print up to 15 release tags, dates and suitable assets; source-build releases are marked `(source build)` |
 | `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | download and install one Remote Hub source; latest by default, or pin a release tag or exact asset |
@@ -515,54 +517,84 @@ WINEDEBUG = "-all"
 `--root` is global and works with every subcommand. `--tui` and `--gui`
 conflict on purpose. The data root can also be set with `TERMUX_DECK_HOME`.
 
+## Cockpit TUI
+
+`tdeck tui` (and `tdeck` in a terminal session) opens a dark, bordered
+multi-pane cockpit built on `ratatui`:
+
+* **Left** — a navigation tree for the five views with live counts and running
+  dots, plus a summary card: active driver verdict, containers running, RAM use,
+  and download/task progress.
+* **Center** — a tabbed workspace: `[1] Launch & Games`, `[2] Containers`,
+  `[3] Drivers & Hub`, `[4] Settings & Tweaks`, `[5] Logs`.
+* **Right** — a context inspector: container details and quick actions, the
+  selected driver's `vulkaninfo` verdict, or the highlighted Hub release.
+* **Bottom** — a Vim-style status bar with a colored `NORMAL` / `EDIT` /
+  `BUSY` pill, the active target (`container · driver · dxvk`) and width-aware
+  key hints. On narrow screens it reflows to two lines and abbreviates instead
+  of clipping.
+
+The layout is responsive: at `>=120` columns all three panes are visible; at
+`85–119` columns the sidebar narrows and the inspector becomes a strip under
+the workspace; below `85` columns (portrait phones) the panes stack and `z`
+opens the sidebar as a drawer.
+
+The TUI exposes every GUI setting inline: container create/clone/delete with
+Windows version, services, drive maps and launch defaults; per-launch runner,
+driver, DXVK, resolution and X11 backend; ad-hoc `.exe` with Benchmark HUD;
+driver import/search/ICD test and the embedded Remote Hub browser with cached
+releases, version picker and download progress; DXVK HUD, DXVK/VKD3D, Mesa,
+display and Box64/Wine toggles; a `KEY=VALUE` environment editor for the game
+and container defaults; log level filter, scroll and clear; and live
+RAM/CPU/GPU/process telemetry. `K` stops all Wine, `d` runs the doctor, and
+`?` opens the keybinding overlay.
+
 ## Frontends and keys
 
 The TUI is always available. In a live Wayland or X11 session `tdeck` opens the
-cockpit when the SDL2 backend was compiled in, and falls back to the TUI
-otherwise (with a build hint). With no live display it stays in the TUI.
-Desktop, tool and game launches from the TUI start Termux:X11 automatically.
+`imgui` cockpit when the SDL2 backend was compiled in, and falls back to the
+terminal cockpit otherwise (with a build hint). With no live display it starts
+`tdeck tui` directly. Desktop, tool and game launches from either frontend start
+Termux:X11 automatically when no X server is running.
 
 Terminal keys:
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift+Tab` | cycle `[1] Library` → `[2] Containers` → `[3] Drivers` → `[4] Remote Hub` → `[5] Logs` |
-| `1`..`5` | select a tab directly |
-| `Up` / `k` (outside Containers), `Down` / `j` | move through the active list |
-| `Enter` | launch the selected game, open the selected container desktop, open the Hub version picker, or run the ICD test on `[3] Drivers` |
-| `a` / `e` | add a game / edit the selected game (Library) |
-| `i` | import or auto-scan (Library); install the latest release (Remote Hub) |
-| `v` | open the version picker for the highlighted Hub source (Remote Hub); run the Vulkan ICD test (Drivers) |
-| `Up` / `Down` or `j` / `k` (version picker) | select a release tag |
-| `Enter` (version picker) | install the selected tag |
-| `y` / `Y` | next / previous runner (Library and Containers) |
-| `d` / `D`, `x` / `X` | next / previous driver or DXVK (Library and Containers) |
-| `c` / `C` | next / previous container (Library) |
-| `r` | open the ad-hoc `.exe` modal with a path field (Containers); force-refresh the selected Hub source's release list (Remote Hub and release picker) |
-| `m` | open Remote Hub from the Library |
-| `/` | open the custom-source form (Remote Hub) |
-| `f` / `w` / `g` / `c` / `k` / `K` | File Manager / WineCfg / Regedit / Command Prompt / kill prefix / kill all Wine (Containers) |
-| `Delete` / `Backspace` (Library) | delete the selected game; prompts `delete game '<title>'? y = yes, n/Esc = cancel`, `y` removes the game TOML |
-| `Delete` / `Backspace` (Containers) | delete the selected container; prompts `delete '<name>'? y = yes, n/Esc = cancel`, `y` deletes and re-homes games to `default`, `n`/`Esc` cancels |
-| `n` | new container |
-| `t` | Tweaks for the selected game (Library) or container defaults (Containers) |
-| `q` / `Esc` | quit; in the release picker `q` closes the picker and quits; `Esc` closes modals and pickers first |
+| `1`..`5` | switch view: Launch & Games, Containers, Drivers & Hub, Settings & Tweaks, Logs |
+| `Tab` / `Shift+Tab` / `0` | cycle focus: sidebar → workspace → inspector |
+| `Up` / `k`, `Down` / `j` | move through the active list or settings |
+| `Left` / `h`, `Right` / `l` | change a choice or number (`< value >`) |
+| `Enter` / `Space` | launch, open, or toggle the focused item |
+| `/` | search the current list (games, containers, drivers) |
+| `t` | open the full tweaks editor |
+| `z` | toggle the sidebar drawer (narrow layout) |
+| `K` | kill all Wine processes |
+| `d` | run the doctor (outside a driver/container list) |
+| `b` | toggle Benchmark HUD on the Launch view |
+| `R` | run the ad-hoc `.exe`, or open its path form |
+| `a` / `e` / `i` / `m` | add / edit / import / Remote Hub (Launch view) |
+| `n` | new container (Launch and Containers) |
+| `f` / `w` / `g` / `c` | File Manager / WineCfg / Regedit / Cmd (Containers) |
+| `x` / `X`, `y` / `Y`, `c` / `C` | cycle DXVK / runner / container |
+| `v` / `V` | test the selected driver ICD / open the Hub version picker (Drivers & Hub) |
+| `i` / `r` | install the latest Hub release / refresh releases (Drivers & Hub) |
+| `Delete` / `Backspace` | delete the selected game, container, or setting row |
+| `PageUp` / `PageDown` | scroll logs |
+| `F5` | launch the selected game |
+| `?` / `F1` | keybinding overlay |
+| `q` / `Esc` | quit; `Esc` first closes overlays and edit modes |
 
-The header shortens the data root with `~`, for example
-`root ~/.local/share/termux-deck`. On `[3] Drivers`, `Up` / `Down` selects a
-driver and the detail panel shows the last Vulkan ICD test result plus the system
-runners. `[5] Logs` remains the progress pane for launches and downloads. A live
-Hub download also renders a cyan `Gauge` above the footer on every tab until two
-seconds after `Done`.
+Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move between
+fields, `Enter` submits, and `Backspace` or typing edits the value; `←` / `→`
+cycles a choice field. In the tweaks editor, `Up` / `Down` / `Tab` moves rows,
+`PageUp` / `PageDown` scrolls, `Enter` saves and `Esc` cancels. Delete prompts
+use `y` to confirm and `n` / `Esc` to cancel.
 
-Inside a modal, `Esc` closes it, `Tab` / `Shift+Tab` / `Up` / `Down` move
-between fields, `Enter` submits, and `Backspace` or typing edits the value.
-Outside a delete prompt, `x` still cycles DXVK in the Library and Containers.
-The New Container form has Driver and Runner choices; `←` / `→` cycles the
-active choice field. In the Tweaks editor, `Up` / `Down` / `Tab` moves rows,
-`PageUp` / `PageDown` scrolls, `Enter` saves and `Esc` cancels. Container rows
-also truncate long prefix paths with `...`, and the footer drops whole hints on
-narrow terminals instead of overlapping.
+The status bar always shows the mode pill (`NORMAL`, `EDIT` while a field or
+search is active, `BUSY` during tasks), the active target
+(`container · driver · dxvk`), and as many key hints as fit; narrower terminals
+drop whole hints instead of clipping them.
 
 Cockpit actions:
 
@@ -715,6 +747,39 @@ TermuxDeck creates a driver-local link in the driver's `lib/` directory, for
 example `libdrm.so.2` or `libxcb-dri3.so.0` → the matching `$PREFIX/lib` library.
 glibc/Linux-container drivers are skipped, because they need a glibc runtime that
 Bionic `vulkaninfo` cannot load.
+
+### AdrenoTools `.adpkg` drivers
+
+An `.adpkg` package (`meta.json` + `vulkan.<name>.so`) is a vendor driver, not a
+plain Khronos ICD: its Vulkan entrypoints are local symbols and
+`/system/lib64/libnativewindow.so` pulls `libbinder_ndk.so`, which a Termux
+process cannot resolve. TermuxDeck therefore builds a small ICD wrapper with the
+host compiler the first time such a driver is prepared:
+
+* `runtime/lib/libtdeck_adpkg_icd.so` exports `vk_icdGetInstanceProcAddr`, reads
+  the driver's ELF symbol table to find the real entrypoint, and also exports
+  the six `AHardwareBuffer_*` functions as the `libnativewindow.so` alias;
+* `drivers/<name>/adpkg-icd.json` and `icd.json` point at the wrapper;
+* launches and `tdeck driver test` set `TDECK_ADPKG_PATH`, prepend
+  `runtime/lib` to `LD_LIBRARY_PATH`, and keep `$PREFIX/lib` last.
+
+This makes `purple-turnip` and K11MCH1 `.adpkg` zips pass
+`vulkaninfo --summary` and load under `hangover-wine` without root or proot.
+`clang`/`cc` must be installed; the wrapper is cached and rebuilt only when its
+embedded source changes.
+
+### Native Mesa and Termux libraries
+
+Termux ships `libxcb-dri3.so` with an unversioned SONAME while Bionic Mesa builds
+ask for `libxcb-dri3.so.0`. `tdeck deps --repair` installs the missing X11/DRM
+packages and `runtime/lib` receives the versioned aliases (`libxcb-dri3.so.0`,
+`libdrm.so.2`, `libxshmfence.so.1`, …), so a Bionic Mesa driver loads with no
+writes to `$PREFIX/lib`.
+
+`termux-desktop` Mesa/Freedreno zips are glibc builds on some releases. They are
+detected and skipped deliberately: `tdeck driver test` then validates the host
+`mesa-vulkan-icd-freedreno` ICD and says so in the verdict, instead of reporting
+a misleading success for a library Bionic cannot load.
 
 ## Runners
 
@@ -874,6 +939,7 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 ```text
 ~/.local/share/termux-deck/
 ├── drivers/<name>/lib/*.so + icd.json
+├── runtime/lib/               # private ICD wrapper + versioned soname aliases
 ├── runners/<name>/            # Wine, Proton-GE, Box64, FEX-Emu
 ├── dxvk/<name>/x64/ + x32/    # DXVK / VKD3D DLLs
 ├── containers/<name>/         # a full WINEPREFIX
@@ -888,6 +954,9 @@ Every container is a full `WINEPREFIX` with `dosdevices/c: -> ../drive_c` and
 directory under `/data/data/...` instead of logging
 `could not open working directory L"unix\data\..."`. Older prefixes are repaired
 on the next launch or plan.
+
+Loader shims and the AdrenoTools ICD wrapper live in `runtime/lib`; nothing is
+ever installed into `$PREFIX/lib`.
 
 ## Troubleshooting
 
@@ -904,6 +973,15 @@ on the next launch or plan.
   Vulkan with no private ICD. A failed check lists the ICD, library and
   `vulkaninfo` booleans, the exit code, message and output, so the missing piece
   is visible. `tdeck driver list` shows every driver.
+* **`libxcb-dri3.so.0` not found when testing a Turnip driver** — Termux ships
+  the unversioned library. Run `tdeck deps --repair`; it installs the X11/DRM
+  packages and creates the versioned aliases in `runtime/lib`.
+* **`libbinder_ndk.so` / `libnativewindow.so` verneed error from an `.adpkg`** —
+  re-import the driver or run `tdeck driver test <name>`. TermuxDeck rebuilds the
+  AdrenoTools wrapper on demand; install `clang` if it is missing.
+* **A `termux-desktop` Mesa zip reports a glibc fallback** — that release is a
+  glibc build. Install `mesa-vulkan-icd-freedreno` and `vulkan-tools`; the test
+  verdict names the native Turnip driver it validated instead.
 * **Remote Hub download fails** — install `curl`, `tar`, `unzip`, `zstd`, `xz`
   and `binutils`; the Box64 source-build fallback also needs `cmake` and a
   compiler. Check the network and the entries in `hub.toml`.

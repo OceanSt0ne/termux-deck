@@ -21,6 +21,8 @@ use crate::models::{validate_id, DriverKind, DriverProfile};
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::util::{atomic_write, copy_dir_all, list_dirs};
 
+use crate::{adpkg, system_deps};
+
 /// Name of the generated manifest inside a driver directory.
 pub const ICD_FILE: &str = "icd.json";
 
@@ -42,6 +44,17 @@ impl PreparedDriver {
         if self.profile.kind == DriverKind::System {
             return env;
         }
+        // AdrenoTools packages need the shim wrapper and their own layout.
+        if let Some(info) = adpkg::detect(&self.profile) {
+            if let Some(root) = root_from_profile(&self.profile) {
+                let paths = DeckPaths::new(root);
+                if let Ok(adpkg_env) =
+                    adpkg::environment(&paths, &self.profile.name, &info.library, prefix)
+                {
+                    return adpkg_env;
+                }
+            }
+        }
         let icd = self.icd_path.to_string_lossy().to_string();
         env.insert("VK_ICD_FILENAMES".into(), icd.clone());
         env.insert("VK_DRIVER_FILES".into(), icd);
@@ -56,7 +69,12 @@ impl PreparedDriver {
 
         let gbm = self.lib_dir.join("gbm");
         let driver_dirs = driver_library_dirs(&self.profile, &self.icd_path);
-        let mut ld: Vec<&Path> = driver_dirs.iter().map(|dir| dir.as_path()).collect();
+        let mut ld: Vec<&Path> = Vec::new();
+        let runtime_lib = root_from_profile(&self.profile).map(runtime_lib_dir_for_root);
+        if let Some(runtime) = runtime_lib.as_deref() {
+            ld.push(runtime);
+        }
+        ld.extend(driver_dirs.iter().map(|dir| dir.as_path()));
         if gbm.is_dir() {
             ld.push(gbm.as_path());
         }
@@ -95,6 +113,16 @@ impl PreparedDriver {
     }
 }
 
+/// The deck root of a driver living at `<root>/drivers/<name>`.
+fn root_from_profile(profile: &DriverProfile) -> Option<&Path> {
+    profile.path.parent()?.parent()
+}
+
+/// Deck-private library directory with runtime shims and AdrenoTools wrappers.
+fn runtime_lib_dir_for_root(root: &Path) -> PathBuf {
+    root.join("runtime").join("lib")
+}
+
 /// Build a colon-separated library path without empty or duplicate entries.
 pub fn join_library_path(parts: &[&Path]) -> String {
     let mut seen = Vec::new();
@@ -105,6 +133,27 @@ pub fn join_library_path(parts: &[&Path]) -> String {
         }
     }
     seen.join(":")
+}
+
+/// Put `library` first in an `LD_PRELOAD` list, keeping existing entries once.
+///
+/// `LD_PRELOAD` accepts `:` and whitespace separators; the result always uses
+/// `:` so the loader sees each entry exactly once.
+fn merge_preload(existing: Option<&str>, library: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |part: &str| {
+        let part = part.trim();
+        if !part.is_empty() && !parts.iter().any(|seen| seen == part) {
+            parts.push(part.to_string());
+        }
+    };
+    add(library);
+    if let Some(existing) = existing {
+        for part in existing.split([':', ' ', '\t', '\n']) {
+            add(part);
+        }
+    }
+    parts.join(":")
 }
 
 /// Is `name` a Vulkan ICD library accepted from Mesa or AdrenoTools layouts?
@@ -375,9 +424,22 @@ pub fn prepare_driver(paths: &DeckPaths, name: &str) -> Result<PreparedDriver> {
             lib_dir: PathBuf::new(),
         });
     }
+    // AdrenoTools packages need the compiled shim wrapper instead of a plain
+    // manifest pointing straight at the driver library.
+    if adpkg::detect(&profile).is_some() {
+        let _ = system_deps::ensure_runtime_shims(paths);
+        let wrapper = adpkg::ensure_wrapper(paths)?;
+        let icd_path = adpkg::write_icd(paths, &profile, &wrapper)?;
+        return Ok(PreparedDriver {
+            lib_dir: profile.lib_dir.clone(),
+            profile,
+            icd_path,
+        });
+    }
     // Best effort: a missing shim must not stop the manifest from being written.
     let _ = ensure_libdrm_compat(&profile);
     let _ = ensure_soname_compat(&profile);
+    let _ = system_deps::ensure_runtime_shims(paths);
     let icd_path = generate_icd(&profile)?;
     Ok(PreparedDriver {
         lib_dir: profile.lib_dir.clone(),
@@ -585,96 +647,21 @@ fn manifest_library(icd_path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Check the driver manifest, its library and run `vulkaninfo --summary`.
-pub fn test_driver_icd(paths: &DeckPaths, name: &str) -> Result<DriverTestReport> {
-    test_driver_icd_with(paths, name, &|program| crate::runners::which(program))
-}
-
-/// Testable [`test_driver_icd`] with an injectable `vulkaninfo` lookup.
-fn test_driver_icd_with(
-    paths: &DeckPaths,
-    name: &str,
-    lookup: &dyn Fn(&str) -> Option<PathBuf>,
-) -> Result<DriverTestReport> {
-    let profile = load_driver(&paths.drivers_dir(), name)?;
-    let prefix = prefix_dir();
-
-    let (icd_ok, library_ok, driver_env) = if profile.kind == DriverKind::System {
-        (true, true, BTreeMap::new())
-    } else {
-        // Best effort: the checks below decide whether the manifest is usable.
-        let _ = ensure_libdrm_compat(&profile);
-        let _ = ensure_soname_compat(&profile);
-        let _ = generate_icd(&profile);
-        let icd_path = profile.icd_path.clone();
-        let lib_dir = profile.lib_dir.clone();
-        let resolved_library = manifest_library(&icd_path);
-        let manifest_file_ok = resolved_library.as_ref().is_some_and(|path| path.is_file());
-        let icd_ok = icd_path.is_file() && resolved_library.is_some() && manifest_file_ok;
-        let library_ok = detect_vulkan_library(&lib_dir).is_some() && manifest_file_ok;
-        let prepared = PreparedDriver {
-            profile: profile.clone(),
-            icd_path,
-            lib_dir,
-        };
-        (icd_ok, library_ok, prepared.environment(&prefix))
-    };
-
-    let mut command_env = driver_env;
-    if let Ok(path) = std::env::var("PATH") {
-        command_env.insert("PATH".into(), path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        command_env.insert("HOME".into(), home);
-    }
-    let tmp = prefix.join("tmp").to_string_lossy().to_string();
-    command_env.insert("TMPDIR".into(), tmp.clone());
-    command_env.insert("XDG_RUNTIME_DIR".into(), tmp);
-    command_env.insert(
-        "LD_PRELOAD".into(),
-        prefix
-            .join("lib/libandroid-shmem.so")
-            .to_string_lossy()
-            .to_string(),
-    );
-
-    let Some(vulkaninfo) = lookup("vulkaninfo") else {
-        return Ok(DriverTestReport {
-            name: profile.name,
-            ok: false,
-            icd_ok,
-            library_ok,
-            vulkaninfo_ok: false,
-            exit_code: None,
-            message: "vulkaninfo is missing; install it with `pkg install vulkan-tools`"
-                .to_string(),
-            output: String::new(),
-        });
-    };
-
-    let child = ProcessCommand::new(&vulkaninfo)
+/// Run `vulkaninfo --summary` with a fully specified environment.
+///
+/// Returns `(ok, exit_code, output, timed_out)`.
+fn run_vulkaninfo(
+    vulkaninfo: &Path,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<(bool, Option<i32>, String, bool)> {
+    let mut child = ProcessCommand::new(vulkaninfo)
         .arg("--summary")
         .env_clear()
-        .envs(&command_env)
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(err) => {
-            return Ok(DriverTestReport {
-                name: profile.name,
-                ok: false,
-                icd_ok,
-                library_ok,
-                vulkaninfo_ok: false,
-                exit_code: None,
-                message: format!("could not start vulkaninfo: {err}"),
-                output: String::new(),
-            });
-        }
-    };
+        .spawn()?;
 
     let started = Instant::now();
     let mut timed_out = false;
@@ -710,9 +697,238 @@ fn test_driver_icd_with(
     }
     let output = cap_output(combined.trim(), 8000);
 
-    let vulkaninfo_ok =
-        !timed_out && status.as_ref().is_some_and(|status| status.success());
-    let exit_code = status.and_then(|status| status.code());
+    let ok = !timed_out && status.as_ref().is_some_and(|status| status.success());
+    Ok((
+        ok,
+        status.and_then(|status| status.code()),
+        output,
+        timed_out,
+    ))
+}
+
+/// Does the host install a native Mesa Freedreno/Turnip ICD manifest?
+fn host_has_freedreno_icd(prefix: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(prefix.join("share/vulkan/icd.d")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("freedreno_icd") && name.ends_with(".json") && entry.path().is_file()
+    })
+}
+
+/// Extra environment for the virtual `system` driver smoke test.
+///
+/// This never selects an ICD by path; it only filters host discovery to the
+/// native Turnip/Freedreno manifest when one is installed. Broken host ICDs
+/// (for example a crashing SwiftShader build) are otherwise loaded by the
+/// loader and can make `vulkaninfo --summary` segfault.
+fn system_test_environment(prefix: &Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if host_has_freedreno_icd(prefix) {
+        env.insert("VK_LOADER_DRIVERS_SELECT".into(), "*freedreno*".into());
+    }
+    env
+}
+
+/// Validate the host's native Mesa Turnip ICD when the driver is a glibc build.
+///
+/// The driver's own ICD cannot load on Bionic, so this deliberately omits
+/// `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` and lets the loader use its default
+/// (native) ICD directories.
+fn test_glibc_native_fallback(
+    profile: &DriverProfile,
+    prefix: &Path,
+    lookup: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<DriverTestReport> {
+    let mut env = BTreeMap::new();
+    if let Ok(path) = std::env::var("PATH") {
+        env.insert("PATH".into(), path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        env.insert("HOME".into(), home);
+    }
+    let tmp = prefix.join("tmp").to_string_lossy().to_string();
+    env.insert("TMPDIR".into(), tmp.clone());
+    env.insert("XDG_RUNTIME_DIR".into(), tmp);
+    env.insert(
+        "LD_LIBRARY_PATH".into(),
+        prefix.join("lib").to_string_lossy().to_string(),
+    );
+    // Some hosts ship a SwiftShader ICD that crashes vulkaninfo. Keep loader
+    // discovery (no VK_ICD_FILENAMES) but restrict it to the native Turnip ICD.
+    env.insert("VK_LOADER_DRIVERS_SELECT".into(), "*freedreno*".into());
+    let shim = prefix
+        .join("lib/libandroid-shmem.so")
+        .to_string_lossy()
+        .to_string();
+    let preload = merge_preload(env.get("LD_PRELOAD").map(String::as_str), &shim);
+    if !preload.is_empty() {
+        env.insert("LD_PRELOAD".into(), preload);
+    }
+
+    let Some(vulkaninfo) = lookup("vulkaninfo") else {
+        return Ok(DriverTestReport {
+            name: profile.name.clone(),
+            ok: false,
+            icd_ok: true,
+            library_ok: true,
+            vulkaninfo_ok: false,
+            exit_code: None,
+            message: "vulkaninfo is missing; install it with `pkg install vulkan-tools`"
+                .to_string(),
+            output: String::new(),
+        });
+    };
+    let (ok, exit_code, output, _) = match run_vulkaninfo(&vulkaninfo, &env) {
+        Ok(result) => result,
+        Err(err) => {
+            return Ok(DriverTestReport {
+                name: profile.name.clone(),
+                ok: false,
+                icd_ok: true,
+                library_ok: true,
+                vulkaninfo_ok: false,
+                exit_code: None,
+                message: format!("could not start vulkaninfo: {err}"),
+                output: String::new(),
+            });
+        }
+    };
+    let message = if ok {
+        "glibc build cannot load on Bionic; validated the native Mesa Turnip ICD instead (install mesa-vulkan-icd-freedreno)"
+    } else {
+        "glibc build cannot load on Bionic and the native Mesa Turnip ICD failed; run 'pkg install mesa-vulkan-icd-freedreno'"
+    };
+    Ok(DriverTestReport {
+        name: profile.name.clone(),
+        ok,
+        icd_ok: true,
+        library_ok: true,
+        vulkaninfo_ok: ok,
+        exit_code,
+        message: message.to_string(),
+        output,
+    })
+}
+
+/// Check the driver manifest, its library and run `vulkaninfo --summary`.
+pub fn test_driver_icd(paths: &DeckPaths, name: &str) -> Result<DriverTestReport> {
+    test_driver_icd_with(paths, name, &|program| crate::runners::which(program))
+}
+
+/// Testable [`test_driver_icd`] with an injectable `vulkaninfo` lookup.
+fn test_driver_icd_with(
+    paths: &DeckPaths,
+    name: &str,
+    lookup: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<DriverTestReport> {
+    let profile = load_driver(&paths.drivers_dir(), name)?;
+    let prefix = prefix_dir();
+
+    if is_glibc_driver(&profile) {
+        if matches!(
+            profile.kind,
+            DriverKind::Turnip | DriverKind::MesaKgsl | DriverKind::Zink
+        ) {
+            return test_glibc_native_fallback(&profile, &prefix, lookup);
+        }
+        return Ok(DriverTestReport {
+            name: profile.name,
+            ok: false,
+            icd_ok: false,
+            library_ok: false,
+            vulkaninfo_ok: false,
+            exit_code: None,
+            message: "glibc build cannot load on Bionic; install the native Mesa Turnip ICD with 'pkg install mesa-vulkan-icd-freedreno'".to_string(),
+            output: String::new(),
+        });
+    }
+
+    let (icd_ok, library_ok, driver_env) = if profile.kind == DriverKind::System {
+        (true, true, system_test_environment(&prefix))
+    } else if let Some(info) = adpkg::detect(&profile) {
+        let wrapper = adpkg::ensure_wrapper(paths)?;
+        let icd_path = adpkg::write_icd(paths, &profile, &wrapper)?;
+        let resolved_library = manifest_library(&icd_path);
+        let icd_ok =
+            icd_path.is_file() && resolved_library.as_ref().is_some_and(|path| path.is_file());
+        let library_ok = info.library.is_file();
+        let prepared = PreparedDriver {
+            profile: profile.clone(),
+            icd_path,
+            lib_dir: profile.lib_dir.clone(),
+        };
+        (icd_ok, library_ok, prepared.environment(&prefix))
+    } else {
+        // Best effort: the checks below decide whether the manifest is usable.
+        let _ = ensure_libdrm_compat(&profile);
+        let _ = ensure_soname_compat(&profile);
+        let _ = system_deps::ensure_runtime_shims(paths);
+        let _ = generate_icd(&profile);
+        let icd_path = profile.icd_path.clone();
+        let lib_dir = profile.lib_dir.clone();
+        let resolved_library = manifest_library(&icd_path);
+        let manifest_file_ok = resolved_library.as_ref().is_some_and(|path| path.is_file());
+        let icd_ok = icd_path.is_file() && resolved_library.is_some() && manifest_file_ok;
+        let library_ok = detect_vulkan_library(&lib_dir).is_some() && manifest_file_ok;
+        let prepared = PreparedDriver {
+            profile: profile.clone(),
+            icd_path,
+            lib_dir,
+        };
+        (icd_ok, library_ok, prepared.environment(&prefix))
+    };
+
+    let mut command_env = driver_env;
+    if let Ok(path) = std::env::var("PATH") {
+        command_env.insert("PATH".into(), path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        command_env.insert("HOME".into(), home);
+    }
+    let tmp = prefix.join("tmp").to_string_lossy().to_string();
+    command_env.insert("TMPDIR".into(), tmp.clone());
+    command_env.insert("XDG_RUNTIME_DIR".into(), tmp);
+    let shim = prefix
+        .join("lib/libandroid-shmem.so")
+        .to_string_lossy()
+        .to_string();
+    let preload = merge_preload(command_env.get("LD_PRELOAD").map(String::as_str), &shim);
+    if !preload.is_empty() {
+        command_env.insert("LD_PRELOAD".into(), preload);
+    }
+
+    let Some(vulkaninfo) = lookup("vulkaninfo") else {
+        return Ok(DriverTestReport {
+            name: profile.name,
+            ok: false,
+            icd_ok,
+            library_ok,
+            vulkaninfo_ok: false,
+            exit_code: None,
+            message: "vulkaninfo is missing; install it with `pkg install vulkan-tools`"
+                .to_string(),
+            output: String::new(),
+        });
+    };
+
+    let (vulkaninfo_ok, exit_code, output, timed_out) =
+        match run_vulkaninfo(&vulkaninfo, &command_env) {
+            Ok(result) => result,
+            Err(err) => {
+                return Ok(DriverTestReport {
+                    name: profile.name,
+                    ok: false,
+                    icd_ok,
+                    library_ok,
+                    vulkaninfo_ok: false,
+                    exit_code: None,
+                    message: format!("could not start vulkaninfo: {err}"),
+                    output: String::new(),
+                });
+            }
+        };
 
     let mut problems = Vec::new();
     if !icd_ok {
@@ -1127,15 +1343,19 @@ mod tests {
         let lib = profile.lib_dir.to_string_lossy().to_string();
         let dri = profile.lib_dir.join("dri").to_string_lossy().to_string();
         let gbm = profile.lib_dir.join("gbm").to_string_lossy().to_string();
+        let runtime = runtime_lib_dir_for_root(tmp.path())
+            .to_string_lossy()
+            .to_string();
         assert_eq!(env["LIBGL_DRIVERS_PATH"], format!("{lib}:{dri}"));
         let root = profile.path.to_string_lossy().to_string();
         let ld = env["LD_LIBRARY_PATH"].split(':').collect::<Vec<_>>();
-        assert_eq!(ld[0], root.as_str());
-        assert_eq!(ld[1], lib.as_str());
-        assert_eq!(ld[2], gbm.as_str());
-        assert_eq!(ld[3], dri.as_str());
+        assert_eq!(ld[0], runtime.as_str());
+        assert_eq!(ld[1], root.as_str());
+        assert_eq!(ld[2], lib.as_str());
+        assert_eq!(ld[3], gbm.as_str());
+        assert_eq!(ld[4], dri.as_str());
         let prefix_position = ld.iter().position(|entry| *entry == "/prefix/lib").unwrap();
-        assert!(prefix_position > 3);
+        assert!(prefix_position > 4);
     }
 
     #[test]
@@ -1225,6 +1445,27 @@ mod tests {
     }
 
     #[test]
+    fn system_test_filters_host_icds_only_when_freedreno_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        assert!(system_test_environment(&prefix).is_empty());
+
+        let icd_dir = prefix.join("share/vulkan/icd.d");
+        fs::create_dir_all(&icd_dir).unwrap();
+        fs::write(icd_dir.join("lvp_icd.aarch64.json"), b"{}").unwrap();
+        assert!(
+            system_test_environment(&prefix).is_empty(),
+            "non-freedreno hosts must stay unfiltered"
+        );
+
+        fs::write(icd_dir.join("freedreno_icd.aarch64.json"), b"{}").unwrap();
+        let env = system_test_environment(&prefix);
+        assert_eq!(env["VK_LOADER_DRIVERS_SELECT"], "*freedreno*");
+        assert!(!env.contains_key("VK_ICD_FILENAMES"));
+        assert!(!env.contains_key("VK_DRIVER_FILES"));
+    }
+
+    #[test]
     fn preparing_system_driver_has_no_icd_or_library_path() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path());
@@ -1276,6 +1517,120 @@ mod tests {
         assert!(report.vulkaninfo_ok);
         assert_eq!(report.exit_code, Some(0));
         assert!(report.output.contains("Vulkan Instance Version"));
+    }
+
+    #[test]
+    fn prepare_driver_uses_adpkg_wrapper_icd() {
+        if crate::runners::which("cc").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        paths.ensure_layout().unwrap();
+        let lib = paths.drivers_dir().join("purple/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            lib.join("meta.json"),
+            br#"{"name":"Purple","driverVersion":"27.0.0","libraryName":"vulkan.purple.so"}"#,
+        )
+        .unwrap();
+        fs::write(lib.join("vulkan.purple.so"), b"ELF").unwrap();
+
+        let prepared = prepare_driver(&paths, "purple").unwrap();
+        assert_eq!(
+            prepared.icd_path,
+            paths.drivers_dir().join("purple/adpkg-icd.json")
+        );
+        let manifest = fs::read_to_string(&prepared.icd_path).unwrap();
+        assert!(manifest.contains("libtdeck_adpkg_icd.so"), "{manifest}");
+
+        let env = prepared.environment(Path::new("/prefix"));
+        assert!(env["TDECK_ADPKG_PATH"].ends_with("vulkan.purple.so"));
+        assert!(!env.contains_key("GALLIUM_DRIVER"));
+        assert_eq!(
+            env["VK_ICD_FILENAMES"],
+            prepared.icd_path.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn driver_test_reports_glibc_builds_as_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        // The native fallback only applies to Turnip/KGSL/Zink; a glibc swrast
+        // build still reports the plain unloadable message.
+        let profile = fake_driver(tmp.path(), "swrast-desktop", "libvulkan_freedreno.so");
+        fs::write(
+            profile.lib_dir.join("libvulkan_freedreno.so"),
+            b"\x7fELF...libc.so.6...",
+        )
+        .unwrap();
+
+        let report = test_driver_icd_with(&paths, "swrast-desktop", &|_| None).unwrap();
+        assert!(!report.ok);
+        assert!(!report.vulkaninfo_ok);
+        assert!(report
+            .message
+            .contains("pkg install mesa-vulkan-icd-freedreno"));
+    }
+
+    #[test]
+    fn glibc_turnip_falls_back_to_native_icd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let profile = fake_driver(tmp.path(), "turnip-desktop", "libvulkan_freedreno.so");
+        fs::write(
+            profile.lib_dir.join("libvulkan_freedreno.so"),
+            b"\x7fELF...libc.so.6...",
+        )
+        .unwrap();
+        let script = fake_vulkaninfo(
+            tmp.path(),
+            "vulkaninfo-native",
+            "if [ -n \"$VK_ICD_FILENAMES\" ]; then echo unexpected-VK_ICD_FILENAMES; exit 7; fi\n\
+             if [ -n \"$VK_DRIVER_FILES\" ]; then echo unexpected-VK_DRIVER_FILES; exit 7; fi\n\
+             echo 'deviceName = Turnip Adreno (TM) 735'\n\
+             exit 0",
+        );
+
+        let report =
+            test_driver_icd_with(&paths, "turnip-desktop", &|_| Some(script.clone())).unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(report.icd_ok);
+        assert!(report.library_ok);
+        assert!(report.vulkaninfo_ok);
+        assert_eq!(report.exit_code, Some(0));
+        assert!(report.message.contains("native Mesa Turnip"), "{report:?}");
+        assert!(report.output.contains("Turnip Adreno"), "{report:?}");
+    }
+
+    #[test]
+    fn glibc_turnip_fallback_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        let profile = fake_driver(tmp.path(), "turnip-desktop", "libvulkan_freedreno.so");
+        fs::write(
+            profile.lib_dir.join("libvulkan_freedreno.so"),
+            b"\x7fELF...ld-linux-aarch64.so.1...",
+        )
+        .unwrap();
+        let script = fake_vulkaninfo(
+            tmp.path(),
+            "vulkaninfo-native-fail",
+            "echo 'vulkaninfo: no native ICD'; exit 4",
+        );
+
+        let report =
+            test_driver_icd_with(&paths, "turnip-desktop", &|_| Some(script.clone())).unwrap();
+        assert!(!report.ok, "{report:?}");
+        assert!(report.icd_ok);
+        assert!(report.library_ok);
+        assert!(!report.vulkaninfo_ok);
+        assert_eq!(report.exit_code, Some(4));
+        assert!(
+            report.message.contains("native Mesa Turnip ICD failed"),
+            "{report:?}"
+        );
     }
 
     #[test]

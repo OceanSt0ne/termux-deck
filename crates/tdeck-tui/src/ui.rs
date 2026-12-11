@@ -1,352 +1,497 @@
-//! Rendering of the terminal launcher.
+//! Cockpit rendering: panes, tab strip, inspector and overlays.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{
-    hub_kind_label, App, Form, Tab, TweakFieldKind, TweaksEditor, VersionPicker,
+    hub_kind_label, App, Form, LogFilter, Mode, Pane, SettingKind, Tab, TweakFieldKind,
+    TweaksEditor, VersionPicker,
 };
+use crate::layout::{self, Breakpoint};
+use crate::theme::{Theme, BRAND};
+use crate::widgets;
 use tdeck_core::hub::{DownloadProgress, HubSource, ReleaseVersion};
 
-const ACCENT: Color = Color::Cyan;
-const WARN: Color = Color::Yellow;
-const DIM: Color = Color::DarkGray;
-
-/// Upper bound for ICD test output lines shown in the Drivers detail panel.
+/// Upper bound for ICD test output lines shown in the driver inspector.
 const MAX_DRIVER_OUTPUT_LINES: usize = 10;
-
-const LOGO: [&str; 3] = [
-    "╔╦╗╔═╗╦═╗╔╦╗╦ ╦═╗ ╔╦╗╔═╗╔═╗╦╔═",
-    " ║ ║╣ ╠╦╝ ║ ║ ║ ║  ║║║║╣ ║  ╠╩╗",
-    " ╩ ╚═╝╩╚═ ╩ ╚═╝╩═╝ ═╩╝╚═╝╚═╝╩ ╩",
-];
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let show_progress = app.download_progress.is_some();
-    let mut constraints = vec![
-        Constraint::Length(4),
-        Constraint::Length(1),
-        Constraint::Min(0),
-    ];
-    if show_progress {
-        constraints.push(Constraint::Length(3));
-    }
-    constraints.push(Constraint::Length(2));
-    let rows = Layout::vertical(constraints).split(area);
+    let theme = Theme::dark();
+    let cockpit = layout::cockpit(area, app.sidebar_open);
 
-    draw_header(frame, rows[0], app);
-    draw_tabs(frame, rows[1], app);
-    match app.tab {
-        Tab::Library => draw_library(frame, rows[2], app),
-        Tab::Containers => draw_containers(frame, rows[2], app),
-        Tab::Drivers => draw_drivers(frame, rows[2], app),
-        Tab::Hub => draw_hub(frame, rows[2], app),
-        Tab::Logs => draw_logs(frame, rows[2], app),
-    }
-    if show_progress {
-        draw_progress(frame, rows[3], app);
-    }
-    draw_footer(frame, rows[rows.len() - 1], app);
+    frame.render_widget(Block::default().style(theme.base()), area);
 
+    draw_header(frame, cockpit.header, app, &theme);
+    if cockpit.show_sidebar && cockpit.sidebar.width > 0 && cockpit.sidebar.height > 0 {
+        draw_sidebar(frame, cockpit.sidebar, app, &theme);
+    }
+    draw_workspace(
+        frame,
+        cockpit.workspace,
+        app,
+        &theme,
+        cockpit.breakpoint,
+        cockpit.show_inspector,
+    );
+    if cockpit.show_inspector && cockpit.inspector.width > 0 && cockpit.inspector.height > 0 {
+        draw_inspector(frame, cockpit.inspector, app, &theme);
+    }
+    draw_status(
+        frame,
+        cockpit.status,
+        app,
+        &theme,
+        cockpit.breakpoint == Breakpoint::Narrow,
+    );
+
+    if let Some(picker) = &app.version_picker {
+        draw_version_picker(frame, area, picker, &theme);
+    }
     if let Some(form) = &app.modal {
-        draw_modal(frame, area, form);
+        draw_modal(frame, area, form, &theme);
     }
     if let Some(editor) = &app.tweaks_editor {
-        draw_tweaks_editor(frame, area, editor);
+        draw_tweaks_editor(frame, area, editor, &theme);
     }
-    if let Some(picker) = &app.version_picker {
-        draw_version_picker(frame, area, picker);
+    if let Some(name) = &app.pending_delete {
+        widgets::confirm_dialog(
+            frame,
+            "Delete container",
+            &format!("Remove container '{name}'? Every game is reassigned."),
+            &theme,
+        );
+    } else if let Some(id) = &app.pending_game_delete {
+        widgets::confirm_dialog(
+            frame,
+            "Delete game",
+            &format!("Remove game profile '{id}' from disk?"),
+            &theme,
+        );
     }
-}
-
-fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let columns = Layout::horizontal([Constraint::Length(38), Constraint::Min(0)]).split(area);
-    let home = std::env::var("HOME").ok();
-    let root = shorten_root(&app.paths.root().display().to_string(), home.as_deref());
-
-    let logo: Vec<Line> = LOGO
-        .iter()
-        .map(|line| {
-            Line::from(Span::styled(
-                *line,
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ))
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(logo), columns[0]);
-
-    let summary = vec![
-        Line::from(Span::styled(
-            "native game launcher for Termux",
-            Style::default().fg(Color::White),
-        )),
-        Line::from(vec![
-            Span::styled("session ", Style::default().fg(DIM)),
-            Span::styled(app.session.mode.label(), Style::default().fg(ACCENT)),
-            Span::raw("   "),
-            Span::styled("library ", Style::default().fg(DIM)),
-            Span::raw(format!("{} games", app.games.len())),
-        ]),
-        Line::from(vec![
-            Span::styled("drivers ", Style::default().fg(DIM)),
-            Span::raw(format!("{}", app.drivers.len())),
-            Span::raw("   "),
-            Span::styled("containers ", Style::default().fg(DIM)),
-            Span::raw(format!("{}", app.containers.len())),
-            Span::raw("   "),
-            Span::styled("root ", Style::default().fg(DIM)),
-            Span::raw(root),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(summary), columns[1]);
-}
-
-/// Replace a leading `$HOME` with `~` so the header root stays short.
-fn shorten_root(path: &str, home: Option<&str>) -> String {
-    let Some(home) = home.filter(|home| !home.is_empty()) else {
-        return path.to_string();
-    };
-    if path == home {
-        return "~".to_string();
-    }
-    match path.strip_prefix(home).and_then(|rest| rest.strip_prefix('/')) {
-        Some(rest) => format!("~/{rest}"),
-        None => path.to_string(),
+    if app.help_open {
+        widgets::help_overlay(frame, &theme);
     }
 }
 
-/// Shorten a driver path under `$HOME` the same way the header root does.
-fn shorten_driver_path(path: &str, home: Option<&str>) -> String {
-    shorten_root(path, home)
-}
-
-/// Location shown for a driver, shared by the list row and the details pane.
-fn driver_location(driver: &tdeck_core::DriverProfile, home: Option<&str>) -> String {
-    if driver.kind == tdeck_core::DriverKind::System {
-        "host Vulkan".to_string()
-    } else {
-        shorten_driver_path(&driver.path.display().to_string(), home)
-    }
-}
-
-fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
-    let tabs = [
-        Tab::Library,
-        Tab::Containers,
-        Tab::Drivers,
-        Tab::Hub,
-        Tab::Logs,
-    ]
-    .iter()
-        .map(|tab| format!("[{}] {}", tab.number(), tab.title()))
-        .collect::<Vec<_>>();
-    let tabs = Tabs::new(tabs)
-        .select(app.tab.number().saturating_sub(1))
-        .style(Style::default().fg(DIM))
-        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-        .divider(" · ");
-    frame.render_widget(tabs, area);
-}
-
-fn draw_library(frame: &mut Frame, area: Rect, app: &App) {
-    let columns =
-        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).split(area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(" Games ");
-    if app.games.is_empty() {
-        let hint = Paragraph::new(vec![
-            Line::from("No game profiles yet."),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("put <id>.toml into {}", app.paths.games_dir().display()),
-                Style::default().fg(DIM),
-            )),
-        ])
-        .block(block)
-        .wrap(Wrap { trim: true });
-        frame.render_widget(hint, columns[0]);
-        draw_details(frame, columns[1], app, None);
+fn draw_header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 || area.width == 0 {
         return;
     }
+    let home = std::env::var("HOME").ok();
+    let root = shorten_root(&app.paths.root().display().to_string(), home.as_deref());
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" {BRAND} "), theme.title(true)),
+        Span::styled("cockpit", Style::default().fg(theme.dim)),
+        Span::raw("  "),
+        Span::styled(
+            format!("v{}", tdeck_core::VERSION),
+            Style::default().fg(theme.dim),
+        ),
+    ])];
+    if area.height > 1 {
+        lines.push(Line::from(vec![
+            Span::styled(" session ", Style::default().fg(theme.dim)),
+            Span::styled(
+                app.session.mode.label().to_string(),
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled("  games ", Style::default().fg(theme.dim)),
+            Span::raw(app.games.len().to_string()),
+            Span::styled("  drivers ", Style::default().fg(theme.dim)),
+            Span::raw(app.drivers.len().to_string()),
+            Span::styled("  containers ", Style::default().fg(theme.dim)),
+            Span::raw(format!("{}/{}", app.running_count(), app.containers.len())),
+            Span::styled("  root ", Style::default().fg(theme.dim)),
+            Span::raw(root),
+        ]));
+    }
+    if area.height > 2 {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(theme.border),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme.base()), area);
+}
 
-    let items: Vec<ListItem> = app
-        .games
+fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = widgets::pane("Navigation", app.focus == Pane::Sidebar, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).split(inner);
+
+    let mut nav = Vec::new();
+    for tab in Tab::ALL {
+        let count = match tab {
+            Tab::Launch => app.games.len(),
+            Tab::Containers => app.containers.len(),
+            Tab::DriversHub => app.drivers.len(),
+            Tab::Settings => app.settings_rows.len(),
+            Tab::Logs => app.filtered_log().len(),
+        };
+        let running = match tab {
+            Tab::Containers => Some(app.running_count() > 0),
+            Tab::Launch => Some(app.launching),
+            _ => None,
+        };
+        nav.push(widgets::tree_row(
+            &format!("{} {}", tab.number(), tab.title()),
+            Some(count),
+            tab == app.tab,
+            running,
+            theme,
+        ));
+    }
+    frame.render_widget(Paragraph::new(nav), rows[0]);
+
+    draw_summary(frame, rows[1], app, theme);
+}
+
+fn draw_summary(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        "SUMMARY",
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let driver = app.selected_driver_name().unwrap_or("no driver");
+    let verdict = match &app.driver_test {
+        Some(report) if report.name.as_str() == driver => {
+            if report.ok {
+                "ok"
+            } else {
+                "failed"
+            }
+        }
+        Some(report) => {
+            if report.ok {
+                "ok"
+            } else {
+                "failed"
+            }
+        }
+        None => "untested",
+    };
+    let verdict_style = if verdict == "ok" {
+        Style::default().fg(theme.ok)
+    } else if verdict == "failed" {
+        Style::default().fg(theme.danger)
+    } else {
+        Style::default().fg(theme.dim)
+    };
+    lines.push(Line::from(vec![
+        Span::styled("driver ", Style::default().fg(theme.dim)),
+        Span::raw(driver.to_string()),
+        Span::raw(" · "),
+        Span::styled(verdict, verdict_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("containers ", Style::default().fg(theme.dim)),
+        Span::raw(format!(
+            "{}/{} running",
+            app.running_count(),
+            app.containers.len()
+        )),
+    ]));
+
+    let width = area.width;
+    let mem = app
+        .telemetry
+        .as_ref()
+        .map(|telemetry| telemetry.memory_used_percent())
+        .unwrap_or(0);
+    lines.push(widgets::gauge_line(
+        "RAM",
+        f64::from(mem) / 100.0,
+        &format!("{mem}%"),
+        width,
+    ));
+
+    if let Some(progress) = &app.download_progress {
+        let ratio = progress_ratio(progress);
+        lines.push(widgets::gauge_line(
+            "download",
+            ratio,
+            &progress.stage,
+            width,
+        ));
+    }
+    if app.task_busy() {
+        let label = app.task_label.as_deref().unwrap_or("task");
+        lines.push(widgets::gauge_line("task", 0.5, label, width));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.pane())
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn draw_workspace(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    theme: &Theme,
+    breakpoint: Breakpoint,
+    inspector_visible: bool,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (content_area, strip_area) =
+        if inspector_visible || area.height <= 6 || breakpoint == Breakpoint::Wide {
+            (area, None)
+        } else {
+            let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).split(area);
+            (rows[0], Some(rows[1]))
+        };
+
+    if content_area.height == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(content_area);
+    let tabs: Vec<(u8, &str)> = Tab::ALL
         .iter()
-        .map(|game| {
-            let driver_ok = app.drivers.iter().any(|d| d.name == game.driver);
+        .map(|tab| (tab.number(), tab.title()))
+        .collect();
+    let active = app.tab.number().saturating_sub(1) as usize;
+    let strip = widgets::tab_strip(&tabs, active, rows[0].width);
+    frame.render_widget(Paragraph::new(strip).style(theme.base()), rows[0]);
+
+    match app.tab {
+        Tab::Launch => draw_launch(frame, rows[1], app, theme),
+        Tab::Containers => draw_containers(frame, rows[1], app, theme),
+        Tab::DriversHub => draw_drivers_hub(frame, rows[1], app, theme),
+        Tab::Settings => draw_settings(frame, rows[1], app, theme),
+        Tab::Logs => draw_logs(frame, rows[1], app, theme),
+    }
+
+    if let Some(strip_area) = strip_area {
+        draw_compact_inspector(frame, strip_area, app, theme);
+    }
+}
+
+fn draw_launch(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 {
+        return;
+    }
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(3),
+    ])
+    .split(area);
+
+    let list_and_details =
+        Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)]).split(rows[1]);
+
+    frame.render_widget(
+        Paragraph::new(search_line(
+            "Search games",
+            &app.game_search,
+            matches!(app.search_focus, Some(crate::app::SearchField::Games)),
+            theme,
+        )),
+        rows[0],
+    );
+
+    let games = app.filtered_games();
+    let items: Vec<ListItem> = games
+        .iter()
+        .filter_map(|index| app.games.get(*index).map(|game| (index, game)))
+        .map(|(_, game)| {
+            let driver_ok = app.drivers.iter().any(|driver| driver.name == game.driver);
             ListItem::new(vec![
                 Line::from(Span::styled(
                     game.title.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(vec![
                     Span::styled(
                         if driver_ok { "  " } else { "! " },
-                        Style::default().fg(WARN),
+                        Style::default().fg(theme.warn),
                     ),
                     Span::styled(
                         format!("{} · {}", game.driver, game.container),
-                        Style::default().fg(DIM),
+                        Style::default().fg(theme.dim),
                     ),
                 ]),
             ])
         })
         .collect();
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(widgets::empty_state("No games match this search.", theme))
+                .block(widgets::pane("Games", app.focus == Pane::Workspace, theme)),
+            list_and_details[0],
+        );
+    } else {
+        let list = List::new(items)
+            .block(widgets::pane(
+                &format!("Games ({})", games.len()),
+                app.focus == Pane::Workspace,
+                theme,
+            ))
+            .highlight_style(
+                Style::default()
+                    .bg(theme.accent)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        let mut state = ListState::default().with_selected(Some(app.selected));
+        frame.render_stateful_widget(list, list_and_details[0], &mut state);
+    }
 
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    let mut state = ListState::default().with_selected(Some(app.selected));
-    frame.render_stateful_widget(list, columns[0], &mut state);
+    draw_game_details(frame, list_and_details[1], app, theme);
 
-    draw_details(frame, columns[1], app, app.selected_game());
+    draw_quick_launch(frame, rows[2], app, theme);
 }
 
-fn draw_details(frame: &mut Frame, area: Rect, app: &App, game: Option<&tdeck_core::GameConfig>) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(" Details ");
-
-    let Some(game) = game else {
-        frame.render_widget(
-            Paragraph::new("Select a game.")
-                .style(Style::default().fg(DIM))
-                .block(block),
-            area,
-        );
-        return;
-    };
-
-    let container = app.containers.iter().find(|c| c.name == game.container);
-    let driver = app.drivers.iter().find(|d| d.name == game.driver);
-    let mut lines = vec![
-        Line::from(Span::styled(
-            game.title.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(game.id.clone(), Style::default().fg(DIM))),
-        Line::from(""),
-        field("Executable", &game.executable),
-    ];
-    if let Some(description) = &game.description {
-        lines.push(field("About", description));
-    }
-    lines.push(field(
-        "Container",
-        &match container {
-            Some(c) => format!("{} ({}, {} games)", c.name, c.arch.as_str(), c.game_count),
-            None => format!("{} (missing)", game.container),
-        },
-    ));
-    lines.push(field(
-        "Driver",
-        &match driver {
-            Some(d) => format!("{} ({})", d.name, d.kind.as_str()),
-            None => format!("{} (missing)", game.driver),
-        },
-    ));
-    lines.push(field("DXVK", game.dxvk.as_deref().unwrap_or("not managed")));
-    lines.push(field("Runner", &game.runner));
-    lines.push(field("Resolution", &game.resolution));
-    lines.push(field("Wine arch", game.arch.as_str()));
-
-    if !game.env.is_empty() {
+fn draw_game_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = widgets::pane("Details", app.focus == Pane::Inspector, theme);
+    let inner_width = block.inner(area).width as usize;
+    let mut lines = Vec::new();
+    if let Some(game) = app.selected_game() {
+        lines.push(Line::from(Span::styled(
+            truncate_end(&game.title, inner_width),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            game.id.clone(),
+            Style::default().fg(theme.dim),
+        )));
+        lines.push(field("Executable", &game.executable, theme));
+        lines.push(field("Container", &game.container, theme));
+        lines.push(field("Driver", &game.driver, theme));
+        lines.push(field("Runner", &game.runner, theme));
+        lines.push(field(
+            "DXVK",
+            game.dxvk.as_deref().unwrap_or("not managed"),
+            theme,
+        ));
+        lines.push(field("Resolution", &game.resolution, theme));
+        lines.push(field("Wine arch", game.arch.as_str(), theme));
+        if let Some(description) = &game.description {
+            lines.push(field("About", description, theme));
+        }
+        if !game.env.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Environment",
+                Style::default().fg(theme.accent),
+            )));
+            for (key, value) in &game.env {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {key}="), Style::default().fg(theme.dim)),
+                    Span::styled(value.clone(), Style::default().fg(theme.ok)),
+                ]));
+            }
+        }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Environment",
-            Style::default().fg(ACCENT),
+            "Enter launch · e edit · t tweaks · d driver · c container · y runner · x dxvk",
+            Style::default().fg(theme.dim),
         )));
-        for (key, value) in &game.env {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {key}="), Style::default().fg(DIM)),
-                Span::styled(value.clone(), Style::default().fg(Color::Green)),
-            ]));
-        }
+    } else {
+        lines.push(widgets::empty_state("Select a game profile.", theme));
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Enter launches · e edit · t tweaks · d cycles driver · c cycles container · y cycles runner · Tab switches to Logs",
-        Style::default().fg(DIM),
-    )));
-
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
+            .style(theme.pane())
             .wrap(Wrap { trim: false }),
         area,
     );
 }
 
-fn field(label: &str, value: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<12}"), Style::default().fg(DIM)),
-        Span::raw(value.to_string()),
-    ])
+fn draw_quick_launch(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = widgets::pane("Quick Test", false, theme);
+    let mark = widgets::toggle_mark(app.benchmark_hud);
+    let exe = if app.ad_hoc_exe.is_empty() {
+        "(enter a path with r)".to_string()
+    } else {
+        app.ad_hoc_exe.clone()
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Run .exe ", Style::default().fg(theme.accent)),
+            Span::raw(exe),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{mark} "), Style::default().fg(theme.ok)),
+            Span::styled(
+                "Benchmark HUD (DXVK_HUD=fps,gpuload,devinfo)",
+                Style::default().fg(theme.dim),
+            ),
+        ]),
+    ];
+    if let Some(status) = &app.ad_hoc_status {
+        lines.push(Line::from(Span::styled(
+            status.clone(),
+            Style::default().fg(theme.warn),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(theme.pane())
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
-fn draw_containers(frame: &mut Frame, area: Rect, app: &App) {
-    let columns =
-        Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)]).split(area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(format!(" Containers ({}) ", app.containers.len()));
-    if app.containers.is_empty() {
-        let hint = Paragraph::new(vec![
-            Line::from("No Wine containers yet."),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Press n to create one.",
-                Style::default().fg(DIM),
-            )),
-        ])
-        .block(block)
-        .wrap(Wrap { trim: true });
-        frame.render_widget(hint, columns[0]);
-        draw_container_details(frame, columns[1], app, None);
+fn draw_containers(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 {
         return;
     }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    frame.render_widget(
+        Paragraph::new(search_line(
+            "Search containers",
+            &app.container_search,
+            matches!(app.search_focus, Some(crate::app::SearchField::Containers)),
+            theme,
+        )),
+        rows[0],
+    );
 
-    let items: Vec<ListItem> = app
-        .containers
+    let columns =
+        Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)]).split(rows[1]);
+
+    let containers = app.filtered_containers();
+    let items: Vec<ListItem> = containers
         .iter()
-        .enumerate()
+        .filter_map(|index| {
+            app.containers
+                .get(*index)
+                .map(|container| (index, container))
+        })
         .map(|(index, container)| {
-            let status = app.container_status(index);
+            let status = app.container_status(*index);
             let (badge, badge_style) = if status.running {
                 (
                     format!("[running {} proc]", status.processes),
-                    Style::default().fg(Color::Green),
+                    Style::default().fg(theme.ok),
                 )
             } else {
-                ("[stopped]".to_string(), Style::default().fg(DIM))
+                ("[stopped]".to_string(), Style::default().fg(theme.dim))
             };
-            let defaults = container_defaults_summary(container);
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(
                         container.name.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                     ),
                     Span::raw("  "),
                     Span::styled(badge, badge_style),
@@ -357,26 +502,153 @@ fn draw_containers(frame: &mut Frame, area: Rect, app: &App) {
                         container.arch.as_str(),
                         container.game_count
                     ),
-                    Style::default().fg(DIM),
+                    Style::default().fg(theme.dim),
                 )),
-                Line::from(Span::styled(defaults, Style::default().fg(DIM))),
+                Line::from(Span::styled(
+                    container_defaults_summary(container),
+                    Style::default().fg(theme.dim),
+                )),
             ])
         })
         .collect();
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(widgets::empty_state(
+                "No containers match this search.",
+                theme,
+            ))
+            .block(widgets::pane(
+                "Containers",
+                app.focus == Pane::Workspace,
+                theme,
+            )),
+            columns[0],
+        );
+    } else {
+        let list = List::new(items)
+            .block(widgets::pane(
+                &format!("Containers ({})", containers.len()),
+                app.focus == Pane::Workspace,
+                theme,
+            ))
+            .highlight_style(
+                Style::default()
+                    .bg(theme.accent)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        let mut state = ListState::default().with_selected(Some(app.selected_container));
+        frame.render_stateful_widget(list, columns[0], &mut state);
+    }
 
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    let mut state = ListState::default().with_selected(Some(app.selected_container));
-    frame.render_stateful_widget(list, columns[0], &mut state);
+    draw_container_details(frame, columns[1], app, theme);
+}
 
-    draw_container_details(frame, columns[1], app, app.selected_container());
+fn draw_container_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = widgets::pane("Container Details", app.focus == Pane::Inspector, theme);
+    let inner_width = block.inner(area).width as usize;
+    let mut lines = Vec::new();
+    if let Some(container) = app.selected_container_info() {
+        let index = app
+            .containers
+            .iter()
+            .position(|entry| entry.name == container.name)
+            .unwrap_or(app.selected_container);
+        let status = app.container_status(index);
+        lines.push(Line::from(Span::styled(
+            truncate_end(&container.name, inner_width),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            truncate_start(&container.path.display().to_string(), inner_width),
+            Style::default().fg(theme.dim),
+        )));
+        lines.push(field(
+            "Status",
+            &if status.running {
+                format!("running ({} processes)", status.processes)
+            } else {
+                "stopped".to_string()
+            },
+            theme,
+        ));
+        lines.push(field("Arch", container.arch.as_str(), theme));
+        lines.push(field("Games", &container.game_count.to_string(), theme));
+        lines.push(field(
+            "Driver",
+            container.default_driver.as_deref().unwrap_or("system"),
+            theme,
+        ));
+        lines.push(field(
+            "Runner",
+            container.default_runner.as_deref().unwrap_or("default"),
+            theme,
+        ));
+        lines.push(field(
+            "DXVK",
+            container.default_dxvk.as_deref().unwrap_or("not managed"),
+            theme,
+        ));
+        lines.push(field(
+            "Resolution",
+            container
+                .default_resolution
+                .as_deref()
+                .unwrap_or("1280x720"),
+            theme,
+        ));
+        lines.push(field(
+            "Windows",
+            container
+                .windows_version
+                .as_deref()
+                .unwrap_or("not recorded"),
+            theme,
+        ));
+        lines.push(field(
+            "Services",
+            container.services_mode.as_deref().unwrap_or("default"),
+            theme,
+        ));
+        lines.push(field(
+            "Perf preset",
+            container
+                .default_perf_preset
+                .map(|preset| preset.label())
+                .unwrap_or("Balanced"),
+            theme,
+        ));
+        if !container.drive_maps.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Drives",
+                Style::default().fg(theme.accent),
+            )));
+            for map in &container.drive_maps {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {}: ", map.letter),
+                        Style::default().fg(theme.dim),
+                    ),
+                    Span::raw(map.target.clone()),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter desktop · f files · w winecfg · g regedit · c cmd · r .exe · d driver · y runner · x dxvk",
+            Style::default().fg(theme.dim),
+        )));
+    } else {
+        lines.push(widgets::empty_state("Select a container.", theme));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(theme.pane())
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn container_defaults_summary(container: &tdeck_core::ContainerInfo) -> String {
@@ -390,309 +662,1073 @@ fn container_defaults_summary(container: &tdeck_core::ContainerInfo) -> String {
     format!("{driver} · {runner} · {dxvk} · {resolution}")
 }
 
-fn draw_container_details(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    container: Option<&tdeck_core::ContainerInfo>,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(" Container Details ");
-
-    let Some(container) = container else {
-        frame.render_widget(
-            Paragraph::new("Select a container.")
-                .style(Style::default().fg(DIM))
-                .block(block),
-            area,
-        );
+fn draw_drivers_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 {
         return;
-    };
-    let inner_width = block.inner(area).width as usize;
-
-    let status = app
-        .containers
-        .iter()
-        .position(|entry| entry.name == container.name)
-        .map(|index| app.container_status(index))
-        .unwrap_or_default();
-    let status_text = if status.running {
-        format!("running ({} processes)", status.processes)
-    } else {
-        "stopped".to_string()
-    };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            container.name.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            truncate_start(&container.path.display().to_string(), inner_width),
-            Style::default().fg(DIM),
-        )),
-        Line::from(""),
-        field("Arch", container.arch.as_str()),
-        field("Games", &container.game_count.to_string()),
-        field("Status", &status_text),
-        field(
-            "Driver",
-            container.default_driver.as_deref().unwrap_or("system"),
-        ),
-        field(
-            "Runner",
-            container.default_runner.as_deref().unwrap_or("default"),
-        ),
-        field(
-            "DXVK",
-            container.default_dxvk.as_deref().unwrap_or("not managed"),
-        ),
-        field(
-            "Resolution",
-            container
-                .default_resolution
-                .as_deref()
-                .unwrap_or("1280x720"),
-        ),
-        field(
-            "Windows",
-            container
-                .windows_version
-                .as_deref()
-                .unwrap_or("not recorded"),
-        ),
-        field(
-            "Services",
-            container.services_mode.as_deref().unwrap_or("default"),
-        ),
-        field(
-            "Perf preset",
-            container
-                .default_perf_preset
-                .map(|preset| preset.label())
-                .unwrap_or("Balanced"),
-        ),
-    ];
-    if !container.drive_maps.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Drives",
-            Style::default().fg(ACCENT),
-        )));
-        for map in &container.drive_maps {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {}: ", map.letter), Style::default().fg(DIM)),
-                Span::raw(map.target.clone()),
-            ]));
-        }
     }
-    let actions = [
-        ("Enter", "Desktop"),
-        ("f", "Files"),
-        ("w", "WineCfg"),
-        ("g", "Regedit"),
-        ("c", "Cmd"),
-        ("d", "Driver"),
-        ("r", "Run .exe"),
-        ("y", "Runner"),
-        ("x", "DXVK"),
-        ("t", "Tweaks"),
-        ("k", "Kill"),
-        ("K", "Kill all"),
-        ("n", "New"),
-    ];
-    let action_count = fitted_hint_count(&actions, inner_width, " · ");
-    let action_line = actions[..action_count]
-        .iter()
-        .map(|(key, label)| format!("{key} {label}"))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        action_line,
-        Style::default().fg(DIM),
-    )));
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(6),
+    ])
+    .split(area);
 
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
+        Paragraph::new(search_line(
+            "Search drivers",
+            &app.driver_search,
+            matches!(app.search_focus, Some(crate::app::SearchField::Drivers)),
+            theme,
+        )),
+        rows[0],
     );
-}
 
-/// Bordered list of isolated drivers plus the last ICD test result.
-fn draw_drivers(frame: &mut Frame, area: Rect, app: &App) {
     let columns =
-        Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)]).split(area);
+        Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)]).split(rows[1]);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(format!(" Drivers ({}) ", app.drivers.len()));
-    if app.drivers.is_empty() {
-        let hint = Paragraph::new(vec![
-            Line::from("No drivers imported yet."),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Press i on Library to import one.",
-                Style::default().fg(DIM),
-            )),
-        ])
-        .block(block)
-        .wrap(Wrap { trim: true });
-        frame.render_widget(hint, columns[0]);
-        draw_driver_details(frame, columns[1], app, None);
-        return;
-    }
-
-    let home = std::env::var("HOME").ok();
-    let items: Vec<ListItem> = app
-        .drivers
+    let drivers = app.filtered_drivers();
+    let items: Vec<ListItem> = drivers
         .iter()
-        .map(|driver| {
-            let location = driver_location(driver, home.as_deref());
+        .filter_map(|index| app.drivers.get(*index).map(|driver| (index, driver)))
+        .map(|(_, driver)| {
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(
                         driver.name.clone(),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                     ),
                     Span::raw("  "),
-                    Span::styled(driver.kind.as_str(), Style::default().fg(ACCENT)),
+                    Span::styled(
+                        driver.kind.as_str().to_string(),
+                        Style::default().fg(theme.accent),
+                    ),
                 ]),
-                Line::from(Span::styled(location, Style::default().fg(DIM))),
+                Line::from(Span::styled(
+                    driver_location(driver),
+                    Style::default().fg(theme.dim),
+                )),
             ])
         })
         .collect();
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(widgets::empty_state("No drivers match this search.", theme)).block(
+                widgets::pane("Drivers", app.focus == Pane::Workspace, theme),
+            ),
+            columns[0],
+        );
+    } else {
+        let list = List::new(items)
+            .block(widgets::pane(
+                &format!("Drivers ({})", drivers.len()),
+                app.focus == Pane::Workspace,
+                theme,
+            ))
+            .highlight_style(
+                Style::default()
+                    .bg(theme.accent)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        let mut state = ListState::default().with_selected(Some(app.selected_driver));
+        frame.render_stateful_widget(list, columns[0], &mut state);
+    }
 
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    let mut state = ListState::default().with_selected(Some(app.selected_driver));
-    frame.render_stateful_widget(list, columns[0], &mut state);
-
-    draw_driver_details(frame, columns[1], app, app.drivers.get(app.selected_driver));
+    draw_driver_details(frame, columns[1], app, theme);
+    draw_hub(frame, rows[2], app, theme);
 }
 
-fn draw_driver_details(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    driver: Option<&tdeck_core::DriverProfile>,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(" Driver Details ");
-
-    let Some(driver) = driver else {
-        frame.render_widget(
-            Paragraph::new("Select a driver.")
-                .style(Style::default().fg(DIM))
-                .block(block),
-            area,
-        );
-        return;
-    };
-
-    let home = std::env::var("HOME").ok();
-    let location = driver_location(driver, home.as_deref());
-    let mut lines = vec![
-        Line::from(Span::styled(
+fn draw_driver_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = widgets::pane("ICD Test", app.focus == Pane::Inspector, theme);
+    let mut lines = Vec::new();
+    if let Some(driver) = app.drivers.get(app.selected_driver) {
+        lines.push(Line::from(Span::styled(
             driver.name.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        field("Kind", driver.kind.as_str()),
-        field("API", &driver.api_version),
-        field("Path", &location),
-    ];
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(field("Kind", driver.kind.as_str(), theme));
+        lines.push(field("API", &driver.api_version, theme));
+        lines.push(field("Path", &driver_location(driver), theme));
+    } else {
+        lines.push(widgets::empty_state("Select a driver.", theme));
+    }
 
     if let Some(report) = &app.driver_test {
-        let verdict = if report.ok { "OK" } else { "FAILED" };
-        let verdict_style = if report.ok {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        let (verdict, style) = if report.ok {
+            (
+                "OK",
+                Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+            )
         } else {
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            (
+                "FAILED",
+                Style::default()
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD),
+            )
         };
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Result",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(field("State", &app.driver_test_driver));
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<12}", "Verdict"), Style::default().fg(DIM)),
-            Span::styled(verdict, verdict_style),
+            Span::styled(format!("{} ", report.name), Style::default().fg(theme.dim)),
+            Span::styled(verdict, style),
         ]));
-        lines.push(field("ICD", ok_label(report.icd_ok)));
-        lines.push(field("Library", ok_label(report.library_ok)));
-        lines.push(field("Vulkaninfo", ok_label(report.vulkaninfo_ok)));
+        lines.push(field("ICD", ok_label(report.icd_ok), theme));
+        lines.push(field("Library", ok_label(report.library_ok), theme));
+        lines.push(field("Vulkaninfo", ok_label(report.vulkaninfo_ok), theme));
         if let Some(code) = report.exit_code {
-            lines.push(field("Exit code", &code.to_string()));
+            lines.push(field("Exit code", &code.to_string(), theme));
         }
         if !report.message.is_empty() {
-            lines.push(field("Message", &report.message));
+            lines.push(field("Message", &report.message, theme));
         }
         if !report.output.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Output",
-                Style::default().fg(ACCENT),
-            )));
             for output in report.output.lines().take(MAX_DRIVER_OUTPUT_LINES) {
                 lines.push(Line::from(Span::styled(
                     format!("  {output}"),
-                    Style::default().fg(DIM),
+                    Style::default().fg(theme.dim),
                 )));
             }
         }
-    }
-
-    let system = tdeck_core::system_wine_candidates();
-    if !system.is_empty() {
+    } else {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "SYSTEM RUNNERS",
-            Style::default().fg(ACCENT),
+            "v or Enter runs the Vulkan ICD test.",
+            Style::default().fg(theme.dim),
         )));
-        for wine in system.iter().take(4) {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {} → ", wine.label), Style::default().fg(DIM)),
-                Span::raw(shorten_root(
-                    &wine.wine.display().to_string(),
-                    home.as_deref(),
-                )),
-            ]));
-        }
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "v test ICD · Up/Down select",
-        Style::default().fg(DIM),
-    )));
-
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
+            .style(theme.pane())
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 {
+        return;
+    }
+    let block = widgets::pane(
+        &format!("Hub sources ({})", app.hub_sources.len()),
+        false,
+        theme,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(inner);
+    let items: Vec<ListItem> = app
+        .hub_sources
+        .iter()
+        .map(|source| {
+            let location = source
+                .repo
+                .as_deref()
+                .or(source.url.as_deref())
+                .unwrap_or("no repo or URL");
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    source.name.clone(),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    hub_kind_label(source.kind),
+                    Style::default().fg(theme.magenta),
+                ),
+                Span::raw("  "),
+                Span::styled(location.to_string(), Style::default().fg(theme.dim)),
+            ]))
+        })
+        .collect();
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(widgets::empty_state(
+                "No hub sources. Press H to add one.",
+                theme,
+            )),
+            rows[0],
+        );
+    } else {
+        let list = List::new(items)
+            .highlight_style(
+                Style::default()
+                    .bg(theme.accent)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        let mut state = ListState::default().with_selected(Some(app.selected_hub));
+        frame.render_stateful_widget(list, rows[0], &mut state);
+    }
+
+    let mut footer = vec![Span::styled(
+        "V versions · i install latest · r refresh · H add source",
+        Style::default().fg(theme.dim),
+    )];
+    if let Some(progress) = &app.download_progress {
+        footer.push(Span::raw("  "));
+        footer.push(Span::styled(
+            format!("{} {}", progress.stage, progress.item_name),
+            Style::default().fg(theme.accent),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(footer)), rows[1]);
+}
+
+fn draw_settings(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let title = format!(
+        "Settings · {}/{} · {}",
+        app.settings_index + 1,
+        app.settings_rows.len(),
+        if app.settings_target_game() {
+            "game profile"
+        } else {
+            "container defaults"
+        }
+    );
+    let block = widgets::pane(&title, app.focus == Pane::Workspace, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let visible = inner.height as usize;
+    let scroll = if app.settings_index < app.settings_scroll {
+        app.settings_index
+    } else if app.settings_index >= app.settings_scroll + visible {
+        app.settings_index + 1 - visible
+    } else {
+        app.settings_scroll
+    };
+    let end = (scroll + visible).min(app.settings_rows.len());
+    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(scroll));
+    let mut last_section = "";
+    for (index, row) in app
+        .settings_rows
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(end.saturating_sub(scroll))
+    {
+        if row.section != last_section {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                row.section.to_string(),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            last_section = row.section;
+        }
+        let value = match row.kind {
+            SettingKind::Toggle => widgets::toggle_mark(row.value == "on").to_string(),
+            SettingKind::Choice => widgets::choice(&row.value),
+            SettingKind::Number => format!("‹ {} ›", row.value),
+            SettingKind::Text => row.value.clone(),
+            SettingKind::Action => "[ run ]".to_string(),
+        };
+        lines.push(widgets::setting_row(
+            &row.label,
+            &value,
+            setting_kind_label(row.kind),
+            index == app.settings_index,
+            inner.width,
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(widgets::empty_state("No settings available.", theme));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.pane())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn setting_kind_label(kind: SettingKind) -> &'static str {
+    match kind {
+        SettingKind::Toggle => "toggle",
+        SettingKind::Choice => "choice",
+        SettingKind::Text => "text",
+        SettingKind::Number => "number",
+        SettingKind::Action => "action",
+    }
+}
+
+fn draw_logs(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+
+    let mut chips: Vec<Span> = vec![Span::styled("filter ", Style::default().fg(theme.dim))];
+    for filter in LogFilter::ALL {
+        let style = if filter == app.log_filter {
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.dim)
+        };
+        chips.push(Span::styled(format!(" {} ", filter.label()), style));
+        chips.push(Span::raw(" "));
+    }
+    chips.push(Span::styled(
+        format!(" · {} lines", app.filtered_log().len()),
+        Style::default().fg(theme.dim),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(chips)), rows[0]);
+
+    let block = widgets::pane(
+        if app.launching {
+            "Launch log — running"
+        } else {
+            "Logs"
+        },
+        app.focus == Pane::Workspace,
+        theme,
+    );
+    let inner = block.inner(rows[1]);
+    frame.render_widget(block, rows[1]);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let filtered = app.filtered_log();
+    let total = filtered.len();
+    let height = inner.height as usize;
+    let window = height.max(1);
+    let max_scroll = total.saturating_sub(window);
+    let scroll = app.log_scroll.min(max_scroll);
+    let end = total.saturating_sub(scroll);
+    let start = end.saturating_sub(window);
+    let lines: Vec<Line> = filtered[start..end]
+        .iter()
+        .map(|line| Line::from(Span::styled((*line).to_string(), log_style(line, theme))))
+        .collect();
+    if lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(widgets::empty_state("No log lines yet.", theme)),
+            inner,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+}
+
+fn log_style(line: &str, theme: &Theme) -> Style {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("failure")
+        || lower.contains("panic")
+        || lower.contains("could not")
+    {
+        Style::default().fg(theme.danger)
+    } else if lower.contains("warn") || lower.contains("stderr") || lower.contains("missing") {
+        Style::default().fg(theme.warn)
+    } else if line.starts_with("──") {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text)
+    }
+}
+
+fn draw_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    match app.tab {
+        Tab::Launch => {
+            if let Some(game) = app.selected_game() {
+                let block = widgets::pane("Game Inspector", app.focus == Pane::Inspector, theme);
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        game.title.clone(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    )),
+                    field("Executable", &game.executable, theme),
+                    field("Container", &game.container, theme),
+                    field("Driver", &game.driver, theme),
+                    field("Runner", &game.runner, theme),
+                    field("Resolution", &game.resolution, theme),
+                    field("DXVK", game.dxvk.as_deref().unwrap_or("not managed"), theme),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Quick actions",
+                        Style::default().fg(theme.accent),
+                    )),
+                    field("Enter", "launch", theme),
+                    field("t", "tweaks editor", theme),
+                    field("e", "edit profile", theme),
+                    field("Del", "delete profile", theme),
+                ];
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("{} settings rows", app.settings_rows.len()),
+                    Style::default().fg(theme.dim),
+                )));
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(block)
+                        .style(theme.pane())
+                        .wrap(Wrap { trim: true }),
+                    area,
+                );
+            } else {
+                inspector_empty(frame, area, "No game selected.", theme);
+            }
+        }
+        Tab::Containers => {
+            draw_container_details(frame, area, app, theme);
+        }
+        Tab::DriversHub => {
+            if let Some(source) = app.selected_hub_source() {
+                let block = widgets::pane("Hub Source", app.focus == Pane::Inspector, theme);
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        source.name.clone(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    )),
+                    field("Kind", hub_kind_label(source.kind), theme),
+                    field("Repo", source.repo.as_deref().unwrap_or("-"), theme),
+                    field("URL", source.url.as_deref().unwrap_or("-"), theme),
+                ];
+                if let Some(description) = &source.description {
+                    lines.push(field("About", description, theme));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "V versions · i latest · r refresh",
+                    Style::default().fg(theme.dim),
+                )));
+                if let Some(progress) = &app.download_progress {
+                    lines.push(Line::from(""));
+                    lines.push(widgets::gauge_line(
+                        &progress.stage,
+                        progress_ratio(progress),
+                        &progress.item_name,
+                        area.width,
+                    ));
+                }
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(block)
+                        .style(theme.pane())
+                        .wrap(Wrap { trim: true }),
+                    area,
+                );
+            } else if let Some(driver) = app.drivers.get(app.selected_driver) {
+                let block = widgets::pane("Driver", app.focus == Pane::Inspector, theme);
+                let lines = vec![
+                    Line::from(Span::styled(
+                        driver.name.clone(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    )),
+                    field("Kind", driver.kind.as_str(), theme),
+                    field("API", &driver.api_version, theme),
+                    field("Path", &driver_location(driver), theme),
+                ];
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(block)
+                        .style(theme.pane())
+                        .wrap(Wrap { trim: true }),
+                    area,
+                );
+            } else {
+                inspector_empty(frame, area, "Select a driver or hub source.", theme);
+            }
+        }
+        Tab::Settings => {
+            if let Some(row) = app.settings_rows.get(app.settings_index) {
+                let block = widgets::pane("Setting Help", app.focus == Pane::Inspector, theme);
+                let lines = vec![
+                    Line::from(Span::styled(
+                        row.label.clone(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        row.section.to_string(),
+                        Style::default().fg(theme.accent),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        setting_kind_label(row.kind).to_string(),
+                        Style::default().fg(theme.dim),
+                    )),
+                    Line::from(Span::styled(
+                        row.help.clone(),
+                        Style::default().fg(theme.text),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Enter/Space edit · ←/→ cycle · Del remove",
+                        Style::default().fg(theme.dim),
+                    )),
+                ];
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(block)
+                        .style(theme.pane())
+                        .wrap(Wrap { trim: true }),
+                    area,
+                );
+            } else {
+                inspector_empty(frame, area, "No setting selected.", theme);
+            }
+        }
+        Tab::Logs => {
+            let block = widgets::pane("Telemetry", app.focus == Pane::Inspector, theme);
+            let mut lines = Vec::new();
+            if let Some(telemetry) = &app.telemetry {
+                lines.push(field(
+                    "RAM",
+                    &format!("{}%", telemetry.memory_used_percent()),
+                    theme,
+                ));
+                lines.push(field(
+                    "CPU",
+                    &format!("{} MHz", telemetry.cpu_avg_mhz()),
+                    theme,
+                ));
+                if let Some(gpu) = telemetry.gpu_freq_mhz {
+                    lines.push(field("GPU", &format!("{gpu} MHz"), theme));
+                }
+                lines.push(field(
+                    "Wine procs",
+                    &telemetry.wine_processes.to_string(),
+                    theme,
+                ));
+                lines.push(field(
+                    "Box64 procs",
+                    &telemetry.box64_processes.to_string(),
+                    theme,
+                ));
+            } else {
+                lines.push(widgets::empty_state("Telemetry not collected yet.", theme));
+            }
+            lines.push(Line::from(""));
+            if !app.doctor_lines.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Doctor",
+                    Style::default().fg(theme.accent),
+                )));
+                for line in app.doctor_lines.iter().take(8) {
+                    lines.push(Line::from(Span::styled(
+                        truncate_end(line, area.width.saturating_sub(2) as usize),
+                        Style::default().fg(theme.dim),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "d runs the doctor.",
+                    Style::default().fg(theme.dim),
+                )));
+            }
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(block)
+                    .style(theme.pane())
+                    .wrap(Wrap { trim: true }),
+                area,
+            );
+        }
+    }
+}
+
+fn draw_compact_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let block = widgets::pane("Inspector", false, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let text = match app.tab {
+        Tab::Launch => app
+            .selected_game()
+            .map(|game| format!("{} · {} · {}", game.title, game.driver, game.container))
+            .unwrap_or_else(|| "no game selected".to_string()),
+        Tab::Containers => app
+            .selected_container_info()
+            .map(|container| {
+                format!(
+                    "{} · {} · {}",
+                    container.name,
+                    container.arch.as_str(),
+                    container_defaults_summary(container)
+                )
+            })
+            .unwrap_or_else(|| "no container selected".to_string()),
+        Tab::DriversHub => app
+            .selected_driver_name()
+            .map(|name| format!("driver {name} · {} sources", app.hub_sources.len()))
+            .unwrap_or_else(|| "no driver selected".to_string()),
+        Tab::Settings => app
+            .settings_rows
+            .get(app.settings_index)
+            .map(|row| format!("{}: {}", row.label, row.help))
+            .unwrap_or_else(|| "no setting selected".to_string()),
+        Tab::Logs => app
+            .log
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "no log lines".to_string()),
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_end(&text, inner.width as usize),
+            Style::default().fg(theme.dim),
+        )),
+        inner,
+    );
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, app: &App, theme: &Theme, narrow: bool) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mode = match app.mode() {
+        Mode::Normal => "NORMAL",
+        Mode::Edit => "EDIT",
+        Mode::Busy => "BUSY",
+    };
+    let hints = status_hints(app);
+    let mut lines = widgets::status_bar(
+        mode,
+        &app.launch_target(),
+        &hints,
+        area.width,
+        narrow,
+        theme,
+    );
+    if lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme.base()), area);
+}
+
+fn status_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    let mut hints: Vec<(&str, &str)> = vec![("Tab", "pane"), ("1-5", "view"), ("?", "help")];
+    match app.tab {
+        Tab::Launch => {
+            hints.push(("Enter", "launch"));
+            hints.push(("↑↓/jk", "nav"));
+            hints.push(("t", "tweaks"));
+            hints.push(("z", "sidebar"));
+            hints.push(("q", "quit"));
+        }
+        Tab::Containers => {
+            hints.push(("Enter", "desktop"));
+            hints.push(("f/w/g/c", "tools"));
+            hints.push(("k", "kill"));
+            hints.push(("d/y/x", "defaults"));
+            hints.push(("q", "quit"));
+        }
+        Tab::DriversHub => {
+            hints.push(("Enter/v", "test ICD"));
+            hints.push(("V", "versions"));
+            hints.push(("i", "install"));
+            hints.push(("r", "refresh"));
+            hints.push(("q", "quit"));
+        }
+        Tab::Settings => {
+            hints.push(("↑↓/jk", "row"));
+            hints.push(("←/→", "value"));
+            hints.push(("Enter", "edit"));
+            hints.push(("d", "doctor"));
+            hints.push(("q", "quit"));
+        }
+        Tab::Logs => {
+            hints.push(("↑↓/jk", "scroll"));
+            hints.push(("←/→", "filter"));
+            hints.push(("q", "quit"));
+        }
+    }
+    hints
+}
+
+// ── overlays ────────────────────────────────────────────────────────────────
+
+fn draw_modal(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
+    let popup = centered_rect(area, 64, 55, 24, 7);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            format!(" {} ", form.title),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(theme.pane());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, field) in form.fields.iter().enumerate() {
+        let active = index == form.active;
+        let value_style = if active {
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let label_style = if active {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.dim)
+        };
+        let mut value = field.value.clone();
+        if active && field.choices.is_empty() {
+            value.push('▌');
+        }
+        let mut spans = vec![
+            Span::styled(format!("{:<14}", format!("{}:", field.label)), label_style),
+            Span::styled(value, value_style),
+        ];
+        if !field.choices.is_empty() {
+            spans.push(Span::styled("  [←/→]", Style::default().fg(theme.dim)));
+        }
+        lines.push(Line::from(spans));
+        if !field.hint.is_empty() && active {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", field.hint),
+                Style::default().fg(theme.dim),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        form.hint.clone(),
+        Style::default().fg(theme.warn),
+    )));
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::default()
+                .fg(theme.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.pane())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_tweaks_editor(frame: &mut Frame, area: Rect, editor: &TweaksEditor, theme: &Theme) {
+    let popup = centered_rect(area, 74, 84, 40, 10);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            format!(
+                " {} · {}/{} ",
+                editor.title,
+                editor.active + 1,
+                editor.fields.len()
+            ),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(theme.pane());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).split(inner);
+    let visible = chunks[0].height as usize;
+    let scroll = if visible == 0 || editor.fields.is_empty() {
+        editor.scroll.min(editor.fields.len())
+    } else if editor.active < editor.scroll {
+        editor.active
+    } else if editor.active >= editor.scroll + visible {
+        editor.active + 1 - visible
+    } else {
+        editor.scroll
+    };
+    let end = (scroll + visible).min(editor.fields.len());
+    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(scroll));
+    for (index, tweak) in editor
+        .fields
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(end.saturating_sub(scroll))
+    {
+        let active = index == editor.active;
+        let value_style = if active {
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let label_style = if active {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.dim)
+        };
+        let mut value = tweak.value.clone();
+        if tweak.kind == TweakFieldKind::Choice && value.is_empty() {
+            value = "(default)".to_string();
+        }
+        if active && tweak.kind == TweakFieldKind::Text {
+            value.push('▌');
+        }
+        let mut spans = vec![
+            Span::styled(format!("{:<22}", format!("{}:", tweak.label)), label_style),
+            Span::styled(value, value_style),
+        ];
+        if tweak.kind == TweakFieldKind::Choice {
+            spans.push(Span::styled("  [←/→]", Style::default().fg(theme.dim)));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme.pane()), chunks[0]);
+
+    let mut footer = vec![Line::from(Span::styled(
+        editor.hint.clone(),
+        Style::default().fg(theme.dim),
+    ))];
+    if let Some(error) = &editor.error {
+        footer.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::default()
+                .fg(theme.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(tweak) = editor.fields.get(editor.active) {
+        footer.push(Line::from(Span::styled(
+            tweak.hint.clone(),
+            Style::default().fg(theme.dim),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(footer)
+            .style(theme.pane())
+            .wrap(Wrap { trim: true }),
+        chunks[1],
+    );
+}
+
+fn draw_version_picker(frame: &mut Frame, area: Rect, picker: &VersionPicker, theme: &Theme) {
+    let popup = centered_rect(area, 72, 70, 40, 9);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            format!(" Releases · {} ", picker.source.name),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(theme.pane());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if picker.loading {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "Loading releases…",
+                    Style::default().fg(theme.accent),
+                )),
+                Line::from(Span::styled(
+                    "The lookup runs in the background; Esc closes.",
+                    Style::default().fg(theme.dim),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    }
+    if let Some(error) = &picker.error {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    format!("error: {error}"),
+                    Style::default().fg(theme.danger),
+                )),
+                Line::from(Span::styled(
+                    "Esc close · i latest release",
+                    Style::default().fg(theme.dim),
+                )),
+            ])
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+    if picker.versions.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "No releases found.",
+                    Style::default().fg(theme.text),
+                )),
+                Line::from(Span::styled(
+                    "Esc close · i latest release",
+                    Style::default().fg(theme.dim),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    }
+
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
+    let items: Vec<ListItem> = picker
+        .versions
+        .iter()
+        .map(|version| {
+            let mut title = vec![Span::styled(
+                version.tag.clone(),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )];
+            if let Some(published) = version.published_at.as_deref() {
+                title.push(Span::raw("  "));
+                title.push(Span::styled(
+                    published_label(published),
+                    Style::default().fg(theme.dim),
+                ));
+            }
+            ListItem::new(vec![
+                Line::from(title),
+                Line::from(Span::styled(
+                    version_assets(picker, version),
+                    Style::default().fg(theme.dim),
+                )),
+            ])
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default().with_selected(Some(picker.selected));
+    frame.render_stateful_widget(list, chunks[0], &mut state);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Up/Down select · Enter install exact tag · i latest · Esc close",
+            Style::default().fg(theme.dim),
+        )))
+        .wrap(Wrap { trim: true }),
+        chunks[1],
+    );
+}
+
+fn inspector_empty(frame: &mut Frame, area: Rect, text: &str, theme: &Theme) {
+    let block = widgets::pane("Inspector", false, theme);
+    frame.render_widget(
+        Paragraph::new(widgets::empty_state(text, theme))
+            .block(block)
+            .style(theme.pane()),
+        area,
+    );
+}
+
+// ── small helpers ──────────────────────────────────────────────────────────
+
+fn field(label: &str, value: &str, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<12}"), Style::default().fg(theme.dim)),
+        Span::styled(value.to_string(), Style::default().fg(theme.text)),
+    ])
+}
+
+fn search_line(label: &str, value: &str, focused: bool, theme: &Theme) -> Line<'static> {
+    let mut text = value.to_string();
+    if focused {
+        text.push('▌');
+    }
+    Line::from(vec![
+        Span::styled(format!(" {label}: "), Style::default().fg(theme.accent)),
+        Span::styled(
+            if text.is_empty() {
+                "(press / to search)".to_string()
+            } else {
+                text
+            },
+            Style::default().fg(if focused { theme.text } else { theme.dim }),
+        ),
+    ])
+}
+
+fn centered_rect(
+    area: Rect,
+    percent_x: u32,
+    percent_y: u32,
+    min_width: u16,
+    min_height: u16,
+) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return area;
+    }
+    let width = ((area.width as u32 * percent_x) / 100)
+        .max(u32::from(min_width))
+        .min(u32::from(area.width)) as u16;
+    let height = ((area.height as u32 * percent_y) / 100)
+        .max(u32::from(min_height))
+        .min(u32::from(area.height)) as u16;
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+fn progress_ratio(progress: &DownloadProgress) -> f64 {
+    if let Some(percent) = progress.percent {
+        return (percent as f64 / 100.0).clamp(0.0, 1.0);
+    }
+    if progress.stage == "Downloading" {
+        0.5
+    } else {
+        1.0
+    }
 }
 
 fn ok_label(ok: bool) -> &'static str {
@@ -703,470 +1739,13 @@ fn ok_label(ok: bool) -> &'static str {
     }
 }
 
-fn draw_hub(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DIM))
-        .title(format!(
-            " Remote Hub - {} sources · v pick version · i latest ",
-            app.hub_sources.len()
-        ));
-
-    if app.hub_sources.is_empty() {
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from("No hub sources available."),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Press / to install a custom owner/repo or URL.",
-                    Style::default().fg(DIM),
-                )),
-            ])
-            .block(block)
-            .wrap(Wrap { trim: true }),
-            area,
-        );
-        return;
-    }
-
-    let items: Vec<ListItem> = app
-        .hub_sources
-        .iter()
-        .map(|source| {
-            let kind_style = match source.kind {
-                tdeck_core::HubKind::Driver => Style::default().fg(ACCENT),
-                tdeck_core::HubKind::Runner => Style::default().fg(Color::Green),
-                tdeck_core::HubKind::Dxvk => Style::default().fg(Color::Magenta),
-            };
-            let location = source
-                .repo
-                .as_deref()
-                .or(source.url.as_deref())
-                .unwrap_or("no repo or URL");
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled(
-                        source.name.clone(),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(hub_kind_label(source.kind), kind_style),
-                ]),
-                Line::from(Span::styled(location.to_string(), Style::default().fg(DIM))),
-            ];
-            if let Some(description) = &source.description {
-                lines.push(Line::from(Span::styled(
-                    description.clone(),
-                    Style::default().fg(DIM),
-                )));
-            }
-            ListItem::new(lines)
-        })
-        .collect();
-
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    let mut state = ListState::default().with_selected(Some(app.selected_hub));
-    frame.render_stateful_widget(list, area, &mut state);
-}
-
-fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
-    let title = if app.launching {
-        " Launch log — running ".to_string()
+fn driver_location(driver: &tdeck_core::DriverProfile) -> String {
+    if driver.kind == tdeck_core::DriverKind::System {
+        "host Vulkan".to_string()
     } else {
-        " Launch log ".to_string()
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.launching { ACCENT } else { DIM }))
-        .title(title);
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = app
-        .log
-        .iter()
-        .map(|line| {
-            let style = if line.starts_with("[stderr]") {
-                Style::default().fg(WARN)
-            } else if line.starts_with("launch failed") {
-                Style::default().fg(Color::Red)
-            } else if line.starts_with("── ") {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            Line::from(Span::styled(line.clone(), style))
-        })
-        .collect();
-    let scroll = lines.len().saturating_sub(inner_height.max(1)) as u16;
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .scroll((scroll, 0))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
-}
-
-fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(progress) = &app.download_progress else {
-        return;
-    };
-    let frame_index = (app.progress_started_at.elapsed().as_millis() / 120) as usize;
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(ACCENT))
-        .ratio(progress_ratio(progress, frame_index))
-        .label(Span::raw(progress_label(progress, frame_index)));
-    // Center the bar inside the reserved three-row slot.
-    let gauge_area = Rect {
-        y: area.y + area.height / 2,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(gauge, gauge_area);
-}
-
-fn progress_label(progress: &DownloadProgress, frame_index: usize) -> String {
-    if progress.stage == "Downloading" {
-        match progress.total_bytes {
-            Some(total) if total > 0 => {
-                let percent = progress
-                    .percent
-                    .map(|value| value.round().clamp(0.0, 100.0) as u16)
-                    .unwrap_or_else(|| {
-                        ((progress.downloaded_bytes as f64 / total as f64) * 100.0)
-                            .round()
-                            .clamp(0.0, 100.0) as u16
-                    });
-                format!(
-                    "[Downloading {}] {}% ({})",
-                    progress.item_name,
-                    percent,
-                    download_summary(progress.downloaded_bytes, total, progress.speed_bps)
-                )
-            }
-            _ => {
-                let dots = ["", ".", "..", "..."][frame_index % 4];
-                format!(
-                    "[Downloading {}] {} downloaded{}",
-                    progress.item_name,
-                    format_bytes(progress.downloaded_bytes),
-                    dots
-                )
-            }
-        }
-    } else {
-        format!("[{} {}]", progress.stage, progress.item_name)
+        let home = std::env::var("HOME").ok();
+        shorten_root(&driver.path.display().to_string(), home.as_deref())
     }
-}
-
-fn progress_ratio(progress: &DownloadProgress, frame_index: usize) -> f64 {
-    if let Some(percent) = progress.percent {
-        return (percent as f64 / 100.0).clamp(0.0, 1.0);
-    }
-    if progress.stage == "Downloading" {
-        // Unknown total: sweep a segment so the bar still reads as active.
-        (frame_index % 20) as f64 / 20.0
-    } else {
-        1.0
-    }
-}
-
-fn download_summary(downloaded: u64, total: u64, speed_bps: u64) -> String {
-    const MB: u64 = 1024 * 1024;
-    let size = if downloaded < MB || total < MB {
-        format!("{} / {}", format_bytes(downloaded), format_bytes(total))
-    } else {
-        format!(
-            "{:.1} / {:.1} MB",
-            downloaded as f64 / MB as f64,
-            total as f64 / MB as f64
-        )
-    };
-    format!("{size} | {}", format_speed(speed_bps))
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * 1024;
-    if bytes < KB {
-        format!("{bytes} B")
-    } else if bytes < MB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    }
-}
-
-fn format_speed(bytes_per_second: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * 1024;
-    if bytes_per_second == 0 {
-        "0 B/s".to_string()
-    } else if bytes_per_second < KB {
-        format!("{bytes_per_second} B/s")
-    } else if bytes_per_second < MB {
-        format!("{:.1} KB/s", bytes_per_second as f64 / KB as f64)
-    } else {
-        format!("{:.1} MB/s", bytes_per_second as f64 / MB as f64)
-    }
-}
-
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let status = if app.task_busy() {
-        Line::from(vec![
-            Span::styled("task: ", Style::default().fg(ACCENT)),
-            Span::styled(
-                app.task_label
-                    .clone()
-                    .unwrap_or_else(|| "running".to_string()),
-                Style::default().fg(Color::White),
-            ),
-            Span::raw("  "),
-            Span::styled(app.status.clone(), Style::default().fg(WARN)),
-        ])
-    } else if app.status.is_empty() {
-        Line::from(Span::styled("ready", Style::default().fg(DIM)))
-    } else {
-        Line::from(Span::styled(app.status.clone(), Style::default().fg(WARN)))
-    };
-    frame.render_widget(
-        Paragraph::new(vec![status, footer_hints(app.tab, area.width as usize)]),
-        area,
-    );
-}
-
-fn footer_hints(tab: Tab, width: usize) -> Line<'static> {
-    let entries: &[(&str, &str)] = match tab {
-        Tab::Library => &[
-            ("Up/Down", "select"),
-            ("Enter", "launch"),
-            ("a", "add"),
-            ("n", "new container"),
-            ("i", "import"),
-            ("m", "hub"),
-            ("e", "edit"),
-            ("t", "tweaks"),
-            ("Del", "delete"),
-            ("y", "runner"),
-            ("x", "dxvk"),
-            ("d/c", "driver/container"),
-            ("1-5/Tab", "tabs"),
-            ("q", "quit"),
-        ],
-        Tab::Containers => &[
-            ("Up/Down", "select"),
-            ("Enter", "desktop"),
-            ("f", "files"),
-            ("w", "winecfg"),
-            ("g", "regedit"),
-            ("c", "cmd"),
-            ("k", "kill"),
-            ("K", "kill all"),
-            ("n", "new"),
-            ("d/D", "driver"),
-            ("r", "run .exe"),
-            ("y/Y", "runner"),
-            ("x/X", "dxvk"),
-            ("Del", "delete"),
-            ("t", "tweaks"),
-            ("1-5/Tab", "tabs"),
-            ("q", "quit"),
-        ],
-        Tab::Drivers => &[
-            ("Up/Down", "select"),
-            ("v", "test ICD"),
-            ("1-5/Tab", "tabs"),
-            ("q", "quit"),
-        ],
-        Tab::Hub => &[
-            ("Up/Down", "select"),
-            ("Enter", "versions"),
-            ("v", "versions"),
-            ("i", "latest"),
-            ("r", "refresh"),
-            ("/", "custom"),
-            ("1-5/Tab", "tabs"),
-            ("q", "quit"),
-        ],
-        Tab::Logs => &[("1-5/Tab", "tabs"), ("q", "quit")],
-    };
-    let visible = fitted_hint_count(entries, width, "  ");
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for (index, (key, label)) in entries.iter().take(visible).enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::styled(*key, Style::default().fg(ACCENT)));
-        spans.push(Span::raw(format!(" {label}")));
-    }
-    Line::from(spans)
-}
-
-/// How many whole hints fit inside `width`, including the separators between
-/// them. Entries past the returned count are omitted, never clipped.
-fn fitted_hint_count(entries: &[(&str, &str)], width: usize, separator: &str) -> usize {
-    let separator_width = separator.chars().count();
-    let mut used = 0usize;
-    let mut count = 0usize;
-    for (key, label) in entries {
-        let entry_width = key.chars().count() + 1 + label.chars().count();
-        let total = if count == 0 {
-            entry_width
-        } else {
-            separator_width + entry_width
-        };
-        if used + total > width {
-            break;
-        }
-        used += total;
-        count += 1;
-    }
-    count
-}
-
-/// Keep the tail of a long path so the container name stays visible.
-fn truncate_start(text: &str, width: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= width {
-        return text.to_string();
-    }
-    if width <= 3 {
-        return ".".repeat(width);
-    }
-    let tail: String = chars[chars.len() - (width - 3)..].iter().collect();
-    format!("...{tail}")
-}
-
-fn draw_version_picker(frame: &mut Frame, area: Rect, picker: &VersionPicker) {
-    let width = ((area.width as u32 * 72) / 100)
-        .max(40)
-        .min(area.width as u32) as u16;
-    let height = ((area.height as u32 * 70) / 100)
-        .max(9)
-        .min(area.height as u32) as u16;
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            format!(" Releases · {} ", picker.source.name),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    if picker.loading {
-        let lines = vec![
-            Line::from(Span::styled(
-                "Loading releases…",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "The lookup runs in the background; Esc closes.",
-                Style::default().fg(DIM),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-        return;
-    }
-
-    if let Some(error) = &picker.error {
-        let lines = vec![
-            Line::from(Span::styled(
-                format!("error: {error}"),
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Esc close · i latest release",
-                Style::default().fg(DIM),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-        return;
-    }
-
-    if picker.versions.is_empty() {
-        let lines = vec![
-            Line::from("No releases found."),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Esc close · i latest release",
-                Style::default().fg(DIM),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-        return;
-    }
-
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
-
-    let items: Vec<ListItem> = picker
-        .versions
-        .iter()
-        .map(|version| {
-            let mut title = vec![Span::styled(
-                version.tag.clone(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )];
-            if let Some(published) = version.published_at.as_deref() {
-                title.push(Span::raw("  "));
-                title.push(Span::styled(
-                    published_label(published),
-                    Style::default().fg(DIM),
-                ));
-            }
-            ListItem::new(vec![
-                Line::from(title),
-                Line::from(Span::styled(
-                    version_assets(picker, version),
-                    Style::default().fg(DIM),
-                )),
-            ])
-        })
-        .collect();
-
-    let list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    let mut state = ListState::default().with_selected(Some(picker.selected));
-    frame.render_stateful_widget(list, chunks[0], &mut state);
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "Up/Down select · Enter install exact tag · i latest · Esc close",
-            Style::default().fg(DIM),
-        )))
-        .wrap(Wrap { trim: true }),
-        chunks[1],
-    );
 }
 
 fn published_label(value: &str) -> String {
@@ -1208,211 +1787,151 @@ fn is_box64_source(source: &HubSource) -> bool {
             .unwrap_or(false)
 }
 
-fn draw_modal(frame: &mut Frame, area: Rect, form: &Form) {
-    let width = ((area.width as u32 * 64) / 100)
-        .max(24)
-        .min(area.width as u32) as u16;
-    let height = ((area.height as u32 * 55) / 100)
-        .max(7)
-        .min(area.height as u32) as u16;
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let modal_area = Rect {
-        x,
-        y,
-        width,
-        height,
+/// Replace a leading `$HOME` with `~` so paths stay short.
+fn shorten_root(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|home| !home.is_empty()) else {
+        return path.to_string();
     };
-
-    frame.render_widget(Clear, modal_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            format!(" {} ", form.title),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(modal_area);
-    frame.render_widget(block, modal_area);
-
-    let mut lines: Vec<Line> = Vec::new();
-    for (index, field) in form.fields.iter().enumerate() {
-        let active = index == form.active;
-        let value_style = if active {
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let label_style = if active {
-            value_style
-        } else {
-            Style::default().fg(DIM)
-        };
-        let mut value = field.value.clone();
-        if active && field.choices.is_empty() {
-            value.push('▌');
-        }
-        let mut spans = vec![
-            Span::styled(format!("{:<14}", format!("{}:", field.label)), label_style),
-            Span::styled(value, value_style),
-        ];
-        if !field.choices.is_empty() {
-            let hint_style = if active {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(DIM)
-            };
-            spans.push(Span::styled("  [←/→]", hint_style));
-        }
-        lines.push(Line::from(spans));
+    if path == home {
+        return "~".to_string();
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        form.hint.clone(),
-        Style::default().fg(WARN),
-    )));
-    if let Some(error) = &form.error {
-        lines.push(Line::from(Span::styled(
-            format!("error: {error}"),
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-        )));
+    match path
+        .strip_prefix(home)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_string(),
     }
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-/// Full-screen-ish editor for every Mod Menu / Engine Room knob. Only the rows
-/// that fit are rendered; the window follows the active row and PageUp/PageDown.
-fn draw_tweaks_editor(frame: &mut Frame, area: Rect, editor: &TweaksEditor) {
-    let width = ((area.width as u32 * 74) / 100)
-        .max(40)
-        .min(area.width as u32) as u16;
-    let height = ((area.height as u32 * 84) / 100)
-        .max(10)
-        .min(area.height as u32) as u16;
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            format!(
-                " {} · {}/{} ",
-                editor.title,
-                editor.active + 1,
-                editor.fields.len()
-            ),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).split(inner);
-    let visible = chunks[0].height as usize;
-    let scroll = if visible == 0 || editor.fields.is_empty() {
-        editor.scroll.min(editor.fields.len())
-    } else if editor.active < editor.scroll {
-        editor.active
-    } else if editor.active >= editor.scroll + visible {
-        editor.active + 1 - visible
-    } else {
-        editor.scroll
-    };
-    let end = (scroll + visible).min(editor.fields.len());
-
-    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(scroll));
-    for (index, tweak) in editor
-        .fields
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(end.saturating_sub(scroll))
-    {
-        let active = index == editor.active;
-        let value_style = if active {
-            Style::default()
-                .bg(Color::Rgb(20, 55, 70))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let label_style = if active {
-            value_style
-        } else {
-            Style::default().fg(DIM)
-        };
-        let mut value = tweak.value.clone();
-        if tweak.kind == TweakFieldKind::Choice && value.is_empty() {
-            value = "(default)".to_string();
-        }
-        if active && tweak.kind == TweakFieldKind::Text {
-            value.push('▌');
-        }
-        let mut spans = vec![
-            Span::styled(format!("{:<22}", format!("{}:", tweak.label)), label_style),
-            Span::styled(value, value_style),
-        ];
-        if tweak.kind == TweakFieldKind::Choice {
-            let hint_style = if active {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(DIM)
-            };
-            spans.push(Span::styled("  [←/→]", hint_style));
-        }
-        lines.push(Line::from(spans));
+/// Keep the tail of a long path so the container name stays visible.
+fn truncate_start(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
     }
-    frame.render_widget(Paragraph::new(lines), chunks[0]);
-
-    let mut footer = vec![Line::from(Span::styled(
-        editor.hint.clone(),
-        Style::default().fg(DIM),
-    ))];
-    if let Some(error) = &editor.error {
-        footer.push(Line::from(Span::styled(
-            format!("error: {error}"),
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-        )));
-    } else if let Some(tweak) = editor.fields.get(editor.active) {
-        footer.push(Line::from(Span::styled(
-            tweak.hint.clone(),
-            Style::default().fg(DIM),
-        )));
-    } else {
-        footer.push(Line::from(""));
+    if width <= 3 {
+        return ".".repeat(width);
     }
-    frame.render_widget(
-        Paragraph::new(footer).wrap(Wrap { trim: true }),
-        chunks[1],
-    );
+    let tail: String = chars[chars.len() - (width - 3)..].iter().collect();
+    format!("...{tail}")
+}
+
+/// Truncate from the right, appending an ellipsis when it does not fit.
+fn truncate_end(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let head: String = chars[..width - 3].iter().collect();
+    format!("{head}...")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_hint_count, shorten_driver_path, shorten_root, truncate_start};
+    use super::{draw, shorten_root, truncate_end, truncate_start};
+    use crate::app::{App, Tab};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+    use tdeck_core::DeckPaths;
+
+    fn render_app(cols: u16, rows: u16) -> (tempfile::TempDir, App, Terminal<TestBackend>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let app = App::new(paths).unwrap();
+        let backend = TestBackend::new(cols, rows);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        (tmp, app, terminal)
+    }
+
+    fn row_text(buffer: &Buffer, y: u16, cols: u16) -> String {
+        let mut text = String::new();
+        for x in 0..cols {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text
+    }
+
+    fn rows_text(buffer: &Buffer, cols: u16, rows: u16) -> Vec<String> {
+        (0..rows).map(|y| row_text(buffer, y, cols)).collect()
+    }
+
+    #[test]
+    fn cockpit_renders_at_three_sizes() {
+        for (cols, rows) in [(55u16, 24u16), (90, 28), (130, 36)] {
+            let (_tmp, _app, terminal) = render_app(cols, rows);
+            let buffer = terminal.backend().buffer();
+            let text = rows_text(buffer, cols, rows);
+
+            assert!(
+                text.iter().any(|line| line.contains("Launch & Games")),
+                "active tab title missing at {cols}x{rows}"
+            );
+
+            let normal_rows: Vec<usize> = text
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.contains("NORMAL"))
+                .map(|(index, _)| index)
+                .collect();
+            assert!(
+                !normal_rows.is_empty(),
+                "status bar missing at {cols}x{rows}"
+            );
+            for &row in &normal_rows {
+                assert!(
+                    text[row].chars().count() <= cols as usize,
+                    "status line wider than {cols} at {cols}x{rows}"
+                );
+            }
+
+            let status_rows = if cols < 85 { 2 } else { 1 };
+            let bottom = rows as usize - 1;
+            assert!(
+                normal_rows
+                    .iter()
+                    .any(|row| *row >= bottom + 1 - status_rows),
+                "status bar not in the bottom {status_rows} row(s) at {cols}x{rows}"
+            );
+            assert!(
+                !text[bottom + 1 - status_rows - 1].contains("NORMAL"),
+                "status bar spills above its {status_rows}-row slot at {cols}x{rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_tab_renders_rows() {
+        let (_tmp, mut app, _terminal) = render_app(90, 28);
+        app.set_tab(Tab::Settings);
+        let index = app
+            .settings_rows
+            .iter()
+            .position(|row| row.label == "DPI")
+            .expect("DPI setting exists");
+        app.settings_index = index;
+        app.settings_scroll = index.saturating_sub(1);
+
+        let backend = TestBackend::new(90, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rows_text(terminal.backend().buffer(), 90, 28);
+        assert!(
+            text.iter().any(|line| line.contains("DPI")),
+            "settings row not rendered: {text:?}"
+        );
+    }
 
     #[test]
     fn roots_under_home_are_shortened() {
         let home = Some("/data/data/com.termux/files/home");
-        assert_eq!(
-            shorten_root("/data/data/com.termux/files/home", home),
-            "~"
-        );
+        assert_eq!(shorten_root("/data/data/com.termux/files/home", home), "~");
         assert_eq!(
             shorten_root("/data/data/com.termux/files/home/.local/share/tdeck", home),
             "~/.local/share/tdeck"
@@ -1420,16 +1939,6 @@ mod tests {
         assert_eq!(shorten_root("/sdcard/tdeck", home), "/sdcard/tdeck");
         assert_eq!(shorten_root("/home/other", Some("")), "/home/other");
         assert_eq!(shorten_root("/home/other", None), "/home/other");
-    }
-
-    #[test]
-    fn hints_are_omitted_whole_when_width_runs_out() {
-        let entries = [("Enter", "desktop"), ("f", "files"), ("k", "kill")];
-        assert_eq!(fitted_hint_count(&entries, 0, "  "), 0);
-        assert_eq!(fitted_hint_count(&entries, 13, "  "), 1);
-        assert_eq!(fitted_hint_count(&entries, 15, "  "), 1);
-        assert_eq!(fitted_hint_count(&entries, 22, "  "), 2);
-        assert_eq!(fitted_hint_count(&entries, 100, "  "), 3);
     }
 
     #[test]
@@ -1444,32 +1953,9 @@ mod tests {
     }
 
     #[test]
-    fn driver_paths_under_home_are_shortened() {
-        assert_eq!(
-            shorten_driver_path(
-                "/data/data/com.termux/files/home/.local/share/termux-deck/drivers/turnip",
-                Some("/data/data/com.termux/files/home")
-            ),
-            "~/.local/share/termux-deck/drivers/turnip"
-        );
-        assert_eq!(
-            shorten_driver_path("/opt/drivers/turnip", Some("/data/data/com.termux/files/home")),
-            "/opt/drivers/turnip"
-        );
-        assert_eq!(
-            shorten_driver_path("/opt/drivers/turnip", None),
-            "/opt/drivers/turnip"
-        );
-    }
-
-    #[test]
-    fn system_runner_paths_under_home_are_shortened() {
-        assert_eq!(
-            shorten_root(
-                "/data/data/com.termux/files/home/.local/share/termux-deck/runners/system-wine/bin/wine",
-                Some("/data/data/com.termux/files/home")
-            ),
-            "~/.local/share/termux-deck/runners/system-wine/bin/wine"
-        );
+    fn long_labels_keep_the_head() {
+        assert_eq!(truncate_end("abcdef", 3), "...");
+        assert_eq!(truncate_end("short", 24), "short");
+        assert_eq!(truncate_end("abcdefgh", 6), "abc...");
     }
 }

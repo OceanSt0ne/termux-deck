@@ -156,6 +156,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         &spec.runtime.wine,
         spec.runtime.wrapper.as_deref(),
     );
+    env::normalize_library_path(&mut child_env, spec.prefix);
 
     Ok(LaunchPlan {
         program,

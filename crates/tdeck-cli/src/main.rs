@@ -88,6 +88,14 @@ enum Command {
     List,
     /// Show detected session, components and environment
     Doctor,
+    /// Launch the terminal cockpit directly
+    Tui,
+    /// Check host runtime dependencies and optionally install them
+    Deps {
+        /// Install missing host packages with pkg/apt
+        #[arg(long)]
+        repair: bool,
+    },
     /// Manage isolated Wine containers
     Container {
         #[command(subcommand)]
@@ -258,6 +266,11 @@ fn run() -> Result<u8> {
         }) => import(&paths, &name, &source, force),
         Some(Command::List) => list(&paths),
         Some(Command::Doctor) => doctor(&paths),
+        Some(Command::Tui) => {
+            tdeck_tui::run(paths)?;
+            Ok(0)
+        }
+        Some(Command::Deps { repair }) => deps(&paths, repair),
         Some(Command::Container { action }) => match action {
             ContainerCommand::List => container_list(&paths),
             ContainerCommand::Desktop { name, launch } => container_desktop(&paths, &name, &launch),
@@ -814,6 +827,22 @@ fn frontend(paths: DeckPaths, force_tui: bool, force_gui: bool) -> Result<u8> {
     Ok(0)
 }
 
+fn deps(paths: &DeckPaths, repair: bool) -> Result<u8> {
+    let report = tdeck_core::bootstrap::ensure_system_deps(paths, repair);
+    println!("runtime deps");
+    for (label, value) in report.lines() {
+        println!("  {label:<14} {value}");
+    }
+    if !report.installed.is_empty() {
+        println!("installed: {}", report.installed.join(" "));
+    }
+    Ok(if report.all_ok() || !report.installed.is_empty() {
+        0
+    } else {
+        2
+    })
+}
+
 fn doctor(paths: &DeckPaths) -> Result<u8> {
     let session = detect();
     let (games, errors) = load_games_report(&paths.games_dir());
@@ -937,6 +966,10 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
             "no-pkg"
         );
     }
+    println!("runtime deps");
+    for (label, value) in tdeck_core::system_deps::report_lines() {
+        println!("  {label:<14} {value}");
+    }
     let shmem = prefix_dir().join("lib/libandroid-shmem.so");
     println!(
         "{:<13} {}",
@@ -984,6 +1017,27 @@ mod tests {
     #[test]
     fn tui_and_gui_conflict() {
         assert!(Cli::try_parse_from(["tdeck", "--tui", "--gui"]).is_err());
+    }
+
+    #[test]
+    fn tui_subcommand_parses() {
+        let cli = Cli::try_parse_from(["tdeck", "tui"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Tui)));
+    }
+
+    #[test]
+    fn deps_subcommand_parses() {
+        let cli = Cli::try_parse_from(["tdeck", "deps"]).unwrap();
+        match cli.command {
+            Some(Command::Deps { repair }) => assert!(!repair),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tdeck", "deps", "--repair"]).unwrap();
+        match cli.command {
+            Some(Command::Deps { repair }) => assert!(repair),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

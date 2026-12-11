@@ -145,6 +145,10 @@ pub fn build_with(
         env.insert(key.clone(), value.clone());
     }
 
+    // Even a game override cannot drop the Termux libraries from the loader
+    // search path or leave an empty segment behind.
+    normalize_library_path(&mut env, spec.prefix);
+
     // mobox's patched esync maps its shared memory into `$PREFIX/tmp`.
     if env.get("WINEESYNC").map(String::as_str) == Some("1") {
         env.entry("WINEESYNC_TERMUX".into())
@@ -238,6 +242,39 @@ fn merge_path_list(first: &str, second: &str) -> String {
         }
     }
     parts.join(":")
+}
+
+/// Put `dir` first in `LD_LIBRARY_PATH`, removing empty and duplicate parts.
+pub fn prepend_library_path(env: &mut BTreeMap<String, String>, dir: &Path) {
+    let dir = dir.to_string_lossy();
+    if dir.is_empty() {
+        return;
+    }
+    let existing = env.get("LD_LIBRARY_PATH").map(String::as_str).unwrap_or("");
+    let merged = merge_path_list(dir.as_ref(), existing);
+    if !merged.is_empty() {
+        env.insert("LD_LIBRARY_PATH".into(), merged);
+    }
+}
+
+/// Make `$PREFIX/lib` the last `LD_LIBRARY_PATH` entry and drop empty parts.
+///
+/// The path is never left empty and no existing entries are removed.
+pub fn normalize_library_path(env: &mut BTreeMap<String, String>, prefix: &Path) {
+    let prefix_lib = prefix.join("lib").to_string_lossy().to_string();
+    let existing = env.get("LD_LIBRARY_PATH").map(String::as_str).unwrap_or("");
+
+    let mut parts: Vec<String> = Vec::new();
+    for part in existing.split(':') {
+        if part.is_empty() || part == prefix_lib.as_str() {
+            continue;
+        }
+        if !parts.iter().any(|existing| existing.as_str() == part) {
+            parts.push(part.to_string());
+        }
+    }
+    parts.push(prefix_lib);
+    env.insert("LD_LIBRARY_PATH".into(), parts.join(":"));
 }
 
 /// Put `library` first in `LD_PRELOAD`, keeping inherited entries and removing
@@ -425,6 +462,9 @@ pub fn apply_runtime_environment(
     }
     if let Some(wrapper) = wrapper {
         apply_box64_environment(env, wrapper);
+    }
+    if let Some(prefix) = env.get("PREFIX").map(|value| PathBuf::from(value.as_str())) {
+        normalize_library_path(env, &prefix);
     }
 }
 
@@ -978,5 +1018,56 @@ mod tests {
         assert_eq!(env["BOX64_DLSYM_ERROR"], "0");
         assert_eq!(env["BOX64_DYNAREC_MISSING"], "0");
         assert_eq!(env["BOX64_X11THREADS"], "1");
+    }
+
+    #[test]
+    fn library_path_is_never_empty_and_ends_in_prefix_lib() {
+        let prefix = Path::new("/prefix");
+        let empty_tweaks = BTreeMap::new();
+
+        // No driver/inherited LD_LIBRARY_PATH still yields a valid list.
+        let env = build_basic(prefix, &empty_tweaks, &BTreeMap::new(), &env_lookup(&[]));
+        assert_eq!(env["LD_LIBRARY_PATH"], "/prefix/lib");
+
+        // Empty segments are removed and $PREFIX/lib stays last even after a
+        // game profile tries to replace the whole list.
+        let game_env = BTreeMap::from([(
+            "LD_LIBRARY_PATH".to_string(),
+            ":/driver/lib::/prefix/lib:".to_string(),
+        )]);
+        let env = build_basic(prefix, &empty_tweaks, &game_env, &env_lookup(&[]));
+        assert_eq!(env["LD_LIBRARY_PATH"], "/driver/lib:/prefix/lib");
+
+        let game_env = BTreeMap::from([("LD_LIBRARY_PATH".to_string(), "/only".to_string())]);
+        let env = build_basic(prefix, &empty_tweaks, &game_env, &env_lookup(&[]));
+        assert_eq!(env["LD_LIBRARY_PATH"], "/only:/prefix/lib");
+
+        for value in [
+            env["LD_LIBRARY_PATH"].as_str(),
+            "/prefix/lib",
+            "/driver/lib:/prefix/lib",
+        ] {
+            let parts: Vec<&str> = value.split(':').collect();
+            assert!(!parts.is_empty());
+            assert!(parts.iter().all(|part| !part.is_empty()));
+            assert_eq!(parts.last().copied(), Some("/prefix/lib"));
+        }
+    }
+
+    #[test]
+    fn prepend_library_path_is_idempotent() {
+        let mut env = BTreeMap::from([(
+            "LD_LIBRARY_PATH".to_string(),
+            "/a:/b".to_string(),
+        )]);
+        let dir = Path::new("/runtime/lib");
+        prepend_library_path(&mut env, dir);
+        assert_eq!(env["LD_LIBRARY_PATH"], "/runtime/lib:/a:/b");
+        prepend_library_path(&mut env, dir);
+        assert_eq!(env["LD_LIBRARY_PATH"], "/runtime/lib:/a:/b");
+
+        let mut empty = BTreeMap::new();
+        prepend_library_path(&mut empty, dir);
+        assert_eq!(empty["LD_LIBRARY_PATH"], "/runtime/lib");
     }
 }

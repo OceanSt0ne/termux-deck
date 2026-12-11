@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 description = "ratatui terminal frontend for TermuxDeck"
 
+[[bin]]
+name = "tdeck-tui"
+path = "src/main.rs"
+
 [dependencies]
 tdeck-core.workspace = true
 crossterm.workspace = true

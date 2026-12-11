@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::drivers::import_driver;
+use crate::drivers::{import_driver, is_vulkan_library_name};
 use crate::dxvk::import_dxvk;
 use crate::error::{Error, Result};
 use crate::paths::{prefix_dir, DeckPaths};
@@ -18,7 +18,7 @@ use crate::runners::{import_runner, which};
 
 /// Archive suffixes that can be imported.
 const ARCHIVE_SUFFIXES: &[&str] = &[
-    ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.gz", ".tgz", ".zip", ".deb",
+    ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.gz", ".tgz", ".zip", ".deb", ".adpkg",
 ];
 
 /// What kind of component a directory contains.
@@ -202,7 +202,7 @@ pub fn extract_archive(archive: &Path, destination: &Path) -> Result<()> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if name.ends_with(".zip") {
+    if name.ends_with(".zip") || name.ends_with(".adpkg") {
         let archive_s = archive.to_string_lossy().into_owned();
         let destination_s = destination.to_string_lossy().into_owned();
         command_tool(
@@ -521,8 +521,7 @@ fn has_libvulkan(dir: &Path) -> bool {
     entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_string();
         entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-            && name.starts_with("libvulkan_")
-            && name.ends_with(".so")
+            && is_vulkan_library_name(&name)
     })
 }
 
@@ -751,6 +750,41 @@ mod tests {
         assert_eq!(item.name, "zipped-dxvk");
         assert!(item.imported);
         assert!(paths.dxvk_dir().join("zipped-dxvk/x64/d3d11.dll").is_file());
+    }
+
+    #[test]
+    fn extracts_adpkg_archive_and_imports_driver() {
+        if which("zip").is_none() || which("unzip").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let driver = work.join("purple-adpkg");
+        fs::create_dir_all(&driver).unwrap();
+        fs::write(
+            driver.join("meta.json"),
+            br#"{"name":"Purple","packageVersion":"T31","libraryName":"vulkan.purple.so"}"#,
+        )
+        .unwrap();
+        fs::write(driver.join("vulkan.purple.so"), b"ELF").unwrap();
+
+        let archive = tmp.path().join("purple.adpkg");
+        let status = Command::new("zip")
+            .args(["-qr"])
+            .arg(&archive)
+            .arg("purple-adpkg")
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        let item = import_path(&paths, &archive, Some("purple-adpkg")).unwrap();
+        assert_eq!(item.kind, ComponentKind::Driver);
+        assert!(item.imported);
+        let lib = paths.drivers_dir().join("purple-adpkg/lib");
+        assert!(lib.join("meta.json").is_file());
+        assert!(lib.join("vulkan.purple.so").is_file());
     }
 
     #[test]

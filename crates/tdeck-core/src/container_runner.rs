@@ -269,9 +269,12 @@ fn build_container_plan_for(
         game_env,
     });
     env::apply_runtime_environment(&mut child_env, &runtime.wine, runtime.wrapper.as_deref());
+    env::normalize_library_path(&mut child_env, &prefix);
     for (key, value) in &options.extra_env {
         child_env.insert(key.clone(), value.clone());
     }
+    // Per-launch overrides must not drop the driver/runtime library dirs.
+    env::normalize_library_path(&mut child_env, &prefix);
 
     Ok(LaunchPlan {
         program,
@@ -575,9 +578,12 @@ fn build_ad_hoc_plan_for(
         game_env,
     });
     env::apply_runtime_environment(&mut child_env, &runtime.wine, runtime.wrapper.as_deref());
+    env::normalize_library_path(&mut child_env, &prefix);
     for (key, value) in &options.extra_env {
         child_env.insert(key.clone(), value.clone());
     }
+    // Per-launch overrides must not drop the driver/runtime library dirs.
+    env::normalize_library_path(&mut child_env, &prefix);
 
     Ok(LaunchPlan {
         program,

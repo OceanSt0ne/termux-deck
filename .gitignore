@@ -17,3 +17,7 @@ imgui.ini
 *.tar.zst
 *.tar.xz
 *.deb
+
+# Graphify knowledge graph (local)
+graphify-out/
+

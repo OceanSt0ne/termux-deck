@@ -6,16 +6,17 @@ use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tdeck_core::config::{delete_game, load_games_report, save_game, save_game_profile};
 use tdeck_core::container_runner::{
-    container_status as query_container_status, kill_container, launch_container_desktop,
-    launch_container_tool, ContainerStatus, ContainerTool,
+    container_status as query_container_status, kill_container, launch_container_desktop_with,
+    launch_container_tool_with, ContainerLaunchOptions, ContainerStatus, ContainerTool,
 };
 use tdeck_core::containers::{
-    create_container_with, delete_container, load_container, scan_containers,
-    set_container_defaults, set_container_driver, set_container_dxvk, set_container_env,
-    set_container_runner, set_container_tweaks, ContainerDefaults,
+    add_drive_map, clone_container, create_container_with, delete_container, load_container,
+    remove_drive_map, scan_containers, set_container_defaults, set_container_driver,
+    set_container_dxvk, set_container_env, set_container_runner, set_container_tweaks,
+    set_services_mode, set_windows_version, ContainerDefaults,
 };
 use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
@@ -30,68 +31,200 @@ use tdeck_core::runners::scan_all_runner_info;
 use tdeck_core::session::{detect, SessionInfo};
 use tdeck_core::tweaks::{
     DllOverride, PerfPreset, Tweaks, AUDIO_BACKENDS, DXVK_HUD_ITEMS, ENGINE_PRESETS,
-    GLSL_VERSION_OVERRIDES, GL_VERSION_OVERRIDES, MOUSE_WARP_MODES, OFFSCREEN_MODES,
-    PRESENT_MODES, RESOLUTIONS, TU_DEBUG_FLAGS, VKD3D_OPTIONS,
+    GLSL_VERSION_OVERRIDES, GL_VERSION_OVERRIDES, MOUSE_WARP_MODES, OFFSCREEN_MODES, PRESENT_MODES,
+    RESOLUTIONS, TU_DEBUG_FLAGS, VKD3D_OPTIONS, WINDOWS_VERSIONS,
 };
+use tdeck_core::util::DEFAULT_ALBUM_RESOLUTION;
+use tdeck_core::x11::X11Backend;
 use tdeck_core::{
-    run_ad_hoc_exe, test_driver_icd, DeckPaths, DriverProfile, DriverTestReport, DxvkProfile,
+    run_ad_hoc_exe_with, test_driver_icd, DeckPaths, DriverProfile, DriverTestReport, DxvkProfile,
     GameConfig, Result, RunnerKind, WineArch,
 };
 
 /// How long a completed (`Done`) progress bar stays visible before it clears.
 const PROGRESS_DONE_LINGER: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    Library,
+    Launch,
     Containers,
-    Drivers,
-    Hub,
+    DriversHub,
+    Settings,
     Logs,
 }
 
 impl Tab {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Library => "Library",
+            Self::Launch => "Launch & Games",
             Self::Containers => "Containers",
-            Self::Drivers => "Drivers",
-            Self::Hub => "Remote Hub",
+            Self::DriversHub => "Drivers & Hub",
+            Self::Settings => "Settings & Tweaks",
             Self::Logs => "Logs",
         }
     }
 
     /// One-based tab number shown in the tab bar and bound to `1`-`5`.
-    pub fn number(self) -> usize {
+    pub fn number(self) -> u8 {
         match self {
-            Self::Library => 1,
+            Self::Launch => 1,
             Self::Containers => 2,
-            Self::Drivers => 3,
-            Self::Hub => 4,
+            Self::DriversHub => 3,
+            Self::Settings => 4,
             Self::Logs => 5,
         }
     }
 
+    pub const ALL: [Tab; 5] = [
+        Tab::Launch,
+        Tab::Containers,
+        Tab::DriversHub,
+        Tab::Settings,
+        Tab::Logs,
+    ];
+
     fn next(self) -> Self {
         match self {
-            Self::Library => Self::Containers,
-            Self::Containers => Self::Drivers,
-            Self::Drivers => Self::Hub,
-            Self::Hub => Self::Logs,
-            Self::Logs => Self::Library,
+            Self::Launch => Self::Containers,
+            Self::Containers => Self::DriversHub,
+            Self::DriversHub => Self::Settings,
+            Self::Settings => Self::Logs,
+            Self::Logs => Self::Launch,
         }
     }
 
     fn previous(self) -> Self {
         match self {
-            Self::Library => Self::Logs,
-            Self::Containers => Self::Library,
-            Self::Drivers => Self::Containers,
-            Self::Hub => Self::Drivers,
-            Self::Logs => Self::Hub,
+            Self::Launch => Self::Logs,
+            Self::Containers => Self::Launch,
+            Self::DriversHub => Self::Containers,
+            Self::Settings => Self::DriversHub,
+            Self::Logs => Self::Settings,
         }
     }
 }
+
+/// Which cockpit region currently owns keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Sidebar,
+    Workspace,
+    Inspector,
+}
+
+/// Interaction mode shown in the status-bar pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Edit,
+    Busy,
+}
+
+/// Severity filter for the log pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogFilter {
+    pub const ALL: [LogFilter; 4] = [
+        LogFilter::All,
+        LogFilter::Info,
+        LogFilter::Warn,
+        LogFilter::Error,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Info => "Info",
+            Self::Warn => "Warn",
+            Self::Error => "Error",
+        }
+    }
+
+    /// Classify a log line by substring. Error wins over warning.
+    fn level(line: &str) -> LogFilter {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("failure")
+            || lower.contains("panic")
+            || lower.contains("could not")
+        {
+            LogFilter::Error
+        } else if lower.contains("warn")
+            || lower.contains("stderr")
+            || lower.contains("missing")
+            || lower.contains("deprecated")
+        {
+            LogFilter::Warn
+        } else {
+            LogFilter::Info
+        }
+    }
+
+    pub fn matches(self, line: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Info => Self::level(line) == Self::Info,
+            // Warn shows warnings and errors, matching growing severity.
+            Self::Warn => matches!(Self::level(line), Self::Warn | Self::Error),
+            Self::Error => Self::level(line) == Self::Error,
+        }
+    }
+}
+
+/// Per-launch overrides edited in the cockpit.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchOptions {
+    pub runner: Option<String>,
+    pub driver: Option<String>,
+    pub dxvk: Option<String>,
+    pub resolution: String,
+    pub x11: X11Backend,
+}
+
+/// Input style for one settings row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingKind {
+    Toggle,
+    Choice,
+    Text,
+    Number,
+    Action,
+}
+
+/// One flat row in the settings cockpit.
+#[derive(Clone, Debug)]
+pub struct SettingRow {
+    pub section: &'static str,
+    pub label: String,
+    pub value: String,
+    pub kind: SettingKind,
+    pub help: String,
+}
+
+/// Which search box `/` currently edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchField {
+    Games,
+    Containers,
+    Drivers,
+}
+
+const SECTION_CONTAINER: &str = "Container";
+const SECTION_ENGINE: &str = "Engine & Tweaks";
+const SECTION_BOX64: &str = "Box64 & Wine";
+const SECTION_X11: &str = "Termux:X11";
+const SECTION_ENV: &str = "Environment";
+const SECTION_SYSTEM: &str = "System";
+
+/// Rows scrolled per page in the settings pane before the UI adjusts.
+const SETTINGS_WINDOW: usize = 12;
 
 /// Messages from the launch worker thread.
 #[derive(Debug)]
@@ -109,6 +242,22 @@ pub enum FormKind {
     Hub,
     EditGame,
     AdHocExe,
+    EditSetting,
+    EnvEntry,
+    CloneContainer,
+    DriveMap,
+    DllOverride,
+}
+
+/// What an editor form writes back to when it is submitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormTarget {
+    /// Index into [`App::settings_rows`] captured when the form opened.
+    Setting(usize),
+    /// Container default environment entry; `None` adds a new key.
+    ContainerEnv(Option<String>),
+    /// Selected game environment entry; `None` adds a new key.
+    GameEnv(Option<String>),
 }
 
 /// One editable line in a modal form.
@@ -130,6 +279,8 @@ pub struct Form {
     pub active: usize,
     pub hint: String,
     pub error: Option<String>,
+    /// Destination for settings/environment editors.
+    pub target: Option<FormTarget>,
 }
 
 impl Form {
@@ -227,7 +378,9 @@ impl TweaksEditor {
     }
 
     fn active_label(&self) -> Option<&str> {
-        self.fields.get(self.active).map(|field| field.label.as_str())
+        self.fields
+            .get(self.active)
+            .map(|field| field.label.as_str())
     }
 
     fn active_is_text(&self) -> bool {
@@ -278,7 +431,10 @@ impl TweaksEditor {
             return false;
         }
         let count = field.choices.len();
-        let index = field.choices.iter().position(|choice| choice == &field.value);
+        let index = field
+            .choices
+            .iter()
+            .position(|choice| choice == &field.value);
         let next = match index {
             Some(index) if forward => (index + 1) % count,
             Some(index) => (index + count - 1) % count,
@@ -441,6 +597,27 @@ pub struct App {
     pub selected_hub: usize,
     pub version_picker: Option<VersionPicker>,
     pub tab: Tab,
+    pub focus: Pane,
+    pub help_open: bool,
+    pub sidebar_open: bool,
+    pub game_search: String,
+    pub container_search: String,
+    pub driver_search: String,
+    pub search_focus: Option<SearchField>,
+    pub ad_hoc_exe: String,
+    pub ad_hoc_status: Option<String>,
+    pub benchmark_hud: bool,
+    pub launch_options: LaunchOptions,
+    pub settings_rows: Vec<SettingRow>,
+    pub settings_index: usize,
+    pub settings_scroll: usize,
+    pub log_filter: LogFilter,
+    pub log_scroll: usize,
+    pub telemetry: Option<tdeck_core::TelemetrySnapshot>,
+    pub doctor_lines: Vec<String>,
+    pub libgl_dri3_disable: bool,
+    last_telemetry: Instant,
+    doctor_rx: Option<Receiver<Vec<String>>>,
     pub should_quit: bool,
     pub log: Vec<String>,
     pub errors: Vec<String>,
@@ -516,7 +693,28 @@ impl App {
             hub_sources,
             selected_hub: 0,
             version_picker: None,
-            tab: Tab::Library,
+            tab: Tab::Launch,
+            focus: Pane::Workspace,
+            help_open: false,
+            sidebar_open: true,
+            game_search: String::new(),
+            container_search: String::new(),
+            driver_search: String::new(),
+            search_focus: None,
+            ad_hoc_exe: String::new(),
+            ad_hoc_status: None,
+            benchmark_hud: false,
+            launch_options: LaunchOptions::default(),
+            settings_rows: Vec::new(),
+            settings_index: 0,
+            settings_scroll: 0,
+            log_filter: LogFilter::All,
+            log_scroll: 0,
+            telemetry: None,
+            doctor_lines: Vec::new(),
+            libgl_dri3_disable: false,
+            last_telemetry: Instant::now(),
+            doctor_rx: None,
             should_quit: false,
             log,
             errors: errors
@@ -541,6 +739,8 @@ impl App {
             install_hook: None,
         };
         app.clamp_selection();
+        app.sync_launch_options();
+        app.rebuild_settings();
         Ok(app)
     }
 
@@ -550,6 +750,26 @@ impl App {
 
     pub fn selected_container(&self) -> Option<&tdeck_core::ContainerInfo> {
         self.containers.get(self.selected_container)
+    }
+
+    /// Contract alias for the highlighted container.
+    pub fn selected_container_info(&self) -> Option<&tdeck_core::ContainerInfo> {
+        self.selected_container()
+    }
+
+    /// Name of the driver highlighted in Drivers & Hub.
+    pub fn selected_driver_name(&self) -> Option<&str> {
+        self.drivers
+            .get(self.selected_driver)
+            .map(|driver| driver.name.as_str())
+    }
+
+    /// Number of containers currently reporting live Wine processes.
+    pub fn running_count(&self) -> usize {
+        self.container_statuses
+            .iter()
+            .filter(|status| status.running)
+            .count()
     }
 
     /// Whether a background maintenance task currently holds the task lock.
@@ -575,12 +795,14 @@ impl App {
     pub fn select_container_next(&mut self) {
         if !self.containers.is_empty() {
             self.selected_container = (self.selected_container + 1).min(self.containers.len() - 1);
+            self.sync_launch_options();
         }
     }
 
     /// Move the container highlight up, clamped at zero.
     pub fn select_container_previous(&mut self) {
         self.selected_container = self.selected_container.saturating_sub(1);
+        self.sync_launch_options();
     }
 
     /// Move the driver highlight down, clamped to the last entry.
@@ -609,45 +831,69 @@ impl App {
 
     /// Move the highlight for the active tab. Logs has no list.
     pub fn select_active_next(&mut self) {
-        match self.tab {
-            Tab::Library => self.select_next(),
-            Tab::Containers => self.select_container_next(),
-            Tab::Drivers => self.select_driver_next(),
-            Tab::Hub => self.select_hub_next(),
-            Tab::Logs => {}
-        }
+        self.nav_next();
     }
 
     /// Move the highlight for the active tab. Logs has no list.
     pub fn select_active_previous(&mut self) {
-        match self.tab {
-            Tab::Library => self.select_previous(),
-            Tab::Containers => self.select_container_previous(),
-            Tab::Drivers => self.select_driver_previous(),
-            Tab::Hub => self.select_hub_previous(),
-            Tab::Logs => {}
-        }
+        self.nav_previous();
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
-        self.tab = tab;
-        if tab == Tab::Containers {
-            self.refresh_container_statuses();
-        }
+        self.set_tab(tab);
     }
 
     pub fn next_tab(&mut self) {
-        self.tab = self.tab.next();
-        if self.tab == Tab::Containers {
-            self.refresh_container_statuses();
-        }
+        self.set_tab(self.tab.next());
     }
 
     pub fn previous_tab(&mut self) {
-        self.tab = self.tab.previous();
-        if self.tab == Tab::Containers {
+        self.set_tab(self.tab.previous());
+    }
+
+    /// Switch cockpit tab, refresh container state, and rebuild settings for
+    /// the new target (game profile on Launch, container elsewhere).
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.search_focus = None;
+        if tab == Tab::Containers {
             self.refresh_container_statuses();
         }
+        self.rebuild_settings();
+    }
+
+    /// Cycle the sidebar/pane focus triangle.
+    pub fn next_pane(&mut self) {
+        self.focus = match self.focus {
+            Pane::Sidebar => Pane::Workspace,
+            Pane::Workspace => Pane::Inspector,
+            Pane::Inspector => Pane::Sidebar,
+        };
+        if self.focus == Pane::Sidebar && !self.sidebar_open {
+            self.focus = Pane::Workspace;
+        }
+    }
+
+    pub fn previous_pane(&mut self) {
+        self.focus = match self.focus {
+            Pane::Sidebar => Pane::Inspector,
+            Pane::Workspace => Pane::Sidebar,
+            Pane::Inspector => Pane::Workspace,
+        };
+        if self.focus == Pane::Sidebar && !self.sidebar_open {
+            self.focus = Pane::Workspace;
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open && self.focus == Pane::Sidebar {
+            self.focus = Pane::Workspace;
+        }
+    }
+
+    pub fn toggle_help(&mut self) {
+        self.help_open = !self.help_open;
     }
 
     /// Start the selected game on a worker thread; logs stream into the UI.
@@ -743,11 +989,19 @@ impl App {
     /// hub source.
     pub fn enter_active_tab(&mut self) {
         match self.tab {
-            Tab::Library => self.request_launch(),
+            Tab::Launch => self.request_launch(),
             Tab::Containers => self.launch_selected_container_desktop(),
-            Tab::Drivers => self.test_selected_driver_icd(),
-            Tab::Hub => self.open_version_picker(),
+            Tab::DriversHub => self.test_selected_driver_icd(),
+            Tab::Settings => self.activate_setting(),
             Tab::Logs => {}
+        }
+    }
+
+    /// Context-sensitive Enter for the focused pane.
+    pub fn enter_active(&mut self) {
+        match self.focus {
+            Pane::Sidebar => self.focus = Pane::Workspace,
+            Pane::Workspace | Pane::Inspector => self.enter_active_tab(),
         }
     }
 
@@ -774,6 +1028,56 @@ impl App {
         self.launch_selected_container(Some(tool));
     }
 
+    /// Options passed to every direct container launch.
+    pub fn container_launch_options(&self) -> ContainerLaunchOptions {
+        ContainerLaunchOptions {
+            runner: self
+                .launch_options
+                .runner
+                .clone()
+                .filter(|value| !value.trim().is_empty() && value != "system"),
+            driver: self
+                .launch_options
+                .driver
+                .clone()
+                .filter(|value| !value.trim().is_empty() && value != "system"),
+            dxvk: self
+                .launch_options
+                .dxvk
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
+            resolution: Some(self.launch_options.resolution.clone())
+                .filter(|value| !value.trim().is_empty()),
+            x11_backend: Some(self.launch_options.x11),
+            extra_env: BTreeMap::new(),
+        }
+    }
+
+    /// Copy the selected container's persisted defaults into the launch editor.
+    pub fn sync_launch_options(&mut self) {
+        self.launch_options = self
+            .selected_container_info()
+            .map(|container| LaunchOptions {
+                runner: container.default_runner.clone(),
+                driver: container.default_driver.clone(),
+                dxvk: container.default_dxvk.clone(),
+                resolution: container.default_resolution.clone().unwrap_or_default(),
+                x11: container.default_x11_backend.unwrap_or_default(),
+            })
+            .unwrap_or_default();
+    }
+
+    /// Launch options for a Quick Test run, optionally adding the DXVK HUD.
+    fn ad_hoc_options(&self) -> ContainerLaunchOptions {
+        let mut options = self.container_launch_options();
+        if self.benchmark_hud {
+            options
+                .extra_env
+                .insert("DXVK_HUD".to_string(), "fps,gpuload,devinfo".to_string());
+        }
+        options
+    }
+
     fn launch_selected_container(&mut self, tool: Option<ContainerTool>) {
         if self.task_busy() {
             self.status = "a background task is already running".to_string();
@@ -789,6 +1093,7 @@ impl App {
         let target = tool.map(ContainerTool::label).unwrap_or("Desktop");
         let paths = self.paths.clone();
         let session = self.session.clone();
+        let options = self.container_launch_options();
         let label = format!("container {name}: {target}");
 
         self.tab = Tab::Logs;
@@ -796,8 +1101,10 @@ impl App {
         self.spawn_task(label, move |log| {
             log(&format!("starting {target} for container '{name}'"));
             let result = match tool {
-                Some(tool) => launch_container_tool(&paths, &name, tool, &session, log),
-                None => launch_container_desktop(&paths, &name, &session, log),
+                Some(tool) => {
+                    launch_container_tool_with(&paths, &name, tool, &session, &options, log)
+                }
+                None => launch_container_desktop_with(&paths, &name, &session, &options, log),
             };
             result
                 .map(|status| format!("container '{name}' exited with {status}"))
@@ -1444,7 +1751,7 @@ impl App {
     /// Open the full Mod Menu / Engine Room editor for the active tab.
     pub fn open_tweaks_editor(&mut self) {
         match self.tab {
-            Tab::Library => {
+            Tab::Launch => {
                 let Some(game) = self.selected_game().cloned() else {
                     self.status = "nothing to tune".to_string();
                     return;
@@ -1458,7 +1765,7 @@ impl App {
                     game.resolution,
                 ));
             }
-            Tab::Containers => {
+            Tab::Containers | Tab::Settings => {
                 let Some(container) = self.selected_container().cloned() else {
                     self.status = "no container selected".to_string();
                     return;
@@ -1479,8 +1786,8 @@ impl App {
                     resolution,
                 ));
             }
-            Tab::Drivers | Tab::Hub | Tab::Logs => {
-                self.status = "tweaks are available on Library and Containers".to_string();
+            Tab::DriversHub | Tab::Logs => {
+                self.status = "tweaks are available on Launch and Containers".to_string();
             }
         }
     }
@@ -1582,8 +1889,7 @@ impl App {
                 };
                 let resolution = resolution.trim();
                 if !resolution.is_empty() {
-                    validate_resolution(resolution)
-                        .map_err(|err| format!("Resolution: {err}"))?;
+                    validate_resolution(resolution).map_err(|err| format!("Resolution: {err}"))?;
                     game.resolution = resolution.to_string();
                 }
                 game.tweaks = tweaks.clone();
@@ -1601,8 +1907,7 @@ impl App {
                 defaults.perf_preset = Some(tweaks.perf_preset);
                 let resolution = resolution.trim();
                 if !resolution.is_empty() {
-                    validate_resolution(resolution)
-                        .map_err(|err| format!("Resolution: {err}"))?;
+                    validate_resolution(resolution).map_err(|err| format!("Resolution: {err}"))?;
                     defaults.resolution = Some(resolution.to_string());
                 }
                 // Defaults first so the GUI preset stays in sync; tweaks and
@@ -1645,6 +1950,7 @@ impl App {
                 active: 0,
                 hint: "Tab next · Enter save · Esc cancel".to_string(),
                 error: None,
+                target: None,
             },
             FormKind::NewContainer => Form {
                 kind,
@@ -1668,6 +1974,7 @@ impl App {
                 active: 0,
                 hint: "Tab next · ←/→ choose · Enter create · Esc cancel".to_string(),
                 error: None,
+                target: None,
             },
             FormKind::Import => Form {
                 kind,
@@ -1676,6 +1983,7 @@ impl App {
                 active: 0,
                 hint: "Tab next · Enter import · Esc cancel".to_string(),
                 error: None,
+                target: None,
             },
             FormKind::Hub => Form {
                 kind,
@@ -1687,6 +1995,7 @@ impl App {
                 active: 0,
                 hint: "Tab next · Enter download · Esc cancel".to_string(),
                 error: None,
+                target: None,
             },
             FormKind::AdHocExe => {
                 let Some(container) = self.selected_container() else {
@@ -1696,10 +2005,15 @@ impl App {
                 Form {
                     kind,
                     title: format!("Run .exe in {}", container.name),
-                    fields: vec![field("Executable", "", "/sdcard/Download/game.exe")],
+                    fields: vec![field(
+                        "Executable",
+                        &self.ad_hoc_exe,
+                        "/sdcard/Download/game.exe",
+                    )],
                     active: 0,
                     hint: "Enter run · Esc cancel".to_string(),
                     error: None,
+                    target: None,
                 }
             }
             FormKind::EditGame => {
@@ -1727,8 +2041,73 @@ impl App {
                     active: 0,
                     hint: "Tab next · Enter save · Esc cancel".to_string(),
                     error: None,
+                    target: None,
                 }
             }
+            FormKind::EditSetting => {
+                let Some(row) = self.settings_rows.get(self.settings_index).cloned() else {
+                    self.status = "no setting selected".to_string();
+                    return;
+                };
+                Form {
+                    kind,
+                    title: format!("Edit {}", row.label),
+                    fields: vec![field("Value", &row.value, &row.help)],
+                    active: 0,
+                    hint: "Enter save · Esc cancel".to_string(),
+                    error: None,
+                    target: Some(FormTarget::Setting(self.settings_index)),
+                }
+            }
+            FormKind::EnvEntry => {
+                let game_target = self.settings_target_game();
+                Form {
+                    kind,
+                    title: "Environment override".to_string(),
+                    fields: vec![field("Key", "", "KEY"), field("Value", "", "value")],
+                    active: 0,
+                    hint: "Tab next · Enter save · Esc cancel".to_string(),
+                    error: None,
+                    target: Some(if game_target {
+                        FormTarget::GameEnv(None)
+                    } else {
+                        FormTarget::ContainerEnv(None)
+                    }),
+                }
+            }
+            FormKind::CloneContainer => Form {
+                kind,
+                title: "Clone Container".to_string(),
+                fields: vec![field("Target", "", "new container name")],
+                active: 0,
+                hint: "Enter clone · Esc cancel".to_string(),
+                error: None,
+                target: None,
+            },
+            FormKind::DriveMap => Form {
+                kind,
+                title: "Add Drive Map".to_string(),
+                fields: vec![
+                    field("Letter", "D", "single drive letter"),
+                    field("Path", "", "/absolute/host/path"),
+                ],
+                active: 0,
+                hint: "Tab next · Enter add · Esc cancel".to_string(),
+                error: None,
+                target: None,
+            },
+            FormKind::DllOverride => Form {
+                kind,
+                title: "Add DLL Override".to_string(),
+                fields: vec![
+                    field("DLL", "d3d11", "dll name without extension"),
+                    field("Mode", "n,b", "n, b, d or comma list"),
+                ],
+                active: 0,
+                hint: "Tab next · Enter add · Esc cancel".to_string(),
+                error: None,
+                target: None,
+            },
         };
         self.modal = Some(form);
     }
@@ -1814,6 +2193,11 @@ impl App {
             FormKind::Hub => self.submit_hub(form),
             FormKind::EditGame => self.submit_edit_game(form),
             FormKind::AdHocExe => self.submit_ad_hoc_exe(form),
+            FormKind::EditSetting => self.submit_setting_form(form),
+            FormKind::EnvEntry => self.submit_env_form(form),
+            FormKind::CloneContainer => self.submit_clone_container(form),
+            FormKind::DriveMap => self.submit_drive_map(form),
+            FormKind::DllOverride => self.submit_dll_override(form),
         }
     }
 
@@ -1947,21 +2331,59 @@ impl App {
         if exe.is_empty() {
             return self.fail_form(form, "executable path is required");
         }
+        self.ad_hoc_exe = exe.clone();
+        if !self.run_ad_hoc() {
+            self.fail_form(form, self.status.clone());
+        }
+    }
+
+    /// Run [`App::ad_hoc_exe`] in the selected container on a worker thread.
+    pub fn run_ad_hoc(&mut self) -> bool {
+        if self.task_busy() || self.launching {
+            let message = "a background task is already running".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = Some(message);
+            return false;
+        }
+        let exe = self.ad_hoc_exe.trim().to_string();
+        if exe.is_empty() {
+            let message = "enter an .exe path".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = Some(message);
+            return false;
+        }
         let Some(container) = self
             .selected_container()
             .map(|container| container.name.clone())
         else {
-            return self.fail_form(form, "no container selected");
+            let message = "no container selected".to_string();
+            self.status = message.clone();
+            self.ad_hoc_status = Some(message);
+            return false;
         };
         let paths = self.paths.clone();
+        let session = self.session.clone();
         let exe_path = PathBuf::from(&exe);
+        let options = self.ad_hoc_options();
+        let label = format!("ad-hoc {exe}");
+        let message = format!("running {exe} in '{container}'");
+        self.status = message.clone();
+        self.ad_hoc_status = Some(message.clone());
         self.tab = Tab::Logs;
         self.push_log(format!("── ad-hoc {exe} in {container} ──"));
-        self.spawn_task("ad-hoc exe".to_string(), move |log| {
-            run_ad_hoc_exe(&paths, &container, Path::new(&exe_path), None, None, log)
-                .map(|status| format!("ad-hoc exited with {status}"))
-                .map_err(|err| err.to_string())
+        self.spawn_task(label, move |log| {
+            run_ad_hoc_exe_with(
+                &paths,
+                &container,
+                Path::new(&exe_path),
+                &session,
+                &options,
+                log,
+            )
+            .map(|status| format!("ad-hoc exited with {status}"))
+            .map_err(|err| err.to_string())
         });
+        true
     }
 
     fn submit_edit_game(&mut self, form: Form) {
@@ -2104,6 +2526,7 @@ impl App {
 
     /// Drain background maintenance messages.
     pub fn poll_tasks(&mut self) {
+        self.poll_doctor();
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = self.task_rx.as_ref() {
@@ -2261,6 +2684,7 @@ impl App {
         self.hub_sources = available_sources(&self.paths);
         self.refresh_container_statuses();
         self.clamp_selection();
+        self.rebuild_settings();
     }
 
     fn reload_games(&mut self) {
@@ -2275,6 +2699,7 @@ impl App {
         self.dxvk = scan_dxvk(&self.paths.dxvk_dir());
         self.refresh_container_statuses();
         self.clamp_selection();
+        self.rebuild_settings();
     }
 
     pub fn log(&mut self, line: impl Into<String>) {
@@ -2313,6 +2738,2143 @@ impl App {
             self.refresh_container_statuses();
         }
     }
+
+    // ── cockpit: mode, filtering and navigation ─────────────────────────────
+
+    pub fn mode(&self) -> Mode {
+        if self.task_busy() || self.launching {
+            Mode::Busy
+        } else if self.modal.is_some()
+            || self.tweaks_editor.is_some()
+            || self.version_picker.is_some()
+            || self.search_focus.is_some()
+        {
+            Mode::Edit
+        } else {
+            Mode::Normal
+        }
+    }
+
+    /// Settings rows target the selected game on Launch, the container elsewhere.
+    pub fn settings_target_game(&self) -> bool {
+        self.tab == Tab::Launch && self.selected_game().is_some()
+    }
+
+    fn settings_game(&self) -> Option<&GameConfig> {
+        if self.tab == Tab::Launch {
+            self.selected_game()
+        } else {
+            None
+        }
+    }
+
+    /// Container owning the current settings target.
+    fn target_container_info(&self) -> Option<&tdeck_core::ContainerInfo> {
+        if let Some(game) = self.settings_game() {
+            self.containers
+                .iter()
+                .find(|container| container.name == game.container)
+        } else {
+            self.selected_container()
+        }
+    }
+
+    fn target_container_name(&self) -> Option<String> {
+        if let Some(game) = self.settings_game() {
+            Some(game.container.clone())
+        } else {
+            self.selected_container()
+                .map(|container| container.name.clone())
+        }
+    }
+
+    pub fn filtered_games(&self) -> Vec<usize> {
+        let query = self.game_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.games.len()).collect();
+        }
+        self.games
+            .iter()
+            .enumerate()
+            .filter(|(_, game)| {
+                game.id.to_ascii_lowercase().contains(&query)
+                    || game.title.to_ascii_lowercase().contains(&query)
+                    || game
+                        .description
+                        .as_deref()
+                        .map(|description| description.to_ascii_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn filtered_containers(&self) -> Vec<usize> {
+        let query = self.container_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.containers.len()).collect();
+        }
+        self.containers
+            .iter()
+            .enumerate()
+            .filter(|(_, container)| {
+                container.name.to_ascii_lowercase().contains(&query)
+                    || container
+                        .arch
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+                    || container
+                        .default_driver
+                        .as_deref()
+                        .map(|driver| driver.to_ascii_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn filtered_drivers(&self) -> Vec<usize> {
+        let query = self.driver_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return (0..self.drivers.len()).collect();
+        }
+        self.drivers
+            .iter()
+            .enumerate()
+            .filter(|(_, driver)| {
+                driver.name.to_ascii_lowercase().contains(&query)
+                    || driver.kind.as_str().to_ascii_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn nav_next(&mut self) {
+        match self.focus {
+            Pane::Sidebar => self.next_tab(),
+            Pane::Workspace | Pane::Inspector => match self.tab {
+                Tab::Launch => {
+                    self.selected = step_in_filtered(self.selected, &self.filtered_games(), true)
+                }
+                Tab::Containers => {
+                    self.selected_container = step_in_filtered(
+                        self.selected_container,
+                        &self.filtered_containers(),
+                        true,
+                    );
+                    self.sync_launch_options();
+                    self.rebuild_settings();
+                }
+                Tab::DriversHub => {
+                    self.selected_driver =
+                        step_in_filtered(self.selected_driver, &self.filtered_drivers(), true)
+                }
+                Tab::Settings => self.setting_next(),
+                Tab::Logs => self.scroll_log(-1),
+            },
+        }
+    }
+
+    pub fn nav_previous(&mut self) {
+        match self.focus {
+            Pane::Sidebar => self.previous_tab(),
+            Pane::Workspace | Pane::Inspector => match self.tab {
+                Tab::Launch => {
+                    self.selected = step_in_filtered(self.selected, &self.filtered_games(), false)
+                }
+                Tab::Containers => {
+                    self.selected_container = step_in_filtered(
+                        self.selected_container,
+                        &self.filtered_containers(),
+                        false,
+                    );
+                    self.sync_launch_options();
+                    self.rebuild_settings();
+                }
+                Tab::DriversHub => {
+                    self.selected_driver =
+                        step_in_filtered(self.selected_driver, &self.filtered_drivers(), false)
+                }
+                Tab::Settings => self.setting_previous(),
+                Tab::Logs => self.scroll_log(1),
+            },
+        }
+    }
+
+    // ── cockpit: log, telemetry and doctor ──────────────────────────────────
+
+    pub fn filtered_log(&self) -> Vec<&str> {
+        self.log
+            .iter()
+            .filter(|line| self.log_filter.matches(line.as_str()))
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn log_filter_next(&mut self) {
+        self.log_filter = step_filter(self.log_filter, true);
+        self.log_scroll = 0;
+    }
+
+    pub fn log_filter_previous(&mut self) {
+        self.log_filter = step_filter(self.log_filter, false);
+        self.log_scroll = 0;
+    }
+
+    /// `delta > 0` scrolls toward older lines, `delta < 0` toward the tail.
+    pub fn scroll_log(&mut self, delta: isize) {
+        let max = self.filtered_log().len().saturating_sub(1);
+        let next = self.log_scroll as isize + delta;
+        self.log_scroll = next.clamp(0, max as isize) as usize;
+    }
+
+    pub fn clear_log(&mut self) {
+        self.log.clear();
+        self.log_scroll = 0;
+    }
+
+    pub fn refresh_telemetry(&mut self) {
+        self.telemetry = Some(tdeck_core::collect_telemetry());
+        self.last_telemetry = Instant::now();
+    }
+
+    /// Called once per UI loop; refreshes telemetry at most once a second.
+    pub fn poll_telemetry_tick(&mut self) {
+        if self.telemetry.is_none() || self.last_telemetry.elapsed() >= Duration::from_secs(1) {
+            self.refresh_telemetry();
+        }
+    }
+
+    pub fn run_doctor(&mut self) {
+        if self.doctor_rx.is_some() {
+            self.status = "doctor is already running".to_string();
+            return;
+        }
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        self.doctor_rx = Some(rx);
+        self.status = "running doctor…".to_string();
+        self.push_log("── doctor ──".to_string());
+        std::thread::spawn(move || {
+            let mut lines = vec![format!("TermuxDeck {}", tdeck_core::VERSION)];
+            for (label, value) in tdeck_core::system_deps::report_lines() {
+                lines.push(format!("{label}: {value}"));
+            }
+            let drivers = scan_drivers(&paths.drivers_dir());
+            lines.push(format!("drivers: {} installed", drivers.len()));
+            for driver in &drivers {
+                lines.push(format!("  {} ({})", driver.name, driver.kind.as_str()));
+            }
+            let containers = scan_containers(&paths, &[]);
+            lines.push(format!("containers: {}", containers.len()));
+            for container in &containers {
+                lines.push(format!(
+                    "  {} ({})",
+                    container.name,
+                    container.arch.as_str()
+                ));
+            }
+            let _ = tx.send(lines);
+        });
+    }
+
+    fn poll_doctor(&mut self) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = self.doctor_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(lines) => received = Some(lines),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if let Some(lines) = received {
+            self.doctor_rx = None;
+            let count = lines.len();
+            for line in &lines {
+                self.push_log(format!("doctor: {line}"));
+            }
+            self.doctor_lines = lines;
+            self.status = format!("doctor finished ({count} lines)");
+        } else if disconnected {
+            self.doctor_rx = None;
+            self.status = "doctor worker stopped unexpectedly".to_string();
+            self.push_log("doctor worker stopped unexpectedly".to_string());
+        }
+    }
+
+    pub fn launch_target(&self) -> String {
+        let game = if self.tab == Tab::Launch {
+            self.selected_game()
+        } else {
+            None
+        };
+        if let Some(game) = game {
+            return format!(
+                "{} · {} · {}",
+                game.container,
+                game.driver,
+                game.dxvk.as_deref().unwrap_or("no dxvk")
+            );
+        }
+        let container = self.selected_container_info();
+        let name = container
+            .map(|container| container.name.clone())
+            .unwrap_or_else(|| "no container".to_string());
+        let driver = container
+            .and_then(|container| container.default_driver.clone())
+            .unwrap_or_else(|| "system".to_string());
+        let dxvk = container
+            .and_then(|container| container.default_dxvk.clone())
+            .unwrap_or_else(|| "no dxvk".to_string());
+        format!("{name} · {driver} · {dxvk}")
+    }
+
+    // ── cockpit: settings model ─────────────────────────────────────────────
+
+    fn active_tweaks(&self) -> Tweaks {
+        if let Some(game) = self.settings_game() {
+            return game.tweaks.clone();
+        }
+        self.target_container_info()
+            .map(|container| {
+                container.default_tweaks.clone().unwrap_or_else(|| {
+                    Tweaks::preset(container.default_perf_preset.unwrap_or_default())
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn active_env(&self) -> BTreeMap<String, String> {
+        if let Some(game) = self.settings_game() {
+            return game.env.clone();
+        }
+        self.target_container_info()
+            .map(|container| container.default_env.clone())
+            .unwrap_or_default()
+    }
+
+    fn active_resolution(&self) -> String {
+        if let Some(game) = self.settings_game() {
+            return game.resolution.clone();
+        }
+        self.target_container_info()
+            .and_then(|container| container.default_resolution.clone())
+            .unwrap_or_else(|| "1280x720".to_string())
+    }
+
+    fn active_x11(&self) -> X11Backend {
+        if let Some(game) = self.settings_game() {
+            return game.x11_backend.unwrap_or_default();
+        }
+        self.target_container_info()
+            .and_then(|container| container.default_x11_backend)
+            .unwrap_or_default()
+    }
+
+    pub fn rebuild_settings(&mut self) {
+        let game = self.settings_game().cloned();
+        let selected_game = self.selected_game().cloned();
+        let target_container = self.target_container_info().cloned();
+        let tweaks = self.active_tweaks();
+        let active_env = self.active_env();
+        self.libgl_dri3_disable = env_flag(&active_env, "LIBGL_DRI3_DISABLE");
+
+        let target_name = game
+            .as_ref()
+            .map(|game| game.container.clone())
+            .or_else(|| {
+                target_container
+                    .as_ref()
+                    .map(|container| container.name.clone())
+            })
+            .unwrap_or_else(|| "default".to_string());
+        let driver = game
+            .as_ref()
+            .map(|game| game.driver.clone())
+            .or_else(|| {
+                target_container
+                    .as_ref()
+                    .and_then(|c| c.default_driver.clone())
+            })
+            .unwrap_or_else(|| "system".to_string());
+        let runner = game
+            .as_ref()
+            .map(|game| normalize_runner_name(&game.runner))
+            .or_else(|| {
+                target_container
+                    .as_ref()
+                    .and_then(|c| c.default_runner.clone())
+            })
+            .unwrap_or_else(|| "system".to_string());
+        let dxvk = game
+            .as_ref()
+            .map(|game| game.dxvk.clone().unwrap_or_else(|| "none".to_string()))
+            .or_else(|| {
+                target_container
+                    .as_ref()
+                    .and_then(|c| c.default_dxvk.clone())
+            })
+            .unwrap_or_else(|| "none".to_string());
+        let resolution = self.active_resolution();
+        let x11 = self.active_x11();
+        let services = target_container
+            .as_ref()
+            .and_then(|container| container.services_mode.clone())
+            .map(|mode| {
+                if mode.eq_ignore_ascii_case("essential") {
+                    "Essential".to_string()
+                } else {
+                    "Full".to_string()
+                }
+            })
+            .unwrap_or_else(|| "Full".to_string());
+        let windows_version = target_container
+            .as_ref()
+            .and_then(|container| container.windows_version.clone())
+            .unwrap_or_else(|| WINDOWS_VERSIONS[0].to_string());
+
+        let mut rows: Vec<SettingRow> = Vec::new();
+        let mut push = |section: &'static str,
+                        label: String,
+                        value: String,
+                        kind: SettingKind,
+                        help: String| {
+            rows.push(SettingRow {
+                section,
+                label,
+                value,
+                kind,
+                help,
+            });
+        };
+
+        push(
+            SECTION_CONTAINER,
+            "Container".to_string(),
+            target_name.clone(),
+            SettingKind::Choice,
+            "Wine prefix used for this target".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Driver".to_string(),
+            driver,
+            SettingKind::Choice,
+            "isolated Vulkan driver".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Runner".to_string(),
+            runner,
+            SettingKind::Choice,
+            "Wine runner; system uses the host runtime".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "DXVK".to_string(),
+            dxvk,
+            SettingKind::Choice,
+            "DXVK build; none disables managed DXVK".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Resolution".to_string(),
+            resolution.clone(),
+            SettingKind::Choice,
+            "virtual desktop WIDTHxHEIGHT".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "X11 backend".to_string(),
+            x11.label().to_string(),
+            SettingKind::Choice,
+            "external Termux:X11 client".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Services".to_string(),
+            services,
+            SettingKind::Choice,
+            "Windows services retained while launching".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Windows version".to_string(),
+            windows_version,
+            SettingKind::Choice,
+            "reported Windows version".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Perf preset".to_string(),
+            tweaks.perf_preset.label().to_string(),
+            SettingKind::Choice,
+            "Box64/Wine performance profile".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Save launch defaults".to_string(),
+            "run".to_string(),
+            SettingKind::Action,
+            "persist the launch options to the container".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Clone container".to_string(),
+            "run".to_string(),
+            SettingKind::Action,
+            "copy this prefix into a new container".to_string(),
+        );
+        if let Some(container) = &target_container {
+            for map in &container.drive_maps {
+                push(
+                    SECTION_CONTAINER,
+                    format!("Drive {}:", map.letter.to_ascii_uppercase()),
+                    map.target.clone(),
+                    SettingKind::Text,
+                    "extra DOS drive; Enter edits, Delete removes".to_string(),
+                );
+            }
+        }
+        push(
+            SECTION_CONTAINER,
+            "Add drive map".to_string(),
+            "run".to_string(),
+            SettingKind::Action,
+            "map another host directory into the prefix".to_string(),
+        );
+
+        let graphics = &tweaks.graphics;
+        for item in DXVK_HUD_ITEMS {
+            push(
+                SECTION_ENGINE,
+                format!("HUD {item}"),
+                toggle_value(graphics.dxvk_hud.iter().any(|value| value == item)),
+                SettingKind::Toggle,
+                format!("DXVK_HUD {item}"),
+            );
+        }
+        push(
+            SECTION_ENGINE,
+            "DXVK_ASYNC".to_string(),
+            toggle_value(graphics.dxvk_async),
+            SettingKind::Toggle,
+            "DXVK_ASYNC".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "DXVK_STATE_CACHE".to_string(),
+            toggle_value(graphics.dxvk_state_cache),
+            SettingKind::Toggle,
+            "DXVK_STATE_CACHE".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "Frame limit".to_string(),
+            graphics.dxvk_frame_rate.to_string(),
+            SettingKind::Number,
+            "DXVK_FRAME_RATE; 0 = unlimited".to_string(),
+        );
+        for option in VKD3D_OPTIONS {
+            push(
+                SECTION_ENGINE,
+                format!("VKD3D {option}"),
+                toggle_value(graphics.vkd3d_config.iter().any(|value| value == option)),
+                SettingKind::Toggle,
+                format!("VKD3D_CONFIG {option}"),
+            );
+        }
+        push(
+            SECTION_ENGINE,
+            "MESA_NO_ERROR".to_string(),
+            toggle_value(graphics.mesa_no_error),
+            SettingKind::Toggle,
+            "MESA_NO_ERROR".to_string(),
+        );
+        for flag in TU_DEBUG_FLAGS {
+            push(
+                SECTION_ENGINE,
+                format!("TU_DEBUG {flag}"),
+                toggle_value(graphics.tu_debug.iter().any(|value| value == flag)),
+                SettingKind::Toggle,
+                format!("TU_DEBUG {flag}"),
+            );
+        }
+        push(
+            SECTION_ENGINE,
+            "WSI present".to_string(),
+            graphics.wsi_present_mode.clone(),
+            SettingKind::Choice,
+            "MESA_VK_WSI_PRESENT_MODE".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "GL version".to_string(),
+            display_or_default(&graphics.gl_version_override, "untouched"),
+            SettingKind::Choice,
+            "MESA_GL_VERSION_OVERRIDE".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "GLSL version".to_string(),
+            display_or_default(&graphics.glsl_version_override, "untouched"),
+            SettingKind::Choice,
+            "MESA_GLSL_VERSION_OVERRIDE".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "DPI".to_string(),
+            graphics.dpi.to_string(),
+            SettingKind::Number,
+            "WINE_DPI (96..240)".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "Offscreen".to_string(),
+            graphics.offscreen_mode.clone(),
+            SettingKind::Choice,
+            "WINE_OFFSCREEN_MODE".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "Video memory".to_string(),
+            graphics.video_memory_mb.to_string(),
+            SettingKind::Number,
+            "WINE_VIDEO_MEMORY_MB (512..8192)".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "Mouse warp".to_string(),
+            graphics.mouse_warp.clone(),
+            SettingKind::Choice,
+            "WINE_MOUSE_WARP".to_string(),
+        );
+        push(
+            SECTION_ENGINE,
+            "LIBGL_DRI3_DISABLE".to_string(),
+            toggle_value(self.libgl_dri3_disable),
+            SettingKind::Toggle,
+            "LIBGL_DRI3_DISABLE=1 in the environment".to_string(),
+        );
+        for dll in &tweaks.dll_overrides {
+            push(
+                SECTION_ENGINE,
+                format!("DLL {}", dll.dll),
+                dll.mode.clone(),
+                SettingKind::Text,
+                "WINEDLLOVERRIDES; Delete removes".to_string(),
+            );
+        }
+        push(
+            SECTION_ENGINE,
+            "Add DLL override".to_string(),
+            "run".to_string(),
+            SettingKind::Action,
+            "add a WINEDLLOVERRIDES entry".to_string(),
+        );
+
+        let box64 = &tweaks.box64;
+        let wine = &tweaks.wine;
+        push(
+            SECTION_BOX64,
+            "Perf preset".to_string(),
+            tweaks.perf_preset.label().to_string(),
+            SettingKind::Choice,
+            "performance preset".to_string(),
+        );
+        for (label, value, max) in [
+            ("BIGBLOCK", box64.bigblock, 3),
+            ("STRONGMEM", box64.strongmem, 3),
+            ("SAFEFLAGS", box64.safeflags, 2),
+            ("LOG", box64.log, 3),
+        ] {
+            push(
+                SECTION_BOX64,
+                label.to_string(),
+                value.to_string(),
+                SettingKind::Number,
+                format!("BOX64_DYNAREC_{label} (0..={max})"),
+            );
+        }
+        for (label, on) in [
+            ("FASTNAN", box64.fastnan),
+            ("FASTROUND", box64.fastround),
+            ("X87DOUBLE", box64.x87double),
+            ("WAIT", box64.wait),
+            ("CALLRET", box64.callret),
+            ("ALIGNED_ATOMICS", box64.aligned_atomics),
+            ("NOBANNER", box64.nobanner),
+            ("SHOWSEGV", box64.showsegv),
+            ("ESYNC", wine.esync),
+            ("FSYNC", wine.fsync),
+            ("LARGE_ADDRESS_AWARE", wine.large_address_aware),
+            ("STAGING_SHARED_MEMORY", wine.staging_shared_memory),
+        ] {
+            push(
+                SECTION_BOX64,
+                label.to_string(),
+                toggle_value(on),
+                SettingKind::Toggle,
+                format!("{label} environment toggle"),
+            );
+        }
+        push(
+            SECTION_BOX64,
+            "CPU topology".to_string(),
+            wine.cpu_topology.clone(),
+            SettingKind::Text,
+            "WINE_CPU_TOPOLOGY, e.g. 4:4,5,6,7".to_string(),
+        );
+        push(
+            SECTION_BOX64,
+            "Audio backend".to_string(),
+            wine.audio_backend.clone(),
+            SettingKind::Choice,
+            "WINE_AUDIO_DRIVER".to_string(),
+        );
+        push(
+            SECTION_BOX64,
+            "Pulse latency".to_string(),
+            wine.pulse_latency_ms.to_string(),
+            SettingKind::Number,
+            "PULSE_LATENCY_MSEC (30..150)".to_string(),
+        );
+
+        let container_env = target_container
+            .as_ref()
+            .map(|container| container.default_env.clone())
+            .unwrap_or_default();
+        let autostart = env_flag(&container_env, "TDECK_X11_AUTOSTART");
+        push(
+            SECTION_X11,
+            "X11 auto-start".to_string(),
+            toggle_value(autostart),
+            SettingKind::Toggle,
+            "persist TDECK_X11_AUTOSTART=1 in container env".to_string(),
+        );
+        let mode = resolution_mode(&resolution);
+        push(
+            SECTION_X11,
+            "Resolution mode".to_string(),
+            mode.to_string(),
+            SettingKind::Choice,
+            format!("container resolution: {resolution}"),
+        );
+
+        for (key, value) in &container_env {
+            push(
+                SECTION_ENV,
+                format!("Container ENV {key}"),
+                value.clone(),
+                SettingKind::Text,
+                format!("{key}={value}"),
+            );
+        }
+        push(
+            SECTION_ENV,
+            "Add environment override".to_string(),
+            "run".to_string(),
+            SettingKind::Action,
+            "add a KEY=value to container defaults".to_string(),
+        );
+        let game_env = selected_game
+            .as_ref()
+            .map(|game| game.env.clone())
+            .unwrap_or_default();
+        for (key, value) in &game_env {
+            push(
+                SECTION_ENV,
+                format!("Game ENV {key}"),
+                value.clone(),
+                SettingKind::Text,
+                format!("{key}={value}"),
+            );
+        }
+        if selected_game.is_some() {
+            push(
+                SECTION_ENV,
+                "Add game environment override".to_string(),
+                "run".to_string(),
+                SettingKind::Action,
+                "add a KEY=value to the selected game".to_string(),
+            );
+        }
+
+        for (label, help) in [
+            ("Run doctor", "check system dependencies and components"),
+            ("Kill all Wine", "stop every Wine process in this deck"),
+            (
+                "Kill selected container",
+                "stop the highlighted container only",
+            ),
+            ("Import component", "scan or import a driver/runner/DXVK"),
+            ("Open hub", "switch to Drivers & Hub"),
+        ] {
+            push(
+                SECTION_SYSTEM,
+                label.to_string(),
+                "run".to_string(),
+                SettingKind::Action,
+                help.to_string(),
+            );
+        }
+
+        self.settings_rows = rows;
+        if self.settings_index >= self.settings_rows.len() {
+            self.settings_index = self.settings_rows.len().saturating_sub(1);
+        }
+        self.ensure_settings_visible();
+    }
+
+    fn ensure_settings_visible(&mut self) {
+        if self.settings_index < self.settings_scroll {
+            self.settings_scroll = self.settings_index;
+        } else if self.settings_index >= self.settings_scroll + SETTINGS_WINDOW {
+            self.settings_scroll = self.settings_index + 1 - SETTINGS_WINDOW;
+        }
+    }
+
+    pub fn setting_next(&mut self) {
+        if self.settings_rows.is_empty() {
+            return;
+        }
+        self.settings_index = (self.settings_index + 1).min(self.settings_rows.len() - 1);
+        self.ensure_settings_visible();
+    }
+
+    pub fn setting_previous(&mut self) {
+        self.settings_index = self.settings_index.saturating_sub(1);
+        self.ensure_settings_visible();
+    }
+
+    pub fn activate_setting(&mut self) {
+        let Some(row) = self.settings_rows.get(self.settings_index).cloned() else {
+            return;
+        };
+        match row.kind {
+            SettingKind::Toggle => {
+                let value = if row.value == "on" { "off" } else { "on" };
+                self.apply_setting_value(row.section, &row.label, value.to_string());
+            }
+            SettingKind::Choice | SettingKind::Number => self.cycle_setting(1),
+            SettingKind::Text => self.edit_setting(),
+            SettingKind::Action => self.run_setting_action(&row),
+        }
+    }
+
+    pub fn cycle_setting(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let Some(row) = self.settings_rows.get(self.settings_index).cloned() else {
+            return;
+        };
+        match row.kind {
+            SettingKind::Toggle => {
+                let value = if row.value == "on" { "off" } else { "on" };
+                self.apply_setting_value(row.section, &row.label, value.to_string());
+            }
+            SettingKind::Choice => {
+                let choices = self.setting_choices(row.section, &row.label);
+                if choices.is_empty() {
+                    return;
+                }
+                let current = if row.value == "untouched" {
+                    String::new()
+                } else {
+                    row.value.clone()
+                };
+                let next = step(&choices, &current, delta > 0);
+                self.apply_setting_value(row.section, &row.label, next);
+            }
+            SettingKind::Number => {
+                let Some((min, max, step_by)) = self.setting_number(row.section, &row.label) else {
+                    return;
+                };
+                let current = row.value.trim().parse::<i64>().unwrap_or(min as i64);
+                let next = (current + i64::from(delta) * i64::from(step_by))
+                    .clamp(i64::from(min), i64::from(max));
+                self.apply_setting_value(row.section, &row.label, next.to_string());
+            }
+            SettingKind::Text | SettingKind::Action => {}
+        }
+    }
+
+    fn setting_choices(&self, section: &str, label: &str) -> Vec<String> {
+        match (section, label) {
+            (SECTION_CONTAINER, "Container") => self
+                .containers
+                .iter()
+                .map(|container| container.name.clone())
+                .collect(),
+            (SECTION_CONTAINER, "Driver") => self.container_driver_choices(),
+            (SECTION_CONTAINER, "Runner") => self.container_runner_choices(),
+            (SECTION_CONTAINER, "DXVK") => self.dxvk_choices(),
+            (SECTION_CONTAINER, "Resolution") => RESOLUTIONS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_CONTAINER, "X11 backend") => X11Backend::ALL
+                .iter()
+                .map(|backend| backend.label().to_string())
+                .collect(),
+            (SECTION_CONTAINER, "Services") => vec!["Full".to_string(), "Essential".to_string()],
+            (SECTION_CONTAINER, "Windows version") => WINDOWS_VERSIONS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_CONTAINER, "Perf preset") | (SECTION_BOX64, "Perf preset") => ENGINE_PRESETS
+                .iter()
+                .map(|preset| preset.label().to_string())
+                .collect(),
+            (SECTION_ENGINE, "WSI present") => PRESENT_MODES
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_ENGINE, "GL version") => GL_VERSION_OVERRIDES
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_ENGINE, "GLSL version") => GLSL_VERSION_OVERRIDES
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_ENGINE, "Offscreen") => OFFSCREEN_MODES
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_ENGINE, "Mouse warp") => MOUSE_WARP_MODES
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_BOX64, "Audio backend") => AUDIO_BACKENDS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            (SECTION_X11, "Resolution mode") => {
+                vec![
+                    "album".to_string(),
+                    "landscape".to_string(),
+                    "portrait".to_string(),
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn setting_number(&self, section: &str, label: &str) -> Option<(u32, u32, u32)> {
+        match (section, label) {
+            (SECTION_ENGINE, "Frame limit") => Some((0, 144, 1)),
+            (SECTION_ENGINE, "DPI") => Some((96, 240, 4)),
+            (SECTION_ENGINE, "Video memory") => Some((512, 8192, 256)),
+            (SECTION_BOX64, "BIGBLOCK") | (SECTION_BOX64, "STRONGMEM") => Some((0, 3, 1)),
+            (SECTION_BOX64, "SAFEFLAGS") => Some((0, 2, 1)),
+            (SECTION_BOX64, "LOG") => Some((0, 3, 1)),
+            (SECTION_BOX64, "Pulse latency") => Some((30, 150, 5)),
+            _ => None,
+        }
+    }
+
+    pub fn edit_setting(&mut self) {
+        let Some(row) = self.settings_rows.get(self.settings_index).cloned() else {
+            return;
+        };
+        if row.kind != SettingKind::Text {
+            self.activate_setting();
+            return;
+        }
+        if row.section == SECTION_ENV {
+            let (key, target) = if let Some(key) = row.label.strip_prefix("Container ENV ") {
+                (
+                    key.to_string(),
+                    FormTarget::ContainerEnv(Some(key.to_string())),
+                )
+            } else if let Some(key) = row.label.strip_prefix("Game ENV ") {
+                (key.to_string(), FormTarget::GameEnv(Some(key.to_string())))
+            } else {
+                (String::new(), FormTarget::ContainerEnv(None))
+            };
+            let value = row.value.clone();
+            let title = if key.is_empty() {
+                "Environment override".to_string()
+            } else {
+                format!("Edit {key}")
+            };
+            self.modal = Some(Form {
+                kind: FormKind::EnvEntry,
+                title,
+                fields: vec![field("Key", &key, "KEY"), field("Value", &value, "value")],
+                active: if key.is_empty() { 0 } else { 1 },
+                hint: "Tab next · Enter save · Esc cancel".to_string(),
+                error: None,
+                target: Some(target),
+            });
+            return;
+        }
+        self.open_modal(FormKind::EditSetting);
+    }
+
+    fn run_setting_action(&mut self, row: &SettingRow) {
+        match row.label.as_str() {
+            "Save launch defaults" => self.save_launch_defaults(),
+            "Clone container" => self.open_modal(FormKind::CloneContainer),
+            "Add drive map" => self.open_modal(FormKind::DriveMap),
+            "Add DLL override" => self.open_modal(FormKind::DllOverride),
+            "Add environment override" => {
+                self.modal = Some(Form {
+                    kind: FormKind::EnvEntry,
+                    title: "Environment override".to_string(),
+                    fields: vec![field("Key", "", "KEY"), field("Value", "", "value")],
+                    active: 0,
+                    hint: "Tab next · Enter save · Esc cancel".to_string(),
+                    error: None,
+                    target: Some(FormTarget::ContainerEnv(None)),
+                });
+            }
+            "Add game environment override" => {
+                self.modal = Some(Form {
+                    kind: FormKind::EnvEntry,
+                    title: "Game environment".to_string(),
+                    fields: vec![field("Key", "", "KEY"), field("Value", "", "value")],
+                    active: 0,
+                    hint: "Tab next · Enter save · Esc cancel".to_string(),
+                    error: None,
+                    target: Some(FormTarget::GameEnv(None)),
+                });
+            }
+            "Run doctor" => self.run_doctor(),
+            "Kill all Wine" => self.kill_all_wine_now(),
+            "Kill selected container" => self.kill_selected_container(),
+            "Import component" => self.open_modal(FormKind::Import),
+            "Open hub" => self.set_tab(Tab::DriversHub),
+            _ => {
+                self.status = format!("no action for '{}'", row.label);
+            }
+        }
+    }
+
+    /// Remove the highlighted env/drive/DLL row, when it has a removal action.
+    pub fn delete_setting_row(&mut self) {
+        let Some(row) = self.settings_rows.get(self.settings_index).cloned() else {
+            return;
+        };
+        if row.section == SECTION_ENV {
+            if let Some(key) = row.label.strip_prefix("Container ENV ") {
+                self.remove_env_value(false, key);
+                return;
+            }
+            if let Some(key) = row.label.strip_prefix("Game ENV ") {
+                self.remove_env_value(true, key);
+                return;
+            }
+        }
+        if let Some(letter) = row.label.strip_prefix("Drive ") {
+            let letter = letter.trim_end_matches(':').to_string();
+            if let Some(name) = self.target_container_name() {
+                let paths = self.paths.clone();
+                let result = remove_drive_map(&paths, &name, &letter);
+                self.finish_container_write(
+                    result,
+                    format!("removed drive {letter}: from '{name}'"),
+                );
+                return;
+            }
+        }
+        if let Some(dll) = row.label.strip_prefix("DLL ") {
+            let mut tweaks = self.active_tweaks();
+            let before = tweaks.dll_overrides.len();
+            tweaks
+                .dll_overrides
+                .retain(|entry| !entry.dll.eq_ignore_ascii_case(dll));
+            if tweaks.dll_overrides.len() == before {
+                self.status = format!("no DLL override named '{dll}'");
+                return;
+            }
+            self.persist_active_tweaks(&tweaks, format!("removed DLL override {dll}"));
+            return;
+        }
+        self.status = "this setting cannot be removed".to_string();
+    }
+
+    fn apply_setting_value(&mut self, section: &str, label: &str, value: String) {
+        let value = value.trim().to_string();
+        let game_target = self.settings_target_game();
+        match section {
+            SECTION_CONTAINER => self.apply_container_setting(label, &value, game_target),
+            SECTION_ENGINE => self.apply_engine_setting(label, &value),
+            SECTION_BOX64 => self.apply_box64_setting(label, &value),
+            SECTION_X11 => self.apply_x11_setting(label, &value),
+            _ => {}
+        }
+    }
+
+    fn apply_container_setting(&mut self, label: &str, value: &str, game_target: bool) {
+        match label {
+            "Container" => {
+                if game_target {
+                    let value = value.to_string();
+                    self.update_selected_game(format!("container → {value}"), move |game| {
+                        game.container = value;
+                    });
+                } else if let Some(index) = self
+                    .containers
+                    .iter()
+                    .position(|container| container.name == value)
+                {
+                    self.selected_container = index;
+                    self.sync_launch_options();
+                    self.status = format!("container '{value}' selected");
+                    self.rebuild_settings();
+                }
+            }
+            "Driver" => {
+                if game_target {
+                    let value = value.to_string();
+                    self.update_selected_game(format!("driver → {value}"), move |game| {
+                        game.driver = value;
+                    });
+                } else if let Some(name) = self.target_container_name() {
+                    let paths = self.paths.clone();
+                    let result =
+                        set_container_driver(&paths, &name, normalized_optional(value).as_deref());
+                    self.finish_container_write(
+                        result,
+                        format!("container '{name}' driver → {value}"),
+                    );
+                }
+            }
+            "Runner" => {
+                if game_target {
+                    let stored = if value == "system" { "wine" } else { value };
+                    let stored = stored.to_string();
+                    self.update_selected_game(format!("runner → {value}"), move |game| {
+                        game.runner = stored;
+                    });
+                } else if let Some(name) = self.target_container_name() {
+                    let paths = self.paths.clone();
+                    let result =
+                        set_container_runner(&paths, &name, normalized_optional(value).as_deref());
+                    self.finish_container_write(
+                        result,
+                        format!("container '{name}' runner → {value}"),
+                    );
+                }
+            }
+            "DXVK" => {
+                if game_target {
+                    let stored = (value != "none").then(|| value.to_string());
+                    self.update_selected_game(format!("dxvk → {value}"), move |game| {
+                        game.dxvk = stored;
+                    });
+                } else if let Some(name) = self.target_container_name() {
+                    let stored = (value != "none").then_some(value);
+                    let paths = self.paths.clone();
+                    let result = set_container_dxvk(&paths, &name, stored);
+                    self.finish_container_write(
+                        result,
+                        format!("container '{name}' dxvk → {value}"),
+                    );
+                }
+            }
+            "Resolution" => {
+                if game_target {
+                    let value = value.to_string();
+                    if validate_resolution(&value).is_err() {
+                        self.status = format!("invalid resolution '{value}'");
+                        return;
+                    }
+                    self.update_selected_game(format!("resolution → {value}"), move |game| {
+                        game.resolution = value;
+                    });
+                } else if let Some(name) = self.target_container_name() {
+                    self.set_container_resolution(&name, value);
+                }
+            }
+            "X11 backend" => {
+                let backend = X11Backend::ALL
+                    .iter()
+                    .copied()
+                    .find(|backend| backend.label() == value)
+                    .unwrap_or_default();
+                if game_target {
+                    self.update_selected_game(format!("x11 → {}", backend.label()), move |game| {
+                        game.x11_backend = Some(backend);
+                    });
+                } else if let Some(name) = self.target_container_name() {
+                    self.set_container_x11(&name, backend);
+                }
+            }
+            "Services" => {
+                if let Some(name) = self.target_container_name() {
+                    let mode = if value.eq_ignore_ascii_case("essential") {
+                        "essential"
+                    } else {
+                        "full"
+                    };
+                    let paths = self.paths.clone();
+                    let result = set_services_mode(&paths, &name, mode);
+                    self.finish_container_write(
+                        result,
+                        format!("container '{name}' services: {mode}"),
+                    );
+                }
+            }
+            "Windows version" => {
+                if let Some(name) = self.target_container_name() {
+                    let paths = self.paths.clone();
+                    let result = set_windows_version(&paths, &name, value);
+                    self.finish_container_write(result, format!("container '{name}' → {value}"));
+                }
+            }
+            "Perf preset" => self.apply_perf_preset(value),
+            _ => {
+                if let Some(letter) = label.strip_prefix("Drive ") {
+                    let letter = letter.trim_end_matches(':');
+                    if let Some(name) = self.target_container_name() {
+                        let paths = self.paths.clone();
+                        let result = add_drive_map(&paths, &name, letter, Path::new(value));
+                        self.finish_container_write(
+                            result,
+                            format!("mapped drive {letter}: in '{name}' → {value}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_engine_setting(&mut self, label: &str, value: &str) {
+        if let Some(item) = label.strip_prefix("HUD ") {
+            let item = item.to_string();
+            let on = value == "on";
+            self.mutate_tweaks(
+                format!("DXVK_HUD {item} {}", if on { "on" } else { "off" }),
+                move |tweaks| apply_flag(&mut tweaks.graphics.dxvk_hud, &item, on),
+            );
+            return;
+        }
+        if let Some(option) = label.strip_prefix("VKD3D ") {
+            let option = option.to_string();
+            let on = value == "on";
+            self.mutate_tweaks(
+                format!("VKD3D_CONFIG {option} {}", if on { "on" } else { "off" }),
+                move |tweaks| apply_flag(&mut tweaks.graphics.vkd3d_config, &option, on),
+            );
+            return;
+        }
+        if let Some(flag) = label.strip_prefix("TU_DEBUG ") {
+            let flag = flag.to_string();
+            let on = value == "on";
+            self.mutate_tweaks(
+                format!("TU_DEBUG {flag} {}", if on { "on" } else { "off" }),
+                move |tweaks| apply_flag(&mut tweaks.graphics.tu_debug, &flag, on),
+            );
+            return;
+        }
+        if let Some(dll) = label.strip_prefix("DLL ") {
+            let dll = dll.to_string();
+            let mode = value.to_string();
+            let entry = DllOverride {
+                dll: dll.clone(),
+                mode: mode.clone(),
+            };
+            if !entry.is_valid() {
+                self.status = format!("invalid DLL override '{dll}={mode}'");
+                return;
+            }
+            self.mutate_tweaks(format!("DLL {dll}={mode}"), move |tweaks| {
+                if let Some(existing) = tweaks
+                    .dll_overrides
+                    .iter_mut()
+                    .find(|entry| entry.dll.eq_ignore_ascii_case(&dll))
+                {
+                    existing.mode = mode;
+                } else {
+                    tweaks.dll_overrides.push(DllOverride { dll, mode });
+                }
+            });
+            return;
+        }
+        let on = value == "on";
+        match label {
+            "DXVK_ASYNC" => self.mutate_tweaks(
+                format!("DXVK_ASYNC {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.graphics.dxvk_async = on,
+            ),
+            "DXVK_STATE_CACHE" => self.mutate_tweaks(
+                format!("DXVK_STATE_CACHE {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.graphics.dxvk_state_cache = on,
+            ),
+            "MESA_NO_ERROR" => self.mutate_tweaks(
+                format!("MESA_NO_ERROR {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.graphics.mesa_no_error = on,
+            ),
+            "Frame limit" => {
+                let parsed = value.parse::<u32>().unwrap_or(0).min(144);
+                self.mutate_tweaks(format!("frame limit → {parsed}"), move |tweaks| {
+                    tweaks.graphics.dxvk_frame_rate = parsed
+                })
+            }
+            "DPI" => {
+                let parsed = value.parse::<u32>().unwrap_or(96).clamp(96, 240);
+                self.mutate_tweaks(format!("DPI → {parsed}"), move |tweaks| {
+                    tweaks.graphics.dpi = parsed
+                })
+            }
+            "Video memory" => {
+                let parsed = value.parse::<u32>().unwrap_or(512).clamp(512, 8192);
+                self.mutate_tweaks(format!("video memory → {parsed} MB"), move |tweaks| {
+                    tweaks.graphics.video_memory_mb = parsed
+                })
+            }
+            "WSI present" => {
+                let value = value.to_string();
+                self.mutate_tweaks(format!("WSI present → {value}"), move |tweaks| {
+                    tweaks.graphics.wsi_present_mode = value
+                })
+            }
+            "GL version" => {
+                let value = if value == "untouched" { "" } else { value }.to_string();
+                self.mutate_tweaks(format!("GL version → {value}"), move |tweaks| {
+                    tweaks.graphics.gl_version_override = value
+                })
+            }
+            "GLSL version" => {
+                let value = if value == "untouched" { "" } else { value }.to_string();
+                self.mutate_tweaks(format!("GLSL version → {value}"), move |tweaks| {
+                    tweaks.graphics.glsl_version_override = value
+                })
+            }
+            "Offscreen" => {
+                let value = value.to_string();
+                self.mutate_tweaks(format!("offscreen → {value}"), move |tweaks| {
+                    tweaks.graphics.offscreen_mode = value
+                })
+            }
+            "Mouse warp" => {
+                let value = value.to_string();
+                self.mutate_tweaks(format!("mouse warp → {value}"), move |tweaks| {
+                    tweaks.graphics.mouse_warp = value
+                })
+            }
+            "LIBGL_DRI3_DISABLE" => {
+                let on = value == "on";
+                let game_target = self.settings_target_game();
+                if on {
+                    self.set_env_value(game_target, "LIBGL_DRI3_DISABLE", "1");
+                } else {
+                    self.remove_env_value(game_target, "LIBGL_DRI3_DISABLE");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_box64_setting(&mut self, label: &str, value: &str) {
+        let on = value == "on";
+        match label {
+            "Perf preset" => self.apply_perf_preset(value),
+            "BIGBLOCK" | "STRONGMEM" | "SAFEFLAGS" | "LOG" => {
+                let max = if label == "SAFEFLAGS" { 2 } else { 3 };
+                let parsed = value.parse::<u8>().unwrap_or(0).min(max);
+                let label = label.to_string();
+                self.mutate_tweaks(format!("{label} → {parsed}"), move |tweaks| {
+                    match label.as_str() {
+                        "BIGBLOCK" => tweaks.box64.bigblock = parsed,
+                        "STRONGMEM" => tweaks.box64.strongmem = parsed,
+                        "SAFEFLAGS" => tweaks.box64.safeflags = parsed,
+                        _ => tweaks.box64.log = parsed,
+                    }
+                });
+            }
+            "FASTNAN" => self.mutate_tweaks(
+                format!("FASTNAN {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.fastnan = on,
+            ),
+            "FASTROUND" => self.mutate_tweaks(
+                format!("FASTROUND {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.fastround = on,
+            ),
+            "X87DOUBLE" => self.mutate_tweaks(
+                format!("X87DOUBLE {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.x87double = on,
+            ),
+            "WAIT" => self.mutate_tweaks(
+                format!("WAIT {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.wait = on,
+            ),
+            "CALLRET" => self.mutate_tweaks(
+                format!("CALLRET {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.callret = on,
+            ),
+            "ALIGNED_ATOMICS" => self.mutate_tweaks(
+                format!("ALIGNED_ATOMICS {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.aligned_atomics = on,
+            ),
+            "NOBANNER" => self.mutate_tweaks(
+                format!("NOBANNER {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.nobanner = on,
+            ),
+            "SHOWSEGV" => self.mutate_tweaks(
+                format!("SHOWSEGV {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.box64.showsegv = on,
+            ),
+            "ESYNC" => self.mutate_tweaks(
+                format!("ESYNC {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.wine.esync = on,
+            ),
+            "FSYNC" => self.mutate_tweaks(
+                format!("FSYNC {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.wine.fsync = on,
+            ),
+            "LARGE_ADDRESS_AWARE" => self.mutate_tweaks(
+                format!("LARGE_ADDRESS_AWARE {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.wine.large_address_aware = on,
+            ),
+            "STAGING_SHARED_MEMORY" => self.mutate_tweaks(
+                format!("STAGING_SHARED_MEMORY {}", if on { "on" } else { "off" }),
+                move |tweaks| tweaks.wine.staging_shared_memory = on,
+            ),
+            "CPU topology" => {
+                let value = value.to_string();
+                self.mutate_tweaks(format!("CPU topology → {value}"), move |tweaks| {
+                    tweaks.wine.cpu_topology = value
+                })
+            }
+            "Audio backend" => {
+                let value = value.to_string();
+                self.mutate_tweaks(format!("audio backend → {value}"), move |tweaks| {
+                    tweaks.wine.audio_backend = value
+                })
+            }
+            "Pulse latency" => {
+                let parsed = value.parse::<u32>().unwrap_or(30).clamp(30, 150);
+                self.mutate_tweaks(format!("pulse latency → {parsed} ms"), move |tweaks| {
+                    tweaks.wine.pulse_latency_ms = parsed
+                })
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_x11_setting(&mut self, label: &str, value: &str) {
+        match label {
+            "X11 auto-start" => {
+                let on = value == "on";
+                self.set_env_value(false, "TDECK_X11_AUTOSTART", if on { "1" } else { "0" });
+            }
+            "Resolution mode" => {
+                let resolution = match value {
+                    "album" => DEFAULT_ALBUM_RESOLUTION.to_string(),
+                    "portrait" => "720x1600".to_string(),
+                    _ => "1920x1080".to_string(),
+                };
+                if let Some(name) = self.target_container_name() {
+                    self.set_container_resolution(&name, &resolution);
+                    self.status =
+                        format!("container '{name}' resolution mode {value} → {resolution}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_perf_preset(&mut self, label: &str) {
+        let Some(preset) = ENGINE_PRESETS
+            .iter()
+            .copied()
+            .find(|preset| preset.label() == label)
+        else {
+            return;
+        };
+        let mut tweaks = self.active_tweaks();
+        tweaks.apply_preset(preset);
+        self.persist_active_tweaks(&tweaks, format!("perf preset → {}", preset.label()));
+    }
+
+    fn mutate_tweaks<F>(&mut self, message: String, mutate: F)
+    where
+        F: FnOnce(&mut Tweaks),
+    {
+        let mut tweaks = self.active_tweaks();
+        mutate(&mut tweaks);
+        self.persist_active_tweaks(&tweaks, message);
+    }
+
+    fn persist_active_tweaks(&mut self, tweaks: &Tweaks, message: String) {
+        if self.settings_target_game() {
+            let tweaks = tweaks.clone();
+            self.update_selected_game(message, move |game| game.tweaks = tweaks);
+            return;
+        }
+        let Some(name) = self.target_container_name() else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let info = match load_container(&paths, &name) {
+            Ok(info) => info,
+            Err(err) => {
+                let message = format!("could not load container '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+                return;
+            }
+        };
+        let mut defaults = ContainerDefaults::from_info(&info);
+        defaults.perf_preset = Some(tweaks.perf_preset);
+        defaults.tweaks = Some(tweaks.clone());
+        let result = set_container_defaults(&paths, &name, &defaults)
+            .and_then(|()| set_container_tweaks(&paths, &name, Some(tweaks)));
+        match result {
+            Ok(()) => {
+                self.status = message.clone();
+                self.push_log(message);
+                self.refresh_components();
+                self.sync_launch_options();
+                self.rebuild_settings();
+            }
+            Err(err) => {
+                let message = format!("could not save tweaks for '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+    }
+
+    fn update_selected_game<F>(&mut self, message: String, mutate: F)
+    where
+        F: FnOnce(&mut GameConfig),
+    {
+        let Some(mut game) = self.games.get(self.selected).cloned() else {
+            self.status = "no game selected".to_string();
+            return;
+        };
+        mutate(&mut game);
+        match save_game_profile(&self.paths.games_dir(), &game) {
+            Ok(_) => {
+                self.status = message.clone();
+                self.push_log(format!("{}: {}", game.title, message));
+            }
+            Err(err) => {
+                let message = format!("could not save profile: {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+        self.reload_games();
+        self.rebuild_settings();
+    }
+
+    fn finish_container_write(&mut self, result: tdeck_core::Result<()>, ok: String) {
+        match result {
+            Ok(()) => {
+                self.status = ok.clone();
+                self.push_log(ok);
+            }
+            Err(err) => {
+                let message = format!("container update failed: {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+        self.refresh_components();
+        self.sync_launch_options();
+        self.rebuild_settings();
+    }
+
+    fn set_container_resolution(&mut self, name: &str, resolution: &str) {
+        if validate_resolution(resolution).is_err() {
+            self.status = format!("invalid resolution '{resolution}'");
+            return;
+        }
+        let paths = self.paths.clone();
+        let info = match load_container(&paths, name) {
+            Ok(info) => info,
+            Err(err) => {
+                let message = format!("could not load container '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+                return;
+            }
+        };
+        let mut defaults = ContainerDefaults::from_info(&info);
+        defaults.resolution = Some(resolution.to_string());
+        let result = set_container_defaults(&paths, name, &defaults);
+        self.finish_container_write(
+            result,
+            format!("container '{name}' resolution → {resolution}"),
+        );
+    }
+
+    fn set_container_x11(&mut self, name: &str, backend: X11Backend) {
+        let paths = self.paths.clone();
+        let info = match load_container(&paths, name) {
+            Ok(info) => info,
+            Err(err) => {
+                let message = format!("could not load container '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+                return;
+            }
+        };
+        let mut defaults = ContainerDefaults::from_info(&info);
+        defaults.x11_backend = Some(backend);
+        let result = set_container_defaults(&paths, name, &defaults);
+        self.finish_container_write(
+            result,
+            format!("container '{name}' x11 → {}", backend.label()),
+        );
+    }
+
+    fn set_env_value(&mut self, game_target: bool, key: &str, value: &str) {
+        let key = key.trim();
+        if key.is_empty() || !env_key_valid(key) {
+            self.status = format!("invalid environment key '{key}'");
+            return;
+        }
+        if game_target {
+            let key = key.to_string();
+            let value = value.to_string();
+            self.update_selected_game(format!("environment {key} set"), move |game| {
+                game.env.insert(key, value);
+            });
+            return;
+        }
+        let Some(name) = self.target_container_name() else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let result = load_container(&paths, &name).and_then(|info| {
+            let mut env = info.default_env.clone();
+            env.insert(key.to_string(), value.to_string());
+            set_container_env(&paths, &name, &env)
+        });
+        self.finish_container_write(
+            result,
+            format!("environment {key} set on container '{name}'"),
+        );
+    }
+
+    fn remove_env_value(&mut self, game_target: bool, key: &str) {
+        if game_target {
+            let key = key.to_string();
+            self.update_selected_game(format!("environment {key} removed"), move |game| {
+                game.env.remove(&key);
+            });
+            return;
+        }
+        let Some(name) = self.target_container_name() else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let result = load_container(&paths, &name).and_then(|info| {
+            let mut env = info.default_env.clone();
+            env.remove(key);
+            set_container_env(&paths, &name, &env)
+        });
+        self.finish_container_write(
+            result,
+            format!("environment {key} removed from container '{name}'"),
+        );
+    }
+
+    fn save_launch_defaults(&mut self) {
+        let Some(name) = self.target_container_name() else {
+            self.status = "no container selected".to_string();
+            return;
+        };
+        let paths = self.paths.clone();
+        let info = match load_container(&paths, &name) {
+            Ok(info) => info,
+            Err(err) => {
+                let message = format!("could not load container '{name}': {err}");
+                self.status = message.clone();
+                self.push_log(message);
+                return;
+            }
+        };
+        let mut defaults = ContainerDefaults::from_info(&info);
+        defaults.driver = normalized_optional(self.launch_options.driver.as_deref().unwrap_or(""));
+        defaults.dxvk = normalized_optional(self.launch_options.dxvk.as_deref().unwrap_or(""));
+        defaults.resolution = normalized_optional(&self.launch_options.resolution);
+        defaults.x11_backend = Some(self.launch_options.x11);
+        let runner = normalized_optional(self.launch_options.runner.as_deref().unwrap_or(""));
+        let result = set_container_runner(&paths, &name, runner.as_deref())
+            .and_then(|()| set_container_defaults(&paths, &name, &defaults));
+        self.finish_container_write(result, format!("container '{name}' defaults saved"));
+    }
+
+    // ── cockpit: settings form submissions ──────────────────────────────────
+
+    fn submit_setting_form(&mut self, form: Form) {
+        let value = form.value(0);
+        let index = match form.target.clone() {
+            Some(FormTarget::Setting(index)) => index,
+            _ => return self.fail_form(form, "editor lost its target"),
+        };
+        let Some(row) = self.settings_rows.get(index).cloned() else {
+            return self.fail_form(form, "setting no longer exists");
+        };
+        self.settings_index = index;
+        self.apply_setting_value(row.section, &row.label, value);
+    }
+
+    fn submit_env_form(&mut self, form: Form) {
+        let key = form.value(0);
+        let value = form.value(1);
+        if key.is_empty() || !env_key_valid(&key) {
+            return self.fail_form(form, format!("invalid environment key '{key}'"));
+        }
+        match form.target.clone() {
+            Some(FormTarget::ContainerEnv(previous)) => {
+                if let Some(previous) = previous {
+                    if previous != key {
+                        self.remove_env_value(false, &previous);
+                    }
+                }
+                self.set_env_value(false, &key, &value);
+            }
+            Some(FormTarget::GameEnv(previous)) => {
+                if let Some(previous) = previous {
+                    if previous != key {
+                        self.remove_env_value(true, &previous);
+                    }
+                }
+                self.set_env_value(true, &key, &value);
+            }
+            _ => {
+                self.fail_form(form, "environment editor lost its target")
+            }
+        }
+    }
+
+    fn submit_clone_container(&mut self, form: Form) {
+        let target = form.value(0);
+        if target.is_empty() {
+            return self.fail_form(form, "enter a target container name");
+        }
+        let Some(source) = self.target_container_name() else {
+            return self.fail_form(form, "no container selected");
+        };
+        let paths = self.paths.clone();
+        match clone_container(&paths, &source, &target) {
+            Ok(info) => {
+                self.refresh_components();
+                let message = format!("cloned container '{}' to '{}'", source, info.name);
+                self.status = message.clone();
+                self.push_log(message);
+                self.rebuild_settings();
+            }
+            Err(err) => {
+                self.fail_form(form, format!("could not clone container '{source}': {err}"));
+            }
+        }
+    }
+
+    fn submit_drive_map(&mut self, form: Form) {
+        let letter = form.value(0);
+        let target = form.value(1);
+        if letter.chars().count() != 1
+            || !letter
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return self.fail_form(form, "drive letter must be a single A-Z letter");
+        }
+        if target.is_empty() {
+            return self.fail_form(form, "enter a drive target path");
+        }
+        let Some(name) = self.target_container_name() else {
+            return self.fail_form(form, "no container selected");
+        };
+        let paths = self.paths.clone();
+        match add_drive_map(&paths, &name, &letter, Path::new(&target)) {
+            Ok(()) => {
+                self.refresh_components();
+                let message = format!("mapped drive {letter}: in '{name}' → {target}");
+                self.status = message.clone();
+                self.push_log(message);
+                self.rebuild_settings();
+            }
+            Err(err) => {
+                self.fail_form(form, format!("could not map drive: {err}"));
+            }
+        }
+    }
+
+    fn submit_dll_override(&mut self, form: Form) {
+        let dll = form.value(0);
+        let mode = form.value(1);
+        let entry = DllOverride {
+            dll: dll.clone(),
+            mode: mode.clone(),
+        };
+        if !entry.is_valid() {
+            return self.fail_form(form, format!("invalid DLL override '{dll}={mode}'"));
+        }
+        let mut tweaks = self.active_tweaks();
+        if let Some(existing) = tweaks
+            .dll_overrides
+            .iter_mut()
+            .find(|existing| existing.dll.eq_ignore_ascii_case(&dll))
+        {
+            existing.mode = mode.clone();
+        } else {
+            tweaks.dll_overrides.push(entry);
+        }
+        self.persist_active_tweaks(&tweaks, format!("DLL override {dll}={mode}"));
+    }
+
+    // ── cockpit: key router ─────────────────────────────────────────────────
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        // 1. Pending destructive confirmations consume every key.
+        if self.pending_game_delete.is_some() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_delete_game(),
+                _ => self.cancel_delete_game(),
+            }
+            return;
+        }
+        if self.pending_delete.is_some() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_delete_container(),
+                _ => self.cancel_delete_container(),
+            }
+            return;
+        }
+        // 2. Overlays own the keyboard while open.
+        if self.version_picker_open() {
+            self.handle_version_key(key);
+            return;
+        }
+        if self.modal_open() {
+            self.handle_modal_key(key);
+            return;
+        }
+        if self.tweaks_editor_open() {
+            self.handle_tweaks_key(key);
+            return;
+        }
+        if self.help_open {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Char('h')
+            ) {
+                self.help_open = false;
+            }
+            return;
+        }
+        // 3. Search editing swallows printable keys.
+        if self.search_focus.is_some() {
+            self.handle_search_key(key);
+            return;
+        }
+        // 4. Normal cockpit routing.
+        match key.code {
+            KeyCode::Esc => {
+                if self.focus != Pane::Workspace {
+                    self.focus = Pane::Workspace;
+                } else {
+                    self.status.clear();
+                }
+            }
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('z') => self.toggle_sidebar(),
+            KeyCode::Char('1') => self.set_tab(Tab::Launch),
+            KeyCode::Char('2') => self.set_tab(Tab::Containers),
+            KeyCode::Char('3') => self.set_tab(Tab::DriversHub),
+            KeyCode::Char('4') => self.set_tab(Tab::Settings),
+            KeyCode::Char('5') => self.set_tab(Tab::Logs),
+            KeyCode::Tab => self.next_pane(),
+            KeyCode::BackTab => self.previous_pane(),
+            KeyCode::Char('0') => self.next_pane(),
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.kill_selected_container()
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.nav_previous(),
+            KeyCode::Down | KeyCode::Char('j') => self.nav_next(),
+            KeyCode::Left | KeyCode::Char('h') => {
+                if self.tab == Tab::Settings {
+                    self.cycle_setting(-1);
+                } else if self.tab == Tab::Logs {
+                    self.log_filter_previous();
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if self.tab == Tab::Settings {
+                    self.cycle_setting(1);
+                } else if self.tab == Tab::Logs {
+                    self.log_filter_next();
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if self.tab == Tab::Settings {
+                    self.activate_setting();
+                } else {
+                    self.enter_active();
+                }
+            }
+            KeyCode::PageUp => {
+                if self.tab == Tab::Logs {
+                    self.scroll_log(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if self.tab == Tab::Logs {
+                    self.scroll_log(-10);
+                }
+            }
+            KeyCode::Delete | KeyCode::Backspace if self.tab == Tab::Settings => {
+                self.delete_setting_row()
+            }
+            KeyCode::Delete | KeyCode::Backspace if self.tab == Tab::Launch => {
+                self.request_delete_selected_game()
+            }
+            KeyCode::Delete | KeyCode::Backspace if self.tab == Tab::Containers => {
+                self.request_delete_selected_container()
+            }
+            KeyCode::Char('t') => self.open_tweaks_editor(),
+            KeyCode::Char('T') => self.next_tab(),
+            KeyCode::Char('/') => self.focus_search(),
+            KeyCode::Char('r') if matches!(self.tab, Tab::Launch | Tab::Settings | Tab::Logs) => {
+                self.refresh_current_tab()
+            }
+            KeyCode::Char('R') if self.tab == Tab::Launch => {
+                if self.ad_hoc_exe.trim().is_empty() {
+                    self.open_modal(FormKind::AdHocExe)
+                } else {
+                    self.run_ad_hoc();
+                }
+            }
+            KeyCode::Char('b') if self.tab == Tab::Launch => {
+                self.benchmark_hud = !self.benchmark_hud;
+                self.status = format!(
+                    "benchmark HUD {}",
+                    if self.benchmark_hud { "on" } else { "off" }
+                );
+            }
+            KeyCode::Char('K') => self.kill_all_wine_now(),
+            KeyCode::Char('d') => {
+                if matches!(self.tab, Tab::Launch | Tab::Containers)
+                    && self.focus == Pane::Workspace
+                {
+                    if self.tab == Tab::Launch {
+                        self.cycle_driver(true);
+                    } else {
+                        self.cycle_container_driver(true);
+                    }
+                } else {
+                    self.run_doctor();
+                }
+            }
+            KeyCode::Char('D') => {
+                if matches!(self.tab, Tab::Launch | Tab::Containers)
+                    && self.focus == Pane::Workspace
+                {
+                    if self.tab == Tab::Launch {
+                        self.cycle_driver(false);
+                    } else {
+                        self.cycle_container_driver(false);
+                    }
+                } else {
+                    self.run_doctor();
+                }
+            }
+            KeyCode::Char('c') if self.tab == Tab::Containers => {
+                self.launch_selected_container_tool(ContainerTool::Cmd)
+            }
+            KeyCode::Char('c') if self.tab == Tab::Launch => self.cycle_container(true),
+            KeyCode::Char('C') if self.tab == Tab::Launch => self.cycle_container(false),
+            KeyCode::Char('f') if self.tab == Tab::Containers => {
+                self.launch_selected_container_tool(ContainerTool::FileManager)
+            }
+            KeyCode::Char('w') if self.tab == Tab::Containers => {
+                self.launch_selected_container_tool(ContainerTool::WineCfg)
+            }
+            KeyCode::Char('g') if self.tab == Tab::Containers => {
+                self.launch_selected_container_tool(ContainerTool::Regedit)
+            }
+            KeyCode::Char('r') if self.tab == Tab::Containers => {
+                self.open_modal(FormKind::AdHocExe)
+            }
+            KeyCode::Char('y') if self.tab == Tab::Containers => self.cycle_container_runner(true),
+            KeyCode::Char('Y') if self.tab == Tab::Containers => self.cycle_container_runner(false),
+            KeyCode::Char('x') if self.tab == Tab::Containers => self.cycle_container_dxvk(true),
+            KeyCode::Char('X') if self.tab == Tab::Containers => self.cycle_container_dxvk(false),
+            KeyCode::Char('y') if self.tab == Tab::Launch => self.cycle_game_runner(true),
+            KeyCode::Char('Y') if self.tab == Tab::Launch => self.cycle_game_runner(false),
+            KeyCode::Char('x') if self.tab == Tab::Launch => self.cycle_game_dxvk(true),
+            KeyCode::Char('X') if self.tab == Tab::Launch => self.cycle_game_dxvk(false),
+            KeyCode::Char('a') if self.tab == Tab::Launch => self.open_modal(FormKind::AddGame),
+            KeyCode::Char('e') if self.tab == Tab::Launch => self.open_modal(FormKind::EditGame),
+            KeyCode::Char('i') if self.tab == Tab::Launch => self.open_modal(FormKind::Import),
+            KeyCode::Char('m') if self.tab == Tab::Launch => self.open_modal(FormKind::Hub),
+            KeyCode::Char('n') if matches!(self.tab, Tab::Launch | Tab::Containers) => {
+                self.open_modal(FormKind::NewContainer)
+            }
+            KeyCode::Char('v') if self.tab == Tab::DriversHub => self.test_selected_driver_icd(),
+            KeyCode::Char('V') if self.tab == Tab::DriversHub => self.open_version_picker(),
+            KeyCode::Char('i') if self.tab == Tab::DriversHub => self.install_selected_hub_source(),
+            KeyCode::Char('H') if self.tab == Tab::DriversHub => self.open_modal(FormKind::Hub),
+            KeyCode::Char('r') if self.tab == Tab::DriversHub => {
+                self.refresh_selected_hub_versions()
+            }
+            KeyCode::F(5) => self.request_launch(),
+            KeyCode::F(1) => self.help_open = true,
+            _ => {}
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => {
+                self.search_focus = None;
+            }
+            KeyCode::Backspace => {
+                if let Some(search) = self.current_search_mut() {
+                    search.pop();
+                }
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                if let Some(search) = self.current_search_mut() {
+                    search.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn current_search_mut(&mut self) -> Option<&mut String> {
+        match self.search_focus? {
+            SearchField::Games => Some(&mut self.game_search),
+            SearchField::Containers => Some(&mut self.container_search),
+            SearchField::Drivers => Some(&mut self.driver_search),
+        }
+    }
+
+    fn focus_search(&mut self) {
+        match self.tab {
+            Tab::Launch => self.search_focus = Some(SearchField::Games),
+            Tab::Containers => self.search_focus = Some(SearchField::Containers),
+            Tab::DriversHub => self.search_focus = Some(SearchField::Drivers),
+            Tab::Settings | Tab::Logs => {
+                self.status = "search is available on Launch, Containers and Drivers".to_string()
+            }
+        }
+    }
+
+    fn refresh_current_tab(&mut self) {
+        match self.tab {
+            Tab::DriversHub => self.refresh_selected_hub_versions(),
+            _ => {
+                self.refresh_components();
+                self.rebuild_settings();
+                self.status = format!("refreshed {}", self.tab.title());
+            }
+        }
+    }
+}
+
+/// Next/previous index within a filtered list of real indices.
+fn step_in_filtered(current: usize, list: &[usize], forward: bool) -> usize {
+    if list.is_empty() {
+        return current;
+    }
+    let next = match list.iter().position(|index| *index == current) {
+        Some(position) if forward => (position + 1) % list.len(),
+        Some(position) => (position + list.len() - 1) % list.len(),
+        None => 0,
+    };
+    list[next]
+}
+
+fn step_filter(current: LogFilter, forward: bool) -> LogFilter {
+    let list = LogFilter::ALL;
+    let index = list
+        .iter()
+        .position(|filter| *filter == current)
+        .unwrap_or(0);
+    let next = if forward {
+        (index + 1) % list.len()
+    } else {
+        (index + list.len() - 1) % list.len()
+    };
+    list[next]
+}
+
+fn toggle_value(on: bool) -> String {
+    if on {
+        "on".to_string()
+    } else {
+        "off".to_string()
+    }
+}
+
+fn display_or_default(value: &str, fallback: &str) -> String {
+    if value.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn env_flag(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn env_key_valid(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+}
+
+fn apply_flag(list: &mut Vec<String>, flag: &str, on: bool) {
+    let exists = list.iter().any(|value| value == flag);
+    if on && !exists {
+        list.push(flag.to_string());
+    } else if !on {
+        list.retain(|value| value != flag);
+    }
+}
+
+fn normalize_runner_name(runner: &str) -> String {
+    match runner.trim() {
+        "" | "wine" | "system" => "system".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalized_optional(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("system") || value == "none" {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn resolution_mode(resolution: &str) -> &'static str {
+    match resolution.trim() {
+        DEFAULT_ALBUM_RESOLUTION => "album",
+        "720x1600" => "portrait",
+        _ => "landscape",
+    }
 }
 
 /// Best-effort cached running state for every container.
@@ -2328,12 +4890,7 @@ fn cached_statuses(
 
 // ── tweaks field plumbing ───────────────────────────────────────────────────
 
-fn choice_field_strings(
-    label: &str,
-    value: &str,
-    choices: Vec<String>,
-    hint: &str,
-) -> TweakField {
+fn choice_field_strings(label: &str, value: &str, choices: Vec<String>, hint: &str) -> TweakField {
     let mut choices = choices;
     if !value.is_empty() && !choices.iter().any(|choice| choice == value) {
         choices.push(value.to_string());
@@ -2347,12 +4904,7 @@ fn choice_field_strings(
     }
 }
 
-fn choice_field_static(
-    label: &str,
-    value: &str,
-    choices: &[&str],
-    hint: &str,
-) -> TweakField {
+fn choice_field_static(label: &str, value: &str, choices: &[&str], hint: &str) -> TweakField {
     choice_field_strings(
         label,
         value,
@@ -2445,11 +4997,7 @@ fn tweak_fields(
             "comma separated DXVK_HUD items",
         ),
         toggle_field("DXVK async", graphics.dxvk_async, "DXVK_ASYNC"),
-        toggle_field(
-            "State cache",
-            graphics.dxvk_state_cache,
-            "DXVK_STATE_CACHE",
-        ),
+        toggle_field("State cache", graphics.dxvk_state_cache, "DXVK_STATE_CACHE"),
         text_field(
             "Frame limit",
             graphics.dxvk_frame_rate.to_string(),
@@ -2542,11 +5090,7 @@ fn tweak_fields(
             wine.pulse_latency_ms.to_string(),
             "PULSE_LATENCY_MSEC",
         ),
-        text_field(
-            "DLL overrides",
-            dlls,
-            "dll=mode;dll=mode, e.g. d3d11=n,b",
-        ),
+        text_field("DLL overrides", dlls, "dll=mode;dll=mode, e.g. d3d11=n,b"),
         text_field(
             "Env variables",
             extra_env,
@@ -2591,11 +5135,7 @@ fn parse_number(editor: &TweaksEditor, label: &str) -> std::result::Result<u32, 
         .map_err(|_| format!("{label}: '{raw}' is not a number"))
 }
 
-fn parse_u8_range(
-    editor: &TweaksEditor,
-    label: &str,
-    max: u8,
-) -> std::result::Result<u8, String> {
+fn parse_u8_range(editor: &TweaksEditor, label: &str, max: u8) -> std::result::Result<u8, String> {
     let value = parse_number(editor, label)?;
     if value > max as u32 {
         return Err(format!("{label}: must be 0..={max}, got {value}"));
@@ -2666,9 +5206,7 @@ fn parse_env(raw: &str) -> std::result::Result<BTreeMap<String, String>, String>
             continue;
         }
         let Some((key, value)) = part.split_once('=') else {
-            return Err(format!(
-                "Env variables: '{part}' must look like KEY=VALUE"
-            ));
+            return Err(format!("Env variables: '{part}' must look like KEY=VALUE"));
         };
         let key = key.trim();
         if key.is_empty()
@@ -3027,40 +5565,46 @@ mod tests {
     #[test]
     fn tabs_cycle_in_both_directions() {
         let (_tmp, mut app) = app_with_games(&["a"]);
-        assert_eq!(app.tab, Tab::Library);
+        assert_eq!(app.tab, Tab::Launch);
         app.next_tab();
         assert_eq!(app.tab, Tab::Containers);
         app.next_tab();
-        assert_eq!(app.tab, Tab::Drivers);
+        assert_eq!(app.tab, Tab::DriversHub);
         app.next_tab();
-        assert_eq!(app.tab, Tab::Hub);
+        assert_eq!(app.tab, Tab::Settings);
         app.next_tab();
         assert_eq!(app.tab, Tab::Logs);
         app.next_tab();
-        assert_eq!(app.tab, Tab::Library);
+        assert_eq!(app.tab, Tab::Launch);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Logs);
         app.previous_tab();
-        assert_eq!(app.tab, Tab::Hub);
+        assert_eq!(app.tab, Tab::Settings);
         app.previous_tab();
-        assert_eq!(app.tab, Tab::Drivers);
+        assert_eq!(app.tab, Tab::DriversHub);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Containers);
         app.previous_tab();
-        assert_eq!(app.tab, Tab::Library);
+        assert_eq!(app.tab, Tab::Launch);
     }
 
     #[test]
     fn tab_order_includes_drivers() {
         let (_tmp, app) = app_with_games(&["a"]);
-        let order = [Tab::Library, Tab::Containers, Tab::Drivers, Tab::Hub, Tab::Logs];
+        let order = Tab::ALL;
         for (index, tab) in order.iter().enumerate() {
-            assert_eq!(tab.number(), index + 1);
+            assert_eq!(tab.number(), index as u8 + 1);
         }
-        assert_eq!(Tab::Drivers.title(), "Drivers");
+        assert_eq!(Tab::DriversHub.title(), "Drivers & Hub");
         assert_eq!(
             order.iter().map(|tab| tab.title()).collect::<Vec<_>>(),
-            vec!["Library", "Containers", "Drivers", "Remote Hub", "Logs"]
+            vec![
+                "Launch & Games",
+                "Containers",
+                "Drivers & Hub",
+                "Settings & Tweaks",
+                "Logs"
+            ]
         );
         assert!(!app.should_quit);
     }
@@ -3070,19 +5614,19 @@ mod tests {
         let (_tmp, mut app) = app_with_games(&["a"]);
         app.select_tab(Tab::Containers);
         assert_eq!(app.tab, Tab::Containers);
-        assert_eq!(app.tab.number(), 2);
-        app.select_tab(Tab::Drivers);
-        assert_eq!(app.tab, Tab::Drivers);
-        assert_eq!(app.tab.number(), 3);
-        app.select_tab(Tab::Hub);
-        assert_eq!(app.tab, Tab::Hub);
-        assert_eq!(app.tab.number(), 4);
+        assert_eq!(app.tab.number(), 2u8);
+        app.select_tab(Tab::DriversHub);
+        assert_eq!(app.tab, Tab::DriversHub);
+        assert_eq!(app.tab.number(), 3u8);
+        app.select_tab(Tab::Settings);
+        assert_eq!(app.tab, Tab::Settings);
+        assert_eq!(app.tab.number(), 4u8);
         app.select_tab(Tab::Logs);
         assert_eq!(app.tab, Tab::Logs);
-        assert_eq!(app.tab.number(), 5);
-        app.select_tab(Tab::Library);
-        assert_eq!(app.tab, Tab::Library);
-        assert_eq!(app.tab.number(), 1);
+        assert_eq!(app.tab.number(), 5u8);
+        app.select_tab(Tab::Launch);
+        assert_eq!(app.tab, Tab::Launch);
+        assert_eq!(app.tab.number(), 1u8);
     }
 
     #[test]
@@ -3169,7 +5713,7 @@ mod tests {
         ));
 
         let selected_name = app.selected_hub_source().unwrap().name.clone();
-        app.select_tab(Tab::Hub);
+        app.select_tab(Tab::DriversHub);
         app.open_version_picker();
 
         assert!(app.version_picker_open());
@@ -3201,7 +5745,7 @@ mod tests {
         ));
 
         let selected_name = app.selected_hub_source().unwrap().name.clone();
-        app.select_tab(Tab::Hub);
+        app.select_tab(Tab::DriversHub);
         app.open_version_picker();
         wait_for_idle(&mut app);
 
@@ -3307,7 +5851,7 @@ mod tests {
             },
         ));
 
-        app.select_tab(Tab::Hub);
+        app.select_tab(Tab::DriversHub);
         app.open_version_picker();
         wait_for_idle(&mut app);
 
@@ -3378,7 +5922,7 @@ mod tests {
             move |_source: &HubSource, _limit: usize| Ok(hook_versions.clone()),
         ));
 
-        app.select_tab(Tab::Hub);
+        app.select_tab(Tab::DriversHub);
         app.open_version_picker();
         assert!(app.version_picker_open());
         wait_for_idle(&mut app);
@@ -3772,7 +6316,11 @@ mod tests {
     fn tweaks_editor_reports_invalid_env_instead_of_panicking() {
         let (_tmp, mut app) = app_with_games(&["demo"]);
         app.open_tweaks_editor();
-        set_tweak(app.tweaks_editor.as_mut().unwrap(), "Env variables", "BAD-KEY=1");
+        set_tweak(
+            app.tweaks_editor.as_mut().unwrap(),
+            "Env variables",
+            "BAD-KEY=1",
+        );
 
         app.submit_tweaks();
 
@@ -3904,7 +6452,7 @@ mod tests {
         app.reload_games();
         select_container_named(&mut app, "extra");
 
-        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
 
         assert_eq!(app.pending_delete.as_deref(), Some("extra"));
         assert!(app.status.contains("delete 'extra'"));
@@ -3918,25 +6466,16 @@ mod tests {
         app.reload_games();
         select_container_named(&mut app, "extra");
 
-        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert!(app.pending_delete.is_some());
         // An unrelated key also cancels the pending delete.
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
         assert!(app.pending_delete.is_none());
         assert!(app.paths.containers_dir().join("extra").is_dir());
 
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert!(app.pending_delete.is_some());
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(app.pending_delete.is_none());
         assert!(app.paths.containers_dir().join("extra").is_dir());
         assert!(app
@@ -3954,12 +6493,9 @@ mod tests {
         app.reload_games();
         select_container_named(&mut app, "extra");
 
-        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(app.pending_delete.as_deref(), Some("extra"));
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
 
         assert!(app.pending_delete.is_none());
         assert!(!app.paths.containers_dir().join("extra").is_dir());
@@ -3978,16 +6514,13 @@ mod tests {
         let path = app.paths.games_dir().join("demo.toml");
         assert!(path.is_file());
 
-        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
 
         assert_eq!(app.pending_game_delete.as_deref(), Some("demo"));
         assert!(app.status.contains("delete game"));
         assert!(path.is_file());
 
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
 
         assert!(app.pending_game_delete.is_none());
         assert!(!path.is_file());
@@ -4003,21 +6536,15 @@ mod tests {
         let (_tmp, mut app) = app_with_games(&["demo"]);
         let path = app.paths.games_dir().join("demo.toml");
 
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(app.pending_game_delete.as_deref(), Some("demo"));
-        crate::handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.pending_game_delete.is_none());
         assert!(path.is_file());
         assert_eq!(app.games.len(), 1);
 
         app.request_delete_selected_game();
-        crate::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
-        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(app.pending_game_delete.is_none());
         assert!(path.is_file());
         assert_eq!(app.games.len(), 1);
@@ -4077,5 +6604,134 @@ mod tests {
             app.status.contains("killed all Wine processes")
                 || app.status.contains("kill all failed")
         );
+    }
+
+    #[test]
+    fn settings_rows_cover_every_section_and_clamp_navigation() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        app.select_tab(Tab::Settings);
+
+        assert!(!app.settings_rows.is_empty());
+        for section in [
+            SECTION_CONTAINER,
+            SECTION_ENGINE,
+            SECTION_BOX64,
+            SECTION_X11,
+            SECTION_ENV,
+            SECTION_SYSTEM,
+        ] {
+            assert!(
+                app.settings_rows.iter().any(|row| row.section == section),
+                "missing settings section {section}"
+            );
+        }
+
+        app.settings_index = 0;
+        app.setting_previous();
+        assert_eq!(app.settings_index, 0);
+        for _ in 0..(app.settings_rows.len() + 5) {
+            app.setting_next();
+        }
+        assert_eq!(app.settings_index, app.settings_rows.len() - 1);
+        assert!(app.settings_scroll <= app.settings_index);
+    }
+
+    #[test]
+    fn search_filters_lists_case_insensitively() {
+        let (_tmp, mut app) = app_with_games(&["alpha", "beta"]);
+        app.game_search = "ALP".to_string();
+        assert_eq!(app.filtered_games(), vec![0]);
+        app.game_search = "zzz".to_string();
+        assert!(app.filtered_games().is_empty());
+        app.game_search.clear();
+        assert_eq!(app.filtered_games().len(), 2);
+
+        app.container_search = "WIN".to_string();
+        let _ = app.filtered_containers();
+
+        app.driver_search = "SYS".to_string();
+        assert_eq!(app.filtered_drivers().len(), 1);
+    }
+
+    #[test]
+    fn handle_key_focuses_and_leaves_search_mode() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(app.mode(), Mode::Edit);
+        assert_eq!(app.search_focus, Some(SearchField::Games));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.game_search, "x");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(app.game_search.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.search_focus, None);
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn handle_key_switches_tabs_toggles_help_and_sidebar() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Settings);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.help_open);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.help_open);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(!app.sidebar_open);
+        assert_ne!(app.focus, Pane::Sidebar);
+    }
+
+    #[test]
+    fn toggling_a_setting_persists_to_the_game_profile() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        let index = app
+            .settings_rows
+            .iter()
+            .position(|row| row.label == "DXVK_ASYNC")
+            .expect("engine row exists");
+        app.settings_index = index;
+        let before = app.games[0].tweaks.graphics.dxvk_async;
+
+        app.activate_setting();
+        assert_ne!(app.games[0].tweaks.graphics.dxvk_async, before);
+        let (games, _) = load_games_report(&app.paths.games_dir());
+        assert_eq!(games[0].tweaks.graphics.dxvk_async, !before);
+    }
+
+    #[test]
+    fn environment_rows_add_and_remove_container_defaults() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.select_tab(Tab::Settings);
+        let index = app
+            .settings_rows
+            .iter()
+            .position(|row| row.label == "Add environment override")
+            .expect("add env row exists");
+        app.settings_index = index;
+        app.activate_setting();
+        set_field(&mut app, "Key", "MY_VAR");
+        set_field(&mut app, "Value", "42");
+        app.submit_modal();
+
+        let info = load_container(&app.paths, "default").unwrap();
+        assert_eq!(
+            info.default_env.get("MY_VAR").map(String::as_str),
+            Some("42")
+        );
+
+        let index = app
+            .settings_rows
+            .iter()
+            .position(|row| row.label == "Container ENV MY_VAR")
+            .expect("env row is listed");
+        app.settings_index = index;
+        app.delete_setting_row();
+        let info = load_container(&app.paths, "default").unwrap();
+        assert!(!info.default_env.contains_key("MY_VAR"));
     }
 }

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adpkg;
 pub mod bootstrap;
 pub mod config;
 pub mod container_runner;
@@ -20,6 +21,7 @@ pub mod models;
 pub mod paths;
 pub mod runners;
 pub mod session;
+pub mod system_deps;
 pub mod task;
 pub mod telemetry;
 pub mod tweaks;

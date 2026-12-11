@@ -11,6 +11,7 @@ use crate::error::Result;
 use crate::models::WineArch;
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners::{adopt_system_box64, find_box64, which};
+use crate::system_deps::SystemDepsReport;
 
 /// What [`auto_bootstrap`] actually created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub struct SystemRunnerStatus {
     pub wine: bool,
     pub wineserver: bool,
     pub box64: bool,
+    /// The X11/XCB/DRM runtime libraries are present in `$PREFIX/lib`.
+    pub xcb_runtime: bool,
 }
 
 impl SystemRunnerStatus {
@@ -70,7 +73,7 @@ impl SystemRunnerStatus {
     ///
     /// e.g. `pkg install x11-repo tur-repo && pkg install wine-stable box64`
     pub fn install_hint(&self) -> Option<String> {
-        if self.ready() {
+        if self.ready() && self.xcb_runtime {
             return None;
         }
 
@@ -97,12 +100,31 @@ impl SystemRunnerStatus {
             parts.push(format!("pkg install {}", packages.join(" ")));
         }
 
+        if !self.xcb_runtime {
+            parts.push("pkg install libxcb libx11 libxshmfence libdrm".to_string());
+        }
+
         if parts.is_empty() {
             None
         } else {
             Some(parts.join(" && "))
         }
     }
+}
+
+/// Inspect the host X11/XCB/DRM runtime and Vulkan tools.
+pub fn system_deps_status() -> SystemDepsReport {
+    crate::system_deps::detect()
+}
+
+/// Detect host runtime packages and, when `repair` is set, install the missing
+/// ones and create the Bionic soname shims.
+pub fn ensure_system_deps(paths: &DeckPaths, repair: bool) -> SystemDepsReport {
+    let report = crate::system_deps::ensure(repair);
+    if repair {
+        let _ = crate::system_deps::ensure_runtime_shims(paths);
+    }
+    report
 }
 
 /// Detect the system Wine/Box64 pieces in the live Termux prefix.
@@ -148,7 +170,15 @@ pub fn system_runner_status_in(
         wine: lookup("wine").is_some(),
         wineserver: lookup("wineserver").is_some(),
         box64: lookup("box64").is_some(),
+        xcb_runtime: x11_runtime_present(&prefix.join("lib")),
     }
+}
+
+/// The X11/XCB/DRM libraries Wine and Bionic Mesa need are installed.
+fn x11_runtime_present(prefix_lib: &Path) -> bool {
+    ["libxcb.so", "libX11.so", "libxshmfence.so", "libdrm.so"]
+        .iter()
+        .all(|name| prefix_lib.join(name).is_file())
 }
 
 #[cfg(test)]
@@ -229,6 +259,11 @@ mod tests {
         std::fs::create_dir_all(&sources).unwrap();
         std::fs::write(sources.join("x11.list"), b"").unwrap();
         std::fs::write(sources.join("tur.list"), b"").unwrap();
+        let lib = prefix.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for name in ["libxcb.so", "libX11.so", "libxshmfence.so", "libdrm.so"] {
+            std::fs::write(lib.join(name), b"ELF").unwrap();
+        }
 
         let lookup = |name: &str| match name {
             "wine" | "wineserver" | "box64" => Some(PathBuf::from(format!("/usr/bin/{name}"))),
@@ -243,6 +278,7 @@ mod tests {
                 wine: true,
                 wineserver: true,
                 box64: true,
+                xcb_runtime: true,
             }
         );
         assert!(status.ready());
@@ -257,6 +293,13 @@ mod tests {
         let bin = paths.runners_dir().join("box64-v0.4.5/bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("box64"), b"#!/bin/sh\n").unwrap();
+
+        // A complete X11 runtime keeps the hint about the missing runner only.
+        let lib = tmp.path().join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for name in ["libxcb.so", "libX11.so", "libxshmfence.so", "libdrm.so"] {
+            std::fs::write(lib.join(name), b"ELF").unwrap();
+        }
 
         let lookup = |name: &str| match name {
             "wine" | "wineserver" => Some(PathBuf::from(format!("/usr/bin/{name}"))),
@@ -284,7 +327,27 @@ mod tests {
         assert!(!status.ready());
         assert_eq!(
             status.install_hint().as_deref(),
-            Some("pkg install x11-repo tur-repo && pkg install wine-stable box64")
+            Some(
+                "pkg install x11-repo tur-repo && pkg install wine-stable box64 \
+                 && pkg install libxcb libx11 libxshmfence libdrm"
+            )
+        );
+    }
+
+    #[test]
+    fn missing_x11_runtime_appends_its_own_install_command() {
+        let status = SystemRunnerStatus {
+            x11_repo: true,
+            tur_repo: true,
+            wine: true,
+            wineserver: true,
+            box64: true,
+            xcb_runtime: false,
+        };
+        assert!(status.ready());
+        assert_eq!(
+            status.install_hint().as_deref(),
+            Some("pkg install libxcb libx11 libxshmfence libdrm")
         );
     }
 

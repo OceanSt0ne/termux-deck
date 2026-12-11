@@ -84,6 +84,16 @@ impl DeckPaths {
         self.root.join("logs")
     }
 
+    /// Deck-private runtime data (soname shims, generated ICD wrappers).
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.root.join("runtime")
+    }
+
+    /// Library directory holding the Bionic soname shims.
+    pub fn runtime_lib_dir(&self) -> PathBuf {
+        self.runtime_dir().join("lib")
+    }
+
     /// Create the whole directory tree. Idempotent.
     pub fn ensure_layout(&self) -> Result<()> {
         for dir in [
@@ -98,6 +108,11 @@ impl DeckPaths {
         ] {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| Error::io(format!("create {}", dir.display()), e))?;
+        }
+        // Best effort: runtime shims are optional and a read-only home must not
+        // stop the rest of the layout from being usable.
+        for dir in [self.runtime_dir(), self.runtime_lib_dir()] {
+            let _ = std::fs::create_dir_all(&dir);
         }
         Ok(())
     }
@@ -161,6 +176,22 @@ mod tests {
         ] {
             assert!(dir.is_dir(), "{} should exist", dir.display());
         }
+    }
+
+    #[test]
+    fn runtime_dirs_are_created_with_the_layout() {
+        let paths = DeckPaths::new("/tmp/deck");
+        assert_eq!(paths.runtime_dir(), PathBuf::from("/tmp/deck/runtime"));
+        assert_eq!(
+            paths.runtime_lib_dir(),
+            PathBuf::from("/tmp/deck/runtime/lib")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path());
+        paths.ensure_layout().unwrap();
+        assert!(paths.runtime_dir().is_dir());
+        assert!(paths.runtime_lib_dir().is_dir());
     }
 
     #[test]
