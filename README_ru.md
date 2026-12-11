@@ -753,6 +753,12 @@ Freedreno, затем Adreno / Purple) и пишет `drivers/turnip-25/icd.json
 драйвера с `.so`-файлами, поэтому встроенные зависимости вроде `libdrm.so.2`
 находятся раньше системного префикса.
 
+Если Bionic-драйверу нужен версионированный soname, который Termux поставляет
+без версии, TermuxDeck создаёт локальную ссылку в каталоге `lib/` драйвера,
+например `libdrm.so.2` или `libxcb-dri3.so.0` → соответствующая библиотека из
+`$PREFIX/lib`. Для glibc/Linux-container драйверов это пропускается: им нужен
+glibc-runtime, который Bionic `vulkaninfo` загрузить не может.
+
 ## Раннеры
 
 Поле `runner` выбирает способ вызова Wine. `tdeck runners` сначала печатает

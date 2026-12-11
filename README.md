@@ -710,6 +710,12 @@ library's parent and every driver subdirectory containing a `.so` ahead of
 `$PREFIX/lib` in `LD_LIBRARY_PATH`, so bundled dependencies such as `libdrm.so.2`
 resolve before the system prefix.
 
+When a Bionic driver needs a versioned soname that Termux ships unversioned,
+TermuxDeck creates a driver-local link in the driver's `lib/` directory, for
+example `libdrm.so.2` or `libxcb-dri3.so.0` → the matching `$PREFIX/lib` library.
+glibc/Linux-container drivers are skipped, because they need a glibc runtime that
+Bionic `vulkaninfo` cannot load.
+
 ## Runners
 
 `tdeck runners` first prints the `wine` and `proton` aliases from `PATH`, then

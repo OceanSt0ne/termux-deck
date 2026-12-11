@@ -227,6 +227,144 @@ pub fn generate_icd(profile: &DriverProfile) -> Result<PathBuf> {
     Ok(profile.icd_path.clone())
 }
 
+/// Whether the driver's Vulkan ICD library is a glibc/Linux-container build.
+///
+/// Some assets advertised for Termux (for example the Hub
+/// `termux-desktop-turnip` package) are actually linked against glibc: the
+/// ICD references `libc.so.6` and the glibc `ld-linux-aarch64.so.1` loader.
+/// Bionic cannot load such a library, so the Bionic soname shims below would
+/// only hide the mismatch.
+fn is_glibc_driver(profile: &DriverProfile) -> bool {
+    if profile.kind == DriverKind::System {
+        return false;
+    }
+    let Some(vulkan_lib) = profile.vulkan_lib.as_deref() else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(profile.lib_dir.join(vulkan_lib)) else {
+        return false;
+    };
+    contains_bytes(&bytes, b"libc.so.6") || contains_bytes(&bytes, b"ld-linux-aarch64.so.1")
+}
+
+/// Does `haystack` contain the byte sequence `needle`?
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Create `<driver>/lib/libdrm.so.2` as a link to the host's Bionic
+/// `$PREFIX/lib/libdrm.so` when the driver lacks a versioned libdrm.
+fn ensure_libdrm_compat(profile: &DriverProfile) -> Option<PathBuf> {
+    let system_lib = prefix_dir().join("lib/libdrm.so");
+    ensure_libdrm_compat_with(profile, Some(system_lib.as_path()))
+}
+
+/// Testable [`ensure_libdrm_compat`] with an injectable host libdrm path.
+///
+/// Freshly installed Bionic Mesa/Freedreno builds `dlopen` `libdrm.so.2`
+/// (the Android soname), while Termux only ships the unversioned
+/// `$PREFIX/lib/libdrm.so`. Linking the latter into the driver's private
+/// `lib/` keeps the shim next to the driver instead of touching `$PREFIX`.
+fn ensure_libdrm_compat_with(
+    profile: &DriverProfile,
+    system_lib: Option<&Path>,
+) -> Option<PathBuf> {
+    if profile.kind == DriverKind::System
+        || profile.path.as_os_str().is_empty()
+        || profile.lib_dir.as_os_str().is_empty()
+        || is_glibc_driver(profile)
+    {
+        return None;
+    }
+    let bundled = [
+        profile.lib_dir.join("libdrm.so.2"),
+        profile.path.join("libdrm.so.2"),
+        profile.path.join("lib64/libdrm.so.2"),
+    ];
+    if bundled
+        .iter()
+        .any(|candidate| candidate.symlink_metadata().is_ok())
+    {
+        return None;
+    }
+    let system_lib = system_lib?;
+    if !system_lib.is_file() {
+        return None;
+    }
+    let link = profile.lib_dir.join("libdrm.so.2");
+    crate::util::ensure_symlink(system_lib, &link).ok()?;
+    Some(link)
+}
+
+/// Sonames Bionic Mesa builds `dlopen` that Termux ships unversioned.
+///
+/// Android's linker resolves the versioned names (`libxcb-dri3.so.0`), while
+/// Termux packages install only `libxcb-dri3.so`. Each pair is the requested
+/// soname and the unversioned `$PREFIX/lib` file that satisfies it.
+const BIONIC_SONAME_ALIASES: &[(&str, &str)] = &[
+    ("libxcb-dri3.so.0", "libxcb-dri3.so"),
+    ("libwayland-client.so.0", "libwayland-client.so"),
+    ("libxcb.so.1", "libxcb.so"),
+    ("libX11-xcb.so.1", "libX11-xcb.so"),
+    ("libxcb-present.so.0", "libxcb-present.so"),
+    ("libxcb-xfixes.so.0", "libxcb-xfixes.so"),
+    ("libxcb-sync.so.1", "libxcb-sync.so"),
+    ("libxcb-randr.so.0", "libxcb-randr.so"),
+    ("libxcb-shm.so.0", "libxcb-shm.so"),
+    ("libxshmfence.so.1", "libxshmfence.so"),
+    ("libexpat.so.1", "libexpat.so"),
+    ("libstdc++.so.6", "libstdc++.so"),
+    ("libgcc_s.so.1", "libgcc_s.so"),
+    ("libz.so.1", "libz.so"),
+    ("libzstd.so.1", "libzstd.so"),
+];
+
+/// Does `path` start with the ELF magic number?
+fn is_elf_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && &magic == b"\x7fELF"
+}
+
+/// Link every missing Bionic soname alias from `prefix_lib` into the driver.
+///
+/// Returns the links it created; existing driver files and non-ELF host
+/// libraries are left untouched.
+fn ensure_soname_compat_with(profile: &DriverProfile, prefix_lib: &Path) -> Vec<PathBuf> {
+    let mut created = Vec::new();
+    if profile.kind == DriverKind::System
+        || profile.path.as_os_str().is_empty()
+        || profile.lib_dir.as_os_str().is_empty()
+        || is_glibc_driver(profile)
+    {
+        return created;
+    }
+    for (soname, base) in BIONIC_SONAME_ALIASES {
+        if profile.lib_dir.join(soname).symlink_metadata().is_ok() {
+            continue;
+        }
+        let host = prefix_lib.join(base);
+        if !is_elf_file(&host) {
+            continue;
+        }
+        let link = profile.lib_dir.join(soname);
+        if crate::util::ensure_symlink(&host, &link).is_ok() {
+            created.push(link);
+        }
+    }
+    created
+}
+
+/// [`ensure_soname_compat_with`] against the host `$PREFIX/lib`.
+fn ensure_soname_compat(profile: &DriverProfile) -> Vec<PathBuf> {
+    ensure_soname_compat_with(profile, &prefix_dir().join("lib"))
+}
+
 /// Load a driver and make sure its manifest is current.
 pub fn prepare_driver(paths: &DeckPaths, name: &str) -> Result<PreparedDriver> {
     let profile = load_driver(&paths.drivers_dir(), name)?;
@@ -237,6 +375,9 @@ pub fn prepare_driver(paths: &DeckPaths, name: &str) -> Result<PreparedDriver> {
             lib_dir: PathBuf::new(),
         });
     }
+    // Best effort: a missing shim must not stop the manifest from being written.
+    let _ = ensure_libdrm_compat(&profile);
+    let _ = ensure_soname_compat(&profile);
     let icd_path = generate_icd(&profile)?;
     Ok(PreparedDriver {
         lib_dir: profile.lib_dir.clone(),
@@ -462,6 +603,8 @@ fn test_driver_icd_with(
         (true, true, BTreeMap::new())
     } else {
         // Best effort: the checks below decide whether the manifest is usable.
+        let _ = ensure_libdrm_compat(&profile);
+        let _ = ensure_soname_compat(&profile);
         let _ = generate_icd(&profile);
         let icd_path = profile.icd_path.clone();
         let lib_dir = profile.lib_dir.clone();
@@ -776,6 +919,163 @@ mod tests {
             .join("turnip-full/lib64/libextra.so");
         assert!(lib64.is_file(), "lib64 library was dropped");
         assert!(fs::canonicalize(&lib64).unwrap().is_file());
+    }
+
+    #[test]
+    fn libdrm_compat_links_versioned_soname_for_fresh_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-25", "libvulkan_freedreno.so");
+        let system_lib = tmp.path().join("prefix/lib/libdrm.so");
+        fs::create_dir_all(system_lib.parent().unwrap()).unwrap();
+        fs::write(&system_lib, b"ELF").unwrap();
+
+        let link = ensure_libdrm_compat_with(&profile, Some(&system_lib)).unwrap();
+        assert_eq!(link, profile.lib_dir.join("libdrm.so.2"));
+        let metadata = fs::symlink_metadata(&link).unwrap();
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), system_lib);
+        assert!(link.is_file());
+    }
+
+    #[test]
+    fn libdrm_compat_leaves_an_existing_libdrm_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-25", "libvulkan_freedreno.so");
+        let existing = profile.lib_dir.join("libdrm.so.2");
+        fs::write(&existing, b"driver libdrm").unwrap();
+        let system_lib = tmp.path().join("prefix/lib/libdrm.so");
+        fs::create_dir_all(system_lib.parent().unwrap()).unwrap();
+        fs::write(&system_lib, b"ELF").unwrap();
+
+        assert_eq!(ensure_libdrm_compat_with(&profile, Some(&system_lib)), None);
+        let metadata = fs::symlink_metadata(&existing).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(fs::read(&existing).unwrap(), b"driver libdrm");
+    }
+
+    #[test]
+    fn libdrm_compat_skips_bundled_libdrm_and_missing_host_lib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-25", "libvulkan_freedreno.so");
+        let system_lib = tmp.path().join("prefix/lib/libdrm.so");
+        fs::create_dir_all(system_lib.parent().unwrap()).unwrap();
+        fs::write(&system_lib, b"ELF").unwrap();
+        assert_eq!(ensure_libdrm_compat_with(&profile, None), None);
+
+        fs::create_dir_all(profile.path.join("lib64")).unwrap();
+        fs::write(profile.path.join("lib64/libdrm.so.2"), b"ELF").unwrap();
+        assert_eq!(ensure_libdrm_compat_with(&profile, Some(&system_lib)), None);
+        assert!(fs::symlink_metadata(profile.lib_dir.join("libdrm.so.2")).is_err());
+
+        let system = DriverProfile::system();
+        assert_eq!(ensure_libdrm_compat_with(&system, Some(&system_lib)), None);
+    }
+
+    #[test]
+    fn detects_glibc_driver_from_icd_library_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut profile = fake_driver(tmp.path(), "turnip-desktop", "libvulkan_freedreno.so");
+        assert!(!is_glibc_driver(&profile), "plain fake library is Bionic");
+
+        let lib = profile.lib_dir.join("libvulkan_freedreno.so");
+        fs::write(&lib, b"\x7fELF...libc.so.6...").unwrap();
+        assert!(is_glibc_driver(&profile));
+
+        fs::write(&lib, b"\x7fELF...ld-linux-aarch64.so.1...").unwrap();
+        assert!(is_glibc_driver(&profile));
+
+        // A missing library and the virtual system driver are never glibc.
+        profile.lib_dir = tmp.path().join("gone");
+        assert!(!is_glibc_driver(&profile));
+        assert!(!is_glibc_driver(&DriverProfile::system()));
+
+        // A Bionic build references neither glibc marker.
+        let bionic = fake_driver(tmp.path(), "turnip-bionic", "libvulkan_freedreno.so");
+        assert!(!is_glibc_driver(&bionic));
+    }
+
+    #[test]
+    fn glibc_driver_skips_bionic_compat_shims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-desktop", "libvulkan_freedreno.so");
+        fs::write(
+            profile.lib_dir.join("libvulkan_freedreno.so"),
+            b"\x7fELF...libc.so.6...",
+        )
+        .unwrap();
+        assert!(is_glibc_driver(&profile));
+
+        let prefix_lib = tmp.path().join("prefix/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        let system_lib = prefix_lib.join("libdrm.so");
+        fs::write(&system_lib, b"ELF").unwrap();
+        fs::write(prefix_lib.join("libxcb-dri3.so"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        assert_eq!(ensure_libdrm_compat_with(&profile, Some(&system_lib)), None);
+        assert!(ensure_soname_compat_with(&profile, &prefix_lib).is_empty());
+        assert!(fs::symlink_metadata(profile.lib_dir.join("libdrm.so.2")).is_err());
+        assert!(fs::symlink_metadata(profile.lib_dir.join("libxcb-dri3.so.0")).is_err());
+    }
+
+    #[test]
+    fn soname_compat_links_missing_bionic_sonames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-25", "libvulkan_freedreno.so");
+        let prefix_lib = tmp.path().join("prefix/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        let host = prefix_lib.join("libxcb-dri3.so");
+        fs::write(&host, b"\x7fELF\x02\x01\x01").unwrap();
+
+        let created = ensure_soname_compat_with(&profile, &prefix_lib);
+        let link = profile.lib_dir.join("libxcb-dri3.so.0");
+        assert_eq!(created, vec![link.clone()]);
+        let metadata = fs::symlink_metadata(&link).unwrap();
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), host);
+    }
+
+    #[test]
+    fn soname_compat_leaves_an_existing_target_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-25", "libvulkan_freedreno.so");
+        let existing = profile.lib_dir.join("libxcb-dri3.so.0");
+        fs::write(&existing, b"driver xcb").unwrap();
+        let prefix_lib = tmp.path().join("prefix/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        fs::write(prefix_lib.join("libxcb-dri3.so"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        assert!(ensure_soname_compat_with(&profile, &prefix_lib).is_empty());
+        let metadata = fs::symlink_metadata(&existing).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(fs::read(&existing).unwrap(), b"driver xcb");
+    }
+
+    #[test]
+    fn soname_compat_skips_non_elf_host_libraries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = fake_driver(tmp.path(), "turnip-25", "libvulkan_freedreno.so");
+        let prefix_lib = tmp.path().join("prefix/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        fs::write(prefix_lib.join("libxcb-dri3.so"), b"not an elf").unwrap();
+
+        assert!(ensure_soname_compat_with(&profile, &prefix_lib).is_empty());
+        assert!(fs::symlink_metadata(profile.lib_dir.join("libxcb-dri3.so.0")).is_err());
+    }
+
+    #[test]
+    fn soname_compat_ignores_system_and_empty_drivers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix_lib = tmp.path().join("prefix/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        fs::write(prefix_lib.join("libxcb-dri3.so"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        let system = DriverProfile::system();
+        assert!(ensure_soname_compat_with(&system, &prefix_lib).is_empty());
+
+        let mut empty = fake_driver(tmp.path(), "turnip-empty", "libvulkan_freedreno.so");
+        empty.path = PathBuf::new();
+        empty.lib_dir = PathBuf::new();
+        assert!(ensure_soname_compat_with(&empty, &prefix_lib).is_empty());
     }
 
     #[test]
