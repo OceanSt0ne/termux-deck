@@ -112,6 +112,9 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
         app.poll_launch();
         app.poll_tasks();
         app.poll_telemetry_tick();
+        if let Ok(size) = terminal.size() {
+            app.update_width(size.width);
+        }
         terminal.draw(|frame| ui::draw(frame, app))?;
         if app.should_quit {
             return Ok(());

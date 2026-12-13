@@ -535,9 +535,12 @@ multi-pane cockpit built on `ratatui`:
   of clipping.
 
 The layout is responsive: at `>=120` columns all three panes are visible; at
-`85–119` columns the sidebar narrows and the inspector becomes a strip under
-the workspace; below `85` columns (portrait phones) the panes stack and `z`
-opens the sidebar as a drawer.
+`105–119` columns the sidebar narrows and the inspector becomes a 38% pane under
+the workspace; below `105` columns (portrait phones) the sidebar is hidden by
+default, the workspace and inspector stack, and `z` opens the sidebar as a
+drawer. `i` toggles the inspector between expanded and a compact 3-row strip.
+The tab bar uses full labels from 115 columns, medium labels below that and
+compact labels below 72, and always keeps `[1]`–`[5]` reachable.
 
 The TUI exposes every GUI setting inline: container create/clone/delete with
 Windows version, services, drive maps and launch defaults; per-launch runner,
@@ -569,6 +572,7 @@ Terminal keys:
 | `/` | search the current list (games, containers, drivers) |
 | `t` | open the full tweaks editor |
 | `z` | toggle the sidebar drawer (narrow layout) |
+| `i` | toggle the inspector expanded/compact (Containers, Settings, Logs, or when the inspector is focused) |
 | `K` | kill all Wine processes |
 | `d` | run the doctor (outside a driver/container list) |
 | `b` | toggle Benchmark HUD on the Launch view |

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -61,6 +62,28 @@ impl Tab {
             Self::DriversHub => "Drivers & Hub",
             Self::Settings => "Settings & Tweaks",
             Self::Logs => "Logs",
+        }
+    }
+
+    /// Label used by the medium density tab strip.
+    pub fn medium_title(self) -> &'static str {
+        match self {
+            Self::Launch => "Launch",
+            Self::Containers => "Containers",
+            Self::DriversHub => "Drivers",
+            Self::Settings => "Tweaks",
+            Self::Logs => "Logs",
+        }
+    }
+
+    /// Label used by the compact density tab strip.
+    pub fn compact_title(self) -> &'static str {
+        match self {
+            Self::Launch => "Run",
+            Self::Containers => "Box",
+            Self::DriversHub => "Drv",
+            Self::Settings => "Cfg",
+            Self::Logs => "Log",
         }
     }
 
@@ -600,6 +623,11 @@ pub struct App {
     pub focus: Pane,
     pub help_open: bool,
     pub sidebar_open: bool,
+    /// Set once the user toggles the sidebar, so the width breakpoints stop
+    /// choosing its default visibility.
+    pub sidebar_user_toggled: bool,
+    /// Whether the medium/narrow inspector pane uses its expanded height.
+    pub inspector_expanded: bool,
     pub game_search: String,
     pub container_search: String,
     pub driver_search: String,
@@ -663,12 +691,12 @@ impl App {
             log.push("created the default container".to_string());
         }
         for (path, err) in &errors {
-            log.push(format!("profile error in {}: {err}", path.display()));
+            log.push(format!("profile error in {}: {err}", display_path(path)));
         }
         if games.is_empty() {
             log.push(format!(
                 "no games in {}; press 'a' to add one",
-                paths.games_dir().display()
+                display_path(&paths.games_dir())
             ));
         }
 
@@ -697,6 +725,8 @@ impl App {
             focus: Pane::Workspace,
             help_open: false,
             sidebar_open: true,
+            sidebar_user_toggled: false,
+            inspector_expanded: true,
             game_search: String::new(),
             container_search: String::new(),
             driver_search: String::new(),
@@ -719,7 +749,7 @@ impl App {
             log,
             errors: errors
                 .iter()
-                .map(|(path, err)| format!("{}: {err}", path.display()))
+                .map(|(path, err)| format!("{}: {err}", display_path(path)))
                 .collect(),
             status: String::new(),
             launching: false,
@@ -886,10 +916,28 @@ impl App {
     }
 
     pub fn toggle_sidebar(&mut self) {
+        self.sidebar_user_toggled = true;
         self.sidebar_open = !self.sidebar_open;
         if !self.sidebar_open && self.focus == Pane::Sidebar {
             self.focus = Pane::Workspace;
         }
+    }
+
+    /// Apply the width-driven default for the sidebar until the user toggles it.
+    pub fn update_width(&mut self, cols: u16) {
+        if !self.sidebar_user_toggled {
+            self.sidebar_open = cols >= 105;
+        }
+    }
+
+    /// Flip the medium/narrow inspector between expanded and compact heights.
+    pub fn toggle_inspector(&mut self) {
+        self.inspector_expanded = !self.inspector_expanded;
+        self.status = if self.inspector_expanded {
+            "inspector expanded".to_string()
+        } else {
+            "inspector compact".to_string()
+        };
     }
 
     pub fn toggle_help(&mut self) {
@@ -2229,7 +2277,7 @@ impl App {
         };
         self.reload_games();
         self.status = format!("added {title}");
-        self.push_log(format!("saved profile {}", path.display()));
+        self.push_log(format!("saved profile {}", display_path(&path)));
     }
 
     fn submit_new_container(&mut self, form: Form) {
@@ -2420,7 +2468,7 @@ impl App {
         };
         self.reload_games();
         self.status = format!("updated {title}");
-        self.push_log(format!("saved profile {}", path.display()));
+        self.push_log(format!("saved profile {}", display_path(&path)));
     }
 
     fn fail_form(&mut self, mut form: Form, message: impl Into<String>) {
@@ -2692,7 +2740,7 @@ impl App {
         self.games = games;
         self.errors = errors
             .iter()
-            .map(|(path, err)| format!("{}: {err}", path.display()))
+            .map(|(path, err)| format!("{}: {err}", display_path(path)))
             .collect();
         self.runners = scan_all_runner_info(&self.paths);
         self.containers = scan_containers(&self.paths, &self.games);
@@ -2707,7 +2755,7 @@ impl App {
     }
 
     fn push_log(&mut self, line: String) {
-        self.log.push(line);
+        self.log.push(shorten_home(&line));
         if self.log.len() > 2000 {
             self.log.drain(..500);
         }
@@ -4715,6 +4763,14 @@ impl App {
             KeyCode::Char('X') if self.tab == Tab::Launch => self.cycle_game_dxvk(false),
             KeyCode::Char('a') if self.tab == Tab::Launch => self.open_modal(FormKind::AddGame),
             KeyCode::Char('e') if self.tab == Tab::Launch => self.open_modal(FormKind::EditGame),
+            // `i` expands/compacts the inspector unless Launch/Hub own it for
+            // importing a profile or installing the latest release.
+            KeyCode::Char('i')
+                if self.focus == Pane::Inspector
+                    || matches!(self.tab, Tab::Containers | Tab::Settings | Tab::Logs) =>
+            {
+                self.toggle_inspector()
+            }
             KeyCode::Char('i') if self.tab == Tab::Launch => self.open_modal(FormKind::Import),
             KeyCode::Char('m') if self.tab == Tab::Launch => self.open_modal(FormKind::Hub),
             KeyCode::Char('n') if matches!(self.tab, Tab::Launch | Tab::Containers) => {
@@ -4781,6 +4837,36 @@ impl App {
             }
         }
     }
+}
+
+/// The Termux home directory, also matched literally so logs stay short even
+/// when `HOME` points somewhere else.
+const TERMUX_HOME: &str = "/data/data/com.termux/files/home";
+
+/// `$HOME`, looked up once for the whole process.
+fn home_dir() -> Option<&'static str> {
+    static HOME: OnceLock<Option<String>> = OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()))
+        .as_deref()
+}
+
+/// Replace every occurrence of the home directory with `~`.
+///
+/// Idempotent: text that already uses `~` is returned unchanged, and paths
+/// that do not live under home (`/sdcard`, `$PREFIX`, …) are untouched.
+pub fn shorten_home(text: &str) -> String {
+    let mut out = text.replace(TERMUX_HOME, "~");
+    if let Some(home) = home_dir() {
+        if home != TERMUX_HOME {
+            out = out.replace(home, "~");
+        }
+    }
+    out
+}
+
+/// `path.display()` shortened for the cockpit.
+fn display_path(path: &Path) -> String {
+    shorten_home(&path.display().to_string())
 }
 
 /// Next/previous index within a filtered list of real indices.
@@ -6733,5 +6819,87 @@ mod tests {
         app.delete_setting_row();
         let info = load_container(&app.paths, "default").unwrap();
         assert!(!info.default_env.contains_key("MY_VAR"));
+    }
+
+    #[test]
+    fn update_width_hides_sidebar_in_portrait() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+
+        app.update_width(78);
+        assert!(!app.sidebar_open, "portrait hides the sidebar by default");
+        app.update_width(105);
+        assert!(app.sidebar_open, "landscape shows the sidebar by default");
+        app.update_width(130);
+        assert!(app.sidebar_open);
+
+        app.toggle_sidebar();
+        assert!(!app.sidebar_open);
+        app.update_width(130);
+        assert!(
+            !app.sidebar_open,
+            "a manual toggle must win over the width default"
+        );
+    }
+
+    #[test]
+    fn toggle_inspector_changes_state() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+        assert!(app.inspector_expanded);
+
+        app.toggle_inspector();
+        assert!(!app.inspector_expanded);
+        assert_eq!(app.status, "inspector compact");
+
+        app.toggle_inspector();
+        assert!(app.inspector_expanded);
+        assert_eq!(app.status, "inspector expanded");
+    }
+
+    #[test]
+    fn i_toggles_inspector_when_inspector_focused() {
+        let (_tmp, mut app) = app_with_games(&["demo"]);
+
+        // Focus on the inspector wins even on Launch, where `i` imports.
+        app.focus = Pane::Inspector;
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(!app.inspector_expanded);
+        assert!(app.modal.is_none());
+
+        // Logs has no import action, so `i` toggles without inspector focus.
+        app.set_tab(Tab::Logs);
+        app.focus = Pane::Workspace;
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(app.inspector_expanded);
+
+        // Launch keeps `i` as Import when the workspace owns focus.
+        app.set_tab(Tab::Launch);
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(app.modal.is_some());
+    }
+
+    #[test]
+    fn shorten_home_replaces_home_anywhere() {
+        let text = "/data/data/com.termux/files/home/games/a:\
+                    /data/data/com.termux/files/home/games/b";
+        let shortened = shorten_home(text);
+        assert_eq!(shortened, "~/games/a:~/games/b");
+        assert_eq!(shorten_home(&shortened), shortened, "shortening is idempotent");
+        assert_eq!(shorten_home("/sdcard/games"), "/sdcard/games");
+        assert_eq!(shorten_home("relative/path"), "relative/path");
+    }
+
+    #[test]
+    fn tab_compact_and_medium_titles_are_stable() {
+        assert_eq!(Tab::Launch.medium_title(), "Launch");
+        assert_eq!(Tab::Containers.medium_title(), "Containers");
+        assert_eq!(Tab::DriversHub.medium_title(), "Drivers");
+        assert_eq!(Tab::Settings.medium_title(), "Tweaks");
+        assert_eq!(Tab::Logs.medium_title(), "Logs");
+
+        assert_eq!(Tab::Launch.compact_title(), "Run");
+        assert_eq!(Tab::Containers.compact_title(), "Box");
+        assert_eq!(Tab::DriversHub.compact_title(), "Drv");
+        assert_eq!(Tab::Settings.compact_title(), "Cfg");
+        assert_eq!(Tab::Logs.compact_title(), "Log");
     }
 }

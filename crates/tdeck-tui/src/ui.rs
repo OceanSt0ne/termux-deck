@@ -7,8 +7,8 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::{
-    hub_kind_label, App, Form, LogFilter, Mode, Pane, SettingKind, Tab, TweakFieldKind,
-    TweaksEditor, VersionPicker,
+    hub_kind_label, shorten_home, App, Form, LogFilter, Mode, Pane, SettingKind, Tab,
+    TweakFieldKind, TweaksEditor, VersionPicker,
 };
 use crate::layout::{self, Breakpoint};
 use crate::theme::{Theme, BRAND};
@@ -21,7 +21,7 @@ const MAX_DRIVER_OUTPUT_LINES: usize = 10;
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let theme = Theme::dark();
-    let cockpit = layout::cockpit(area, app.sidebar_open);
+    let cockpit = layout::cockpit(area, app.sidebar_open, app.inspector_expanded);
 
     frame.render_widget(Block::default().style(theme.base()), area);
 
@@ -29,16 +29,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if cockpit.show_sidebar && cockpit.sidebar.width > 0 && cockpit.sidebar.height > 0 {
         draw_sidebar(frame, cockpit.sidebar, app, &theme);
     }
-    draw_workspace(
-        frame,
-        cockpit.workspace,
-        app,
-        &theme,
-        cockpit.breakpoint,
-        cockpit.show_inspector,
-    );
+    draw_workspace(frame, cockpit.workspace, app, &theme);
     if cockpit.show_inspector && cockpit.inspector.width > 0 && cockpit.inspector.height > 0 {
-        draw_inspector(frame, cockpit.inspector, app, &theme);
+        if cockpit.breakpoint == Breakpoint::Wide {
+            draw_inspector(frame, cockpit.inspector, app, &theme);
+        } else {
+            draw_compact_inspector(frame, cockpit.inspector, app, &theme);
+        }
     }
     draw_status(
         frame,
@@ -238,32 +235,22 @@ fn draw_summary(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     );
 }
 
-fn draw_workspace(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    theme: &Theme,
-    breakpoint: Breakpoint,
-    inspector_visible: bool,
-) {
+fn draw_workspace(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let (content_area, strip_area) =
-        if inspector_visible || area.height <= 6 || breakpoint == Breakpoint::Wide {
-            (area, None)
-        } else {
-            let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).split(area);
-            (rows[0], Some(rows[1]))
-        };
 
-    if content_area.height == 0 {
-        return;
-    }
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(content_area);
-    let tabs: Vec<(u8, &str)> = Tab::ALL
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    let tabs: Vec<(u8, &str, &str, &str)> = Tab::ALL
         .iter()
-        .map(|tab| (tab.number(), tab.title()))
+        .map(|tab| {
+            (
+                tab.number(),
+                tab.title(),
+                tab.medium_title(),
+                tab.compact_title(),
+            )
+        })
         .collect();
     let active = app.tab.number().saturating_sub(1) as usize;
     let strip = widgets::tab_strip(&tabs, active, rows[0].width);
@@ -275,10 +262,6 @@ fn draw_workspace(
         Tab::DriversHub => draw_drivers_hub(frame, rows[1], app, theme),
         Tab::Settings => draw_settings(frame, rows[1], app, theme),
         Tab::Logs => draw_logs(frame, rows[1], app, theme),
-    }
-
-    if let Some(strip_area) = strip_area {
-        draw_compact_inspector(frame, strip_area, app, theme);
     }
 }
 
@@ -372,7 +355,10 @@ fn draw_game_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             game.id.clone(),
             Style::default().fg(theme.dim),
         )));
-        lines.push(field("Executable", &game.executable, theme));
+        lines.push(field("Executable", &shorten_home(&game.executable), theme));
+        if let Some(working_dir) = &game.working_dir {
+            lines.push(field("Working dir", &shorten_home(working_dir), theme));
+        }
         lines.push(field("Container", &game.container, theme));
         lines.push(field("Driver", &game.driver, theme));
         lines.push(field("Runner", &game.runner, theme));
@@ -394,7 +380,7 @@ fn draw_game_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             for (key, value) in &game.env {
                 lines.push(Line::from(vec![
                     Span::styled(format!("  {key}="), Style::default().fg(theme.dim)),
-                    Span::styled(value.clone(), Style::default().fg(theme.ok)),
+                    Span::styled(shorten_home(value), Style::default().fg(theme.ok)),
                 ]));
             }
         }
@@ -421,7 +407,7 @@ fn draw_quick_launch(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let exe = if app.ad_hoc_exe.is_empty() {
         "(enter a path with r)".to_string()
     } else {
-        app.ad_hoc_exe.clone()
+        shorten_home(&app.ad_hoc_exe)
     };
     let mut lines = vec![
         Line::from(vec![
@@ -561,7 +547,10 @@ fn draw_container_details(frame: &mut Frame, area: Rect, app: &App, theme: &Them
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            truncate_start(&container.path.display().to_string(), inner_width),
+            truncate_start(
+                &shorten_home(&container.path.display().to_string()),
+                inner_width,
+            ),
             Style::default().fg(theme.dim),
         )));
         lines.push(field(
@@ -1058,7 +1047,7 @@ fn draw_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                         game.title.clone(),
                         Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                     )),
-                    field("Executable", &game.executable, theme),
+                    field("Executable", &shorten_home(&game.executable), theme),
                     field("Container", &game.container, theme),
                     field("Driver", &game.driver, theme),
                     field("Runner", &game.runner, theme),
@@ -1252,50 +1241,378 @@ fn draw_compact_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Them
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let block = widgets::pane("Inspector", false, theme);
+    let focused = app.focus == Pane::Inspector;
+    let block = widgets::pane("Inspector", focused, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let text = match app.tab {
-        Tab::Launch => app
-            .selected_game()
-            .map(|game| format!("{} · {} · {}", game.title, game.driver, game.container))
-            .unwrap_or_else(|| "no game selected".to_string()),
-        Tab::Containers => app
-            .selected_container_info()
-            .map(|container| {
-                format!(
-                    "{} · {} · {}",
-                    container.name,
-                    container.arch.as_str(),
-                    container_defaults_summary(container)
-                )
-            })
-            .unwrap_or_else(|| "no container selected".to_string()),
-        Tab::DriversHub => app
-            .selected_driver_name()
-            .map(|name| format!("driver {name} · {} sources", app.hub_sources.len()))
-            .unwrap_or_else(|| "no driver selected".to_string()),
-        Tab::Settings => app
-            .settings_rows
-            .get(app.settings_index)
-            .map(|row| format!("{}: {}", row.label, row.help))
-            .unwrap_or_else(|| "no setting selected".to_string()),
-        Tab::Logs => app
-            .log
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "no log lines".to_string()),
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            truncate_end(&text, inner.width as usize),
+
+    let width = inner.width as usize;
+    let room = inner.height as usize;
+    let mut lines = compact_inspector_lines(app, width, focused, theme);
+    if lines.len() > room {
+        lines.truncate(room);
+    } else if lines.len() < room {
+        let hint = if app.inspector_expanded {
+            "i compact · z nav · ? help"
+        } else {
+            "i expand · z nav · ? help"
+        };
+        // Blank padding goes after the context rows; the hint hugs the bottom.
+        while lines.len() + 1 < room {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            hint.to_string(),
             Style::default().fg(theme.dim),
-        )),
-        inner,
-    );
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme.pane()), inner);
+}
+
+/// One clipped, styled inspector row.
+fn inspector_text(value: impl Into<String>, style: Style, width: usize) -> Line<'static> {
+    let value = value.into();
+    Line::from(Span::styled(truncate_end(&value, width), style))
+}
+
+/// Context rows for the bottom inspector.
+///
+/// The tab-specific headline comes first so a single-row (compact) pane still
+/// shows something useful. Cockpit state is appended until there are at least
+/// seven rows, which keeps an expanded pane free of blank padding.
+fn compact_inspector_lines(
+    app: &App,
+    width: usize,
+    focused: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(theme.dim);
+    let text = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
+    let accent = Style::default().fg(theme.accent);
+    let mut lines = Vec::new();
+
+    match app.tab {
+        Tab::Launch => match app.selected_game() {
+            Some(game) => {
+                lines.push(inspector_text(game.title.clone(), text, width));
+                lines.push(inspector_text(
+                    format!("exe {}", shorten_home(&game.executable)),
+                    dim,
+                    width,
+                ));
+                if let Some(working_dir) = &game.working_dir {
+                    lines.push(inspector_text(
+                        format!("cwd {}", shorten_home(working_dir)),
+                        dim,
+                        width,
+                    ));
+                }
+                lines.push(inspector_text(
+                    format!("container {} · driver {}", game.container, game.driver),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    format!("runner {} · {}", game.runner, game.resolution),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    format!(
+                        "dxvk {} · {}",
+                        game.dxvk.as_deref().unwrap_or("not managed"),
+                        game.arch.as_str()
+                    ),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    "Enter launch · t tweaks · e edit",
+                    accent,
+                    width,
+                ));
+            }
+            None => {
+                lines.push(inspector_text("No game selected.", text, width));
+                lines.push(inspector_text(
+                    "a adds a profile · / searches",
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    "Enter launches the highlighted game",
+                    dim,
+                    width,
+                ));
+            }
+        },
+        Tab::Containers => match app.selected_container_info() {
+            Some(container) => {
+                let index = app
+                    .containers
+                    .iter()
+                    .position(|entry| entry.name == container.name)
+                    .unwrap_or(app.selected_container);
+                let status = app.container_status(index);
+                let status_text = if status.running {
+                    format!("running ({} proc)", status.processes)
+                } else {
+                    "stopped".to_string()
+                };
+                lines.push(inspector_text(container.name.clone(), text, width));
+                lines.push(inspector_text(
+                    format!("path {}", shorten_home(&container.path.display().to_string())),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    format!("status {status_text} · arch {}", container.arch.as_str()),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    format!(
+                        "driver {} · runner {}",
+                        container.default_driver.as_deref().unwrap_or("system"),
+                        container.default_runner.as_deref().unwrap_or("default")
+                    ),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    format!(
+                        "dxvk {} · {}",
+                        container.default_dxvk.as_deref().unwrap_or("not managed"),
+                        container
+                            .default_resolution
+                            .as_deref()
+                            .unwrap_or("1280x720")
+                    ),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    format!(
+                        "{} games · {} drive maps",
+                        container.game_count,
+                        container.drive_maps.len()
+                    ),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(
+                    "Enter desktop · f files · k kill",
+                    accent,
+                    width,
+                ));
+            }
+            None => {
+                lines.push(inspector_text("No container selected.", text, width));
+                lines.push(inspector_text("n adds a container · / searches", dim, width));
+            }
+        },
+        Tab::DriversHub => {
+            match app.drivers.get(app.selected_driver) {
+                Some(driver) => {
+                    lines.push(inspector_text(driver.name.clone(), text, width));
+                    lines.push(inspector_text(
+                        format!("kind {} · API {}", driver.kind.as_str(), driver.api_version),
+                        dim,
+                        width,
+                    ));
+                    lines.push(inspector_text(
+                        format!("path {}", driver_location(driver)),
+                        dim,
+                        width,
+                    ));
+                }
+                None => lines.push(inspector_text("No driver selected.", text, width)),
+            }
+            if let Some(report) = &app.driver_test {
+                let (verdict, style) = if report.ok {
+                    ("ok", Style::default().fg(theme.ok))
+                } else {
+                    ("failed", Style::default().fg(theme.danger))
+                };
+                lines.push(inspector_text(
+                    format!("ICD {} {verdict}", report.name),
+                    style,
+                    width,
+                ));
+                if !report.message.is_empty() {
+                    lines.push(inspector_text(report.message.clone(), dim, width));
+                }
+            }
+            if let Some(source) = app.selected_hub_source() {
+                lines.push(inspector_text(
+                    format!("hub {} · {}", source.name, hub_kind_label(source.kind)),
+                    dim,
+                    width,
+                ));
+                let location = source
+                    .repo
+                    .as_deref()
+                    .or(source.url.as_deref())
+                    .unwrap_or("no repo or URL");
+                lines.push(inspector_text(location.to_string(), dim, width));
+            }
+            lines.push(inspector_text(
+                "v test ICD · V versions · i install",
+                accent,
+                width,
+            ));
+        }
+        Tab::Settings => {
+            if let Some(row) = app.settings_rows.get(app.settings_index) {
+                lines.push(inspector_text(row.label.clone(), text, width));
+                lines.push(inspector_text(row.section.to_string(), accent, width));
+                lines.push(inspector_text(
+                    format!("{} · {}", setting_kind_label(row.kind), row.value),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text(row.help.clone(), dim, width));
+            } else {
+                lines.push(inspector_text("No setting selected.", text, width));
+            }
+            lines.push(inspector_text("Enter/Space edit · ←/→ cycle", dim, width));
+            lines.push(inspector_text("d doctor · / search", dim, width));
+        }
+        Tab::Logs => {
+            if focused {
+                let game = app.selected_game();
+                lines.push(inspector_text(
+                    format!(
+                        "game {}",
+                        game.map(|game| game.title.as_str()).unwrap_or("none selected")
+                    ),
+                    text,
+                    width,
+                ));
+                if let Some(game) = game {
+                    lines.push(inspector_text(
+                        format!("exe {}", shorten_home(&game.executable)),
+                        dim,
+                        width,
+                    ));
+                    lines.push(inspector_text(
+                        format!("container {} · driver {}", game.container, game.driver),
+                        dim,
+                        width,
+                    ));
+                }
+                let container = app.selected_container_info();
+                lines.push(inspector_text(
+                    format!(
+                        "container {}",
+                        container
+                            .map(|container| container.name.as_str())
+                            .unwrap_or("none selected")
+                    ),
+                    dim,
+                    width,
+                ));
+                if let Some(container) = container {
+                    lines.push(inspector_text(
+                        format!(
+                            "arch {} · {}",
+                            container.arch.as_str(),
+                            shorten_home(&container.path.display().to_string())
+                        ),
+                        dim,
+                        width,
+                    ));
+                }
+                lines.push(inspector_text(
+                    format!(
+                        "driver {}",
+                        app.selected_driver_name().unwrap_or("none selected")
+                    ),
+                    dim,
+                    width,
+                ));
+                lines.push(inspector_text("Tab leaves the inspector", accent, width));
+            } else {
+                // Newest first so the compact one-row pane shows the latest line.
+                for line in app.log.iter().rev().take(8) {
+                    lines.push(inspector_text(line.clone(), dim, width));
+                }
+                if lines.len() < 4 {
+                    lines.push(inspector_text("Tab focuses the inspector", accent, width));
+                }
+            }
+        }
+    }
+
+    // Keep at least seven real rows for the expanded pane. These extras pick up
+    // the cockpit state that the tab-specific block did not already cover.
+    let verdict = match &app.driver_test {
+        Some(report) if report.ok => "ok",
+        Some(_) => "failed",
+        None => "untested",
+    };
+    let selected_driver = app.selected_driver_name().unwrap_or("no driver");
+    let last_log = app
+        .log
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "log empty".to_string());
+    let extras = [
+        inspector_text(
+            format!(
+                "session {} · {} games",
+                app.session.mode.label(),
+                app.games.len()
+            ),
+            dim,
+            width,
+        ),
+        inspector_text(
+            format!("root {}", shorten_home(&app.paths.root().display().to_string())),
+            dim,
+            width,
+        ),
+        inspector_text(
+            format!(
+                "containers {}/{} running",
+                app.running_count(),
+                app.containers.len()
+            ),
+            dim,
+            width,
+        ),
+        inspector_text(format!("driver {selected_driver} · ICD {verdict}"), dim, width),
+        inspector_text(
+            format!(
+                "{} hub sources · {} profile errors",
+                app.hub_sources.len(),
+                app.errors.len()
+            ),
+            dim,
+            width,
+        ),
+        inspector_text(format!("log {last_log}"), dim, width),
+        inspector_text(
+            if app.inspector_expanded {
+                "i compact · z nav · ? help"
+            } else {
+                "i expand · z nav · ? help"
+            },
+            accent,
+            width,
+        ),
+    ];
+    for line in extras {
+        if lines.len() >= 7 {
+            break;
+        }
+        lines.push(line);
+    }
+
+    lines
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, theme: &Theme, narrow: bool) {
@@ -1323,40 +1640,42 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, theme: &Theme, narrow: 
 }
 
 fn status_hints(app: &App) -> Vec<(&'static str, &'static str)> {
-    let mut hints: Vec<(&str, &str)> = vec![("Tab", "pane"), ("1-5", "view"), ("?", "help")];
+    // Essentials first: the status bar keeps the leading hints and drops the
+    // tail when a narrow terminal runs out of room.
+    let mut hints: Vec<(&str, &str)> = vec![
+        ("1-5", "tab"),
+        ("Tab", "pane"),
+        ("z", "nav"),
+        ("?", "help"),
+        ("q", "quit"),
+    ];
     match app.tab {
         Tab::Launch => {
             hints.push(("Enter", "launch"));
             hints.push(("↑↓/jk", "nav"));
             hints.push(("t", "tweaks"));
-            hints.push(("z", "sidebar"));
-            hints.push(("q", "quit"));
         }
         Tab::Containers => {
             hints.push(("Enter", "desktop"));
             hints.push(("f/w/g/c", "tools"));
             hints.push(("k", "kill"));
             hints.push(("d/y/x", "defaults"));
-            hints.push(("q", "quit"));
         }
         Tab::DriversHub => {
             hints.push(("Enter/v", "test ICD"));
             hints.push(("V", "versions"));
             hints.push(("i", "install"));
             hints.push(("r", "refresh"));
-            hints.push(("q", "quit"));
         }
         Tab::Settings => {
             hints.push(("↑↓/jk", "row"));
             hints.push(("←/→", "value"));
             hints.push(("Enter", "edit"));
             hints.push(("d", "doctor"));
-            hints.push(("q", "quit"));
         }
         Tab::Logs => {
             hints.push(("↑↓/jk", "scroll"));
             hints.push(("←/→", "filter"));
-            hints.push(("q", "quit"));
         }
     }
     hints
@@ -1399,7 +1718,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
         } else {
             Style::default().fg(theme.dim)
         };
-        let mut value = field.value.clone();
+        let mut value = shorten_home(&field.value);
         if active && field.choices.is_empty() {
             value.push('▌');
         }
@@ -1499,7 +1818,7 @@ fn draw_tweaks_editor(frame: &mut Frame, area: Rect, editor: &TweaksEditor, them
         } else {
             Style::default().fg(theme.dim)
         };
-        let mut value = tweak.value.clone();
+        let mut value = shorten_home(&tweak.value);
         if tweak.kind == TweakFieldKind::Choice && value.is_empty() {
             value = "(default)".to_string();
         }
@@ -1743,8 +2062,7 @@ fn driver_location(driver: &tdeck_core::DriverProfile) -> String {
     if driver.kind == tdeck_core::DriverKind::System {
         "host Vulkan".to_string()
     } else {
-        let home = std::env::var("HOME").ok();
-        shorten_root(&driver.path.display().to_string(), home.as_deref())
+        shorten_home(&driver.path.display().to_string())
     }
 }
 
@@ -1788,18 +2106,12 @@ fn is_box64_source(source: &HubSource) -> bool {
 }
 
 /// Replace a leading `$HOME` with `~` so paths stay short.
+///
+/// The header keeps this narrow helper; every other path goes through
+/// [`shorten_home`], which also rewrites home prefixes in the middle of a line.
 fn shorten_root(path: &str, home: Option<&str>) -> String {
-    let Some(home) = home.filter(|home| !home.is_empty()) else {
-        return path.to_string();
-    };
-    if path == home {
-        return "~".to_string();
-    }
-    match path
-        .strip_prefix(home)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        Some(rest) => format!("~/{rest}"),
+    match home.filter(|home| !home.is_empty()) {
+        Some(_) => shorten_home(path),
         None => path.to_string(),
     }
 }
@@ -1843,7 +2155,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DeckPaths::new(tmp.path().join("deck"));
         paths.ensure_layout().unwrap();
-        let app = App::new(paths).unwrap();
+        let mut app = App::new(paths).unwrap();
+        app.update_width(cols);
         let backend = TestBackend::new(cols, rows);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
@@ -1862,6 +2175,44 @@ mod tests {
         (0..rows).map(|y| row_text(buffer, y, cols)).collect()
     }
 
+    /// The one row that carries `[1] … [5]`; density depends on the width.
+    fn tab_row(text: &[String]) -> &String {
+        text.iter()
+            .find(|line| {
+                Tab::ALL
+                    .iter()
+                    .all(|tab| line.contains(&format!("[{}]", tab.number())))
+            })
+            .expect("every tab number is visible")
+    }
+
+    /// Top border row and bottom border row of the bottom inspector pane.
+    fn inspector_bounds(text: &[String]) -> (usize, usize) {
+        let top = text
+            .iter()
+            .position(|line| line.contains("Inspector"))
+            .expect("inspector pane title");
+        let bottom = text
+            .iter()
+            .enumerate()
+            .skip(top + 1)
+            .find(|(_, line)| line.contains('└'))
+            .map(|(index, _)| index)
+            .expect("inspector bottom border");
+        (top, bottom)
+    }
+
+    /// Rows between the inspector borders that carry any visible text.
+    fn inspector_content_rows(text: &[String], top: usize, bottom: usize) -> usize {
+        text[top + 1..bottom]
+            .iter()
+            .filter(|line| {
+                let chars: Vec<char> = line.chars().collect();
+                chars.len() > 2 && chars[1..chars.len() - 1].iter().any(|c| !c.is_whitespace())
+            })
+            .count()
+    }
+
     #[test]
     fn cockpit_renders_at_three_sizes() {
         for (cols, rows) in [(55u16, 24u16), (90, 28), (130, 36)] {
@@ -1869,10 +2220,14 @@ mod tests {
             let buffer = terminal.backend().buffer();
             let text = rows_text(buffer, cols, rows);
 
-            assert!(
-                text.iter().any(|line| line.contains("Launch & Games")),
-                "active tab title missing at {cols}x{rows}"
-            );
+            let tabs = tab_row(&text);
+            for tab in Tab::ALL {
+                assert!(
+                    tabs.contains(&format!("[{}]", tab.number())),
+                    "tab {} missing at {cols}x{rows}: {tabs:?}",
+                    tab.number()
+                );
+            }
 
             let normal_rows: Vec<usize> = text
                 .iter()
@@ -1891,7 +2246,8 @@ mod tests {
                 );
             }
 
-            let status_rows = if cols < 85 { 2 } else { 1 };
+            // Narrow terminals (<105 cols) get a two-row status bar.
+            let status_rows = if cols < 105 { 2 } else { 1 };
             let bottom = rows as usize - 1;
             assert!(
                 normal_rows
@@ -1904,6 +2260,87 @@ mod tests {
                 "status bar spills above its {status_rows}-row slot at {cols}x{rows}"
             );
         }
+    }
+
+    #[test]
+    fn portrait_tab_bar_shows_all_tabs() {
+        for (cols, rows) in [(60u16, 32u16), (78, 36), (85, 30)] {
+            let (_tmp, _app, terminal) = render_app(cols, rows);
+            let text = rows_text(terminal.backend().buffer(), cols, rows);
+            let tabs = tab_row(&text);
+
+            for tab in Tab::ALL {
+                let label = if cols >= 115 {
+                    tab.title()
+                } else if cols >= 72 {
+                    tab.medium_title()
+                } else {
+                    tab.compact_title()
+                };
+                let expected = format!("[{}] {label}", tab.number());
+                assert!(
+                    tabs.contains(&expected),
+                    "expected {expected:?} at {cols}x{rows}: {tabs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn portrait_inspector_has_seven_rows() {
+        let (cols, rows) = (78u16, 36u16);
+        let (_tmp, _app, terminal) = render_app(cols, rows);
+        let text = rows_text(terminal.backend().buffer(), cols, rows);
+
+        let (top, bottom) = inspector_bounds(&text);
+        let content_rows = inspector_content_rows(&text, top, bottom);
+        assert!(
+            content_rows >= 7,
+            "inspector shows {content_rows} non-empty rows in {} inner rows: {text:#?}",
+            bottom - top - 1
+        );
+    }
+
+    #[test]
+    fn compact_inspector_shows_one_useful_line() {
+        let (cols, rows) = (78u16, 36u16);
+        let (_tmp, mut app, mut terminal) = render_app(cols, rows);
+
+        let expanded_text = rows_text(terminal.backend().buffer(), cols, rows);
+        let (expanded_top, expanded_bottom) = inspector_bounds(&expanded_text);
+        assert!(inspector_content_rows(&expanded_text, expanded_top, expanded_bottom) >= 7);
+
+        app.inspector_expanded = false;
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rows_text(terminal.backend().buffer(), cols, rows);
+        let (top, bottom) = inspector_bounds(&text);
+
+        assert_eq!(bottom - top, 2, "compact inspector is a 3-row pane: {text:#?}");
+        assert_eq!(
+            inspector_content_rows(&text, top, bottom),
+            1,
+            "compact inspector shows one useful line: {text:#?}"
+        );
+        assert!(
+            top > expanded_top,
+            "compact inspector starts lower so the workspace grows: {top} <= {expanded_top}"
+        );
+    }
+
+    #[test]
+    fn status_bar_never_shows_raw_home() {
+        let (cols, rows) = (90u16, 28u16);
+        let (_tmp, mut app, mut terminal) = render_app(cols, rows);
+        app.set_tab(Tab::Logs);
+        app.log("/data/data/com.termux/files/home/.local/share/tdeck/drivers/turnip");
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let text = rows_text(terminal.backend().buffer(), cols, rows).join("\n");
+        assert!(text.contains('~'), "log line was not shortened: {text}");
+        assert!(
+            !text.contains("/data/data/com.termux/files/home"),
+            "raw home path leaked into the cockpit: {text}"
+        );
     }
 
     #[test]

@@ -54,6 +54,16 @@ fn elide(text: &str, max: usize) -> String {
     out
 }
 
+/// Compact a `a · b · c` target to `a · b` for narrow status bars.
+fn compact_target(target: &str) -> String {
+    let parts: Vec<&str> = target.split(" · ").collect();
+    if parts.len() > 2 {
+        parts[..2].join(" · ")
+    } else {
+        target.to_string()
+    }
+}
+
 /// Render segments into a [`Line`], clipping (with an ellipsis) at `width` chars.
 fn build_line(segs: &[Seg], width: usize) -> Line<'static> {
     let mut spans = Vec::with_capacity(segs.len());
@@ -85,48 +95,45 @@ fn hint_width(key: &str, action: &str) -> usize {
     key.chars().count() + if action.is_empty() { 0 } else { 1 + action.chars().count() }
 }
 
-/// Build `key` + ` action` hint segments.
-fn hint_segments(hints: &[(&str, &str)], theme: &Theme) -> Vec<Seg> {
+/// Build `key` + ` action` hint segments, wrapping on whole hints only.
+///
+/// `max_lines` caps the number of hint lines; hints that do not fit on any line
+/// are dropped whole instead of being cut mid-word.
+fn hint_lines(
+    hints: &[(&str, &str)],
+    width: usize,
+    theme: &Theme,
+    max_lines: usize,
+) -> Vec<Vec<Seg>> {
     let key_style = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
     let action_style = Style::default().fg(theme.dim);
-    let mut segs = Vec::new();
-    for (index, (key, action)) in hints.iter().enumerate() {
-        if index > 0 {
-            segs.push(Seg::new("  ", action_style));
-        }
-        segs.push(Seg::new(*key, key_style));
-        if !action.is_empty() {
-            segs.push(Seg::new(format!(" {action}"), action_style));
-        }
-    }
-    segs
-}
-
-/// Wrap the hint list across as many lines as needed, never exceeding `width`.
-fn wrap_hints(hints: &[(&str, &str)], width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut segs: Vec<Seg> = Vec::new();
     let mut used = 0usize;
-    let key_style = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let action_style = Style::default().fg(theme.dim);
 
     for (key, action) in hints {
+        if lines.len() >= max_lines {
+            break;
+        }
         let width_needed = hint_width(key, action);
+        if width_needed > width {
+            continue;
+        }
         let separator = if segs.is_empty() { 0 } else { 2 };
         if !segs.is_empty() && used + separator + width_needed > width {
-            lines.push(build_line(&segs, width));
-            segs.clear();
+            lines.push(std::mem::take(&mut segs));
             used = 0;
+            if lines.len() >= max_lines {
+                break;
+            }
         }
         if !segs.is_empty() {
             segs.push(Seg::new("  ", action_style));
             used += 2;
         }
-        segs.push(Seg::new(*key, key_style));
+        segs.push(Seg::new((*key).to_string(), key_style));
         used += key.chars().count();
         if !action.is_empty() {
             segs.push(Seg::new(format!(" {action}"), action_style));
@@ -134,8 +141,8 @@ fn wrap_hints(hints: &[(&str, &str)], width: usize, theme: &Theme) -> Vec<Line<'
         }
     }
 
-    if !segs.is_empty() || lines.is_empty() {
-        lines.push(build_line(&segs, width));
+    if !segs.is_empty() && lines.len() < max_lines {
+        lines.push(segs);
     }
     lines
 }
@@ -182,25 +189,131 @@ pub fn pane(title: &str, active: bool, theme: &Theme) -> Block<'static> {
         .style(theme.pane())
 }
 
-/// `[1] Launch & Games  [2] Containers …` strip, elided to `width`.
-pub fn tab_strip(tabs: &[(u8, &str)], active: usize, width: u16) -> Line<'static> {
+/// Inactive tab style for the strip.
+fn tab_style(active: bool) -> Style {
+    if active {
+        Style::default()
+            .fg(ACCENT)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default().fg(DIM)
+    }
+}
+
+/// Width of a tab strip viewport, including separators and hidden-tab markers.
+fn viewport_width(label_widths: &[usize], start: usize, end: usize) -> usize {
+    let count = end.saturating_sub(start) + 1;
+    let labels: usize = label_widths[start..=end].iter().sum();
+    let markers = usize::from(start > 0) + usize::from(end + 1 < label_widths.len());
+    labels + 2 * count + 4 * markers - 2
+}
+
+/// Build the labels for one density: `0` full, `1` medium, `2` compact.
+fn label_set(tabs: &[(u8, &str, &str, &str)], density: usize) -> Vec<String> {
+    tabs.iter()
+        .map(|(number, full, medium, compact)| {
+            let title = match density {
+                0 => *full,
+                1 => *medium,
+                _ => *compact,
+            };
+            format!("[{number}] {title}")
+        })
+        .collect()
+}
+
+/// Total rendered width of a label row, including two-space separators.
+fn strip_width(labels: &[String]) -> usize {
+    labels.iter().map(|label| label.chars().count()).sum::<usize>()
+        + 2 * labels.len().saturating_sub(1)
+}
+
+/// Densest label set that fits `width`, falling back to compact labels.
+fn select_labels(tabs: &[(u8, &str, &str, &str)], width: usize) -> Vec<String> {
+    let mut selected = label_set(tabs, 2);
+    for density in [0, 1] {
+        let candidate = label_set(tabs, density);
+        if strip_width(&candidate) <= width {
+            selected = candidate;
+            break;
+        }
+    }
+    selected
+}
+
+/// `[1] Launch & Games  [2] Containers …` strip.
+///
+/// Each tab carries `(number, full, medium, compact)` labels. The densest set
+/// that fits `width` is used, preferring full labels, then medium, then compact.
+/// When even the compact set does not fit, a viewport scrolls around the active
+/// tab and marks hidden neighbours with `‹` / `›`; the active label is never
+/// clipped.
+pub fn tab_strip(tabs: &[(u8, &str, &str, &str)], active: usize, width: u16) -> Line<'static> {
     let width = width as usize;
-    if width == 0 {
+    if width == 0 || tabs.is_empty() {
         return Line::default();
     }
-    let mut segs = Vec::with_capacity(tabs.len() * 2);
-    for (index, (number, title)) in tabs.iter().enumerate() {
-        if index > 0 {
+    let active = active.min(tabs.len() - 1);
+    let labels = select_labels(tabs, width);
+    let label_widths: Vec<usize> = labels.iter().map(|label| label.chars().count()).collect();
+
+    let full_width = strip_width(&labels);
+    if full_width <= width {
+        let mut segs = Vec::with_capacity(tabs.len() * 2);
+        for (index, label) in labels.iter().enumerate() {
+            if index > 0 {
+                segs.push(Seg::new("  ", Style::default().fg(DIM)));
+            }
+            segs.push(Seg::new(label.clone(), tab_style(index == active)));
+        }
+        return build_line(&segs, width);
+    }
+
+    // A viewport always fits the active label; when even that is impossible we
+    // return nothing rather than clipping it.
+    if label_widths[active] > width {
+        return Line::default();
+    }
+
+    let mut start = active;
+    let mut end = active;
+    loop {
+        let mut expanded = false;
+        if start > 0 && viewport_width(&label_widths, start - 1, end) <= width {
+            start -= 1;
+            expanded = true;
+        }
+        if end + 1 < label_widths.len() && viewport_width(&label_widths, start, end + 1) <= width {
+            end += 1;
+            expanded = true;
+        }
+        if !expanded {
+            break;
+        }
+    }
+
+    // Markers are only drawn when they still leave the active label intact.
+    let show_markers = viewport_width(&label_widths, start, end) <= width;
+    let mut segs = Vec::with_capacity(end - start + 3);
+    if show_markers && start > 0 {
+        segs.push(Seg::new("‹ ", Style::default().fg(DIM)));
+    }
+    for (index, label) in labels
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end - start + 1)
+    {
+        if !segs.is_empty() {
             segs.push(Seg::new("  ", Style::default().fg(DIM)));
         }
-        let style = if index == active {
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else {
-            Style::default().fg(DIM)
-        };
-        segs.push(Seg::new(format!("[{number}] {title}"), style));
+        segs.push(Seg::new(label.clone(), tab_style(index == active)));
+    }
+    if show_markers && end + 1 < label_widths.len() {
+        if !segs.is_empty() {
+            segs.push(Seg::new("  ", Style::default().fg(DIM)));
+        }
+        segs.push(Seg::new(" ›", Style::default().fg(DIM)));
     }
     build_line(&segs, width)
 }
@@ -381,7 +494,12 @@ pub fn gauge_line(label: &str, ratio: f64, text: &str, width: u16) -> Line<'stat
     build_line(&segs, width)
 }
 
-/// Bottom status bar: one wide line or two narrow lines, never wider than `width`.
+/// Bottom status bar: one wide line or up to three narrow lines (mode + target
+/// and at most two hint lines), never wider than `width`.
+///
+/// Below 95 columns a `a · b · c` target is compacted to `a · b`. Hints are only
+/// ever rendered as whole `key + action` segments; ones that do not fit are
+/// dropped rather than cut mid-word.
 pub fn status_bar(
     mode_label: &str,
     target: &str,
@@ -395,9 +513,14 @@ pub fn status_bar(
         return vec![Line::default()];
     }
 
-    let pill = format!(" {mode_label} ");
-    let pill_len = pill.chars().count();
-    let pill = Seg::new(pill, pill_style(mode_label, theme));
+    let target = if width < 95 {
+        compact_target(target)
+    } else {
+        target.to_string()
+    };
+    let pill_text = format!(" {mode_label} ");
+    let pill_len = pill_text.chars().count();
+    let pill = Seg::new(pill_text, pill_style(mode_label, theme));
 
     if narrow || width < 80 {
         // Too narrow for anything but the mode pill.
@@ -407,35 +530,38 @@ pub fn status_bar(
 
         let mut first = vec![pill, Seg::new(" ", Style::default())];
         let target_room = width.saturating_sub(pill_len + 1);
-        first.push(Seg::new(elide(target, target_room), Style::default().fg(theme.text)));
+        first.push(Seg::new(
+            elide(&target, target_room),
+            Style::default().fg(theme.text),
+        ));
         let mut lines = vec![build_line(&first, width)];
-
-        lines.extend(wrap_hints(hints, width, theme));
+        lines.extend(
+            hint_lines(hints, width, theme, 2)
+                .iter()
+                .map(|segs| build_line(segs, width)),
+        );
         if lines.len() < 2 {
             lines.push(Line::default());
         }
         return lines;
     }
 
-    let hints_width = hints
-        .iter()
-        .map(|(key, action)| hint_width(key, action))
-        .sum::<usize>()
-        + 2 * hints.len().saturating_sub(1);
-    let can_show_hints = !hints.is_empty() && pill_len + hints_width + 1 < width;
-
     let mut segs = vec![pill, Seg::new(" ", Style::default())];
-    if can_show_hints {
-        let target_room = width - pill_len - 1 - hints_width - 1;
-        let target_text = elide(target, target_room);
-        let used = pill_len + 1 + target_text.chars().count();
-        let pad = width.saturating_sub(used + hints_width);
-        segs.push(Seg::new(target_text, Style::default().fg(theme.text)));
-        segs.push(Seg::new(" ".repeat(pad), Style::default()));
-        segs.extend(hint_segments(hints, theme));
-    } else {
-        let target_room = width.saturating_sub(pill_len + 1);
-        segs.push(Seg::new(elide(target, target_room), Style::default().fg(theme.text)));
+    let target_room = width.saturating_sub(pill_len + 1);
+    let target = elide(&target, target_room);
+    let used = pill_len + 1 + target.chars().count();
+    segs.push(Seg::new(target, Style::default().fg(theme.text)));
+
+    let room = width.saturating_sub(used + 1);
+    if room > 0 {
+        if let Some(hint_segs) = hint_lines(hints, room, theme, 1).pop() {
+            let hint_width: usize = hint_segs.iter().map(|seg| seg.text.chars().count()).sum();
+            let pad = width.saturating_sub(used + hint_width);
+            if pad > 0 {
+                segs.push(Seg::new(" ".repeat(pad), Style::default()));
+            }
+            segs.extend(hint_segs);
+        }
     }
     vec![build_line(&segs, width)]
 }
@@ -574,12 +700,26 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
 
-    const TABS: [(u8, &str); 5] = [
-        (1, "Launch & Games"),
-        (2, "Containers"),
-        (3, "Drivers & Hub"),
-        (4, "Settings & Tweaks"),
-        (5, "Logs"),
+    const TABS: [(u8, &str, &str, &str); 5] = [
+        (1, "Launch & Games", "Launch", "Run"),
+        (2, "Containers", "Containers", "Box"),
+        (3, "Drivers & Hub", "Drivers", "Drv"),
+        (4, "Settings & Tweaks", "Tweaks", "Cfg"),
+        (5, "Logs", "Logs", "Log"),
+    ];
+
+    /// Label the strip selects for `index` at `width`.
+    fn label_at(width: u16, index: usize) -> String {
+        select_labels(&TABS, width as usize)[index].clone()
+    }
+
+    const SIX_HINTS: [(&str, &str); 6] = [
+        ("Tab", "pane"),
+        ("1-5", "view"),
+        ("↑↓/jk", "nav"),
+        ("Enter", "launch"),
+        ("z", "sidebar"),
+        ("q", "quit"),
     ];
 
     const HINTS: [(&str, &str); 7] = [
@@ -627,20 +767,147 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_compacts_target_and_keeps_hints_whole() {
+        let theme = Theme::dark();
+        for width in [45u16, 60, 78, 90, 120] {
+            for narrow in [false, true] {
+                let lines = status_bar(
+                    "NORMAL",
+                    "default · system · d3d11",
+                    &SIX_HINTS,
+                    width,
+                    narrow,
+                    &theme,
+                );
+                assert!(!lines.is_empty(), "width {width} narrow {narrow}");
+                for line in &lines {
+                    assert!(
+                        line.width() <= width as usize,
+                        "width {width} narrow {narrow}: line width {}",
+                        line.width()
+                    );
+                }
+                let text = lines
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if width < 95 {
+                    assert!(
+                        text.contains("default · system"),
+                        "width {width} narrow {narrow}: {text}"
+                    );
+                    assert!(!text.contains("d3d11"), "width {width}: {text}");
+                } else {
+                    assert!(text.contains("d3d11"), "width {width}: {text}");
+                }
+                if width == 78 {
+                    // Mode + target on the first line and at most two hint lines.
+                    assert!(lines.len() <= 3, "78-wide status: {lines:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_bar_keeps_mode_pill_at_24_columns() {
+        let theme = Theme::dark();
+        let lines = status_bar(
+            "NORMAL",
+            "default · system · d3d11",
+            &SIX_HINTS,
+            24,
+            false,
+            &theme,
+        );
+        assert!(!lines.is_empty());
+        assert!(lines[0].to_string().contains("NORMAL"));
+        assert!(lines.iter().all(|line| line.width() <= 24));
+    }
+
+    #[test]
+    fn status_bar_never_cuts_a_hint() {
+        let theme = Theme::dark();
+        let hints = [("Enter", "launch"), ("↑↓/jk", "navigation")];
+        let lines = status_bar("NORMAL", "target", &hints, 40, true, &theme);
+        for line in &lines {
+            let text = line.to_string();
+            assert!(!text.contains('…'), "hint was elided: {text}");
+            if text.contains("Enter") {
+                assert!(text.contains("Enter launch"), "hint was cut: {text}");
+            }
+            if text.contains("↑↓/jk") {
+                assert!(text.contains("↑↓/jk navigation"), "hint was cut: {text}");
+            }
+        }
+    }
+
+    #[test]
     fn tab_strip_fits_and_elides() {
-        for width in [0u16, 1, 5, 30, 50, 200] {
-            let line = tab_strip(&TABS, 0, width);
+        for width in [0u16, 1, 20, 30, 45, 60, 71, 72, 90, 114, 115, 130, 200] {
+            for (active, _tab) in TABS.iter().enumerate() {
+                let line = tab_strip(&TABS, active, width);
+                assert!(
+                    line.width() <= width as usize,
+                    "width {width} active {active}: line width {}",
+                    line.width()
+                );
+                if width == 0 {
+                    assert!(line.to_string().is_empty());
+                    continue;
+                }
+                let label = label_at(width, active);
+                if label.chars().count() <= width as usize {
+                    assert!(
+                        line.to_string().contains(&label),
+                        "width {width} active {active}: missing {label:?} in {line:?}"
+                    );
+                }
+            }
+        }
+
+        // Compact labels fit at 45 but not at 30, where the viewport scrolls.
+        let fitted = tab_strip(&TABS, 4, 45).to_string();
+        assert!(fitted.contains("[5] Log"), "45-wide strip: {fitted:?}");
+        assert!(!fitted.contains('‹') && !fitted.contains('›'));
+        let scrolled = tab_strip(&TABS, 4, 30).to_string();
+        assert!(
+            scrolled.contains('‹') || scrolled.contains('›'),
+            "30-wide strip hides tabs without a marker: {scrolled:?}"
+        );
+        assert!(scrolled.contains("[5] Log"), "30-wide strip: {scrolled:?}");
+    }
+
+    #[test]
+    fn tab_strip_prefers_full_labels_when_they_fit() {
+        for width in [90u16, 200] {
+            let text = tab_strip(&TABS, 0, width).to_string();
+            assert!(text.contains("Launch & Games"), "width {width}: {text:?}");
             assert!(
-                line.width() <= width as usize,
-                "width {width}: line width {}",
-                line.width()
+                text.contains("Settings & Tweaks"),
+                "width {width}: {text:?}"
             );
         }
-        let narrow = tab_strip(&TABS, 0, 30);
-        assert!(narrow.width() <= 30);
-        assert!(narrow.to_string().contains('…'));
-        let wide = tab_strip(&TABS, 0, 200);
-        assert!(wide.width() > 30);
+    }
+
+    #[test]
+    fn tab_strip_uses_medium_labels_in_narrow_workspace() {
+        let text = tab_strip(&TABS, 0, 64).to_string();
+        assert!(text.contains("[2] Containers"), "width 64: {text:?}");
+        assert!(text.contains("[5] Logs"), "width 64: {text:?}");
+        for number in 1..=5 {
+            assert!(text.contains(&format!("[{number}]")), "width 64: {text:?}");
+        }
+    }
+
+    #[test]
+    fn tab_strip_uses_compact_labels_below_the_medium_width() {
+        let text = tab_strip(&TABS, 0, 60).to_string();
+        assert!(text.contains("[1] Run"), "width 60: {text:?}");
+        assert!(text.contains("[5] Log"), "width 60: {text:?}");
+        for number in 1..=5 {
+            assert!(text.contains(&format!("[{number}]")), "width 60: {text:?}");
+        }
     }
 
     #[test]
