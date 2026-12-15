@@ -228,26 +228,37 @@ fn strip_width(labels: &[String]) -> usize {
         + 2 * labels.len().saturating_sub(1)
 }
 
-/// Densest label set that fits `width`, falling back to compact labels.
+/// Density implied by the terminal width before fit checks: `0` full,
+/// `1` medium, `2` compact.
+fn density_for(width: usize) -> usize {
+    if width >= 125 {
+        0
+    } else if width >= 82 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Label set for the requested density, falling back to the next denser set
+/// when the chosen one does not fit. Returns compact when nothing fits.
 fn select_labels(tabs: &[(u8, &str, &str, &str)], width: usize) -> Vec<String> {
-    let mut selected = label_set(tabs, 2);
-    for density in [0, 1] {
+    for density in density_for(width)..=2 {
         let candidate = label_set(tabs, density);
         if strip_width(&candidate) <= width {
-            selected = candidate;
-            break;
+            return candidate;
         }
     }
-    selected
+    label_set(tabs, 2)
 }
 
 /// `[1] Launch & Games  [2] Containers …` strip.
 ///
-/// Each tab carries `(number, full, medium, compact)` labels. The densest set
-/// that fits `width` is used, preferring full labels, then medium, then compact.
-/// When even the compact set does not fit, a viewport scrolls around the active
-/// tab and marks hidden neighbours with `‹` / `›`; the active label is never
-/// clipped.
+/// Each tab carries `(number, full, medium, compact)` labels. The width picks
+/// the target density (`>= 125` full, `82..=124` medium, `< 82` compact); when
+/// that set does not fit, the next denser set is tried. When even the compact
+/// set does not fit, a viewport scrolls around the active tab and marks hidden
+/// neighbours with `‹` / `›`; the active label is never clipped.
 pub fn tab_strip(tabs: &[(u8, &str, &str, &str)], active: usize, width: u16) -> Line<'static> {
     let width = width as usize;
     if width == 0 || tabs.is_empty() {
@@ -619,7 +630,7 @@ pub fn help_overlay(frame: &mut Frame, theme: &Theme) {
 
     let lines = vec![
         help_line("Global", "q quit · ? help · z sidebar", theme),
-        help_line("Panes", "Tab/BackTab cycle · 1-5 tabs", theme),
+        help_line("Panes", "Tab/BackTab cycle · 1-6 tabs", theme),
         help_line(
             "Nav",
             "j/k/↑↓ move · h/l left/right · Enter open · Space toggle",
@@ -700,12 +711,13 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
 
-    const TABS: [(u8, &str, &str, &str); 5] = [
+    const TABS: [(u8, &str, &str, &str); 6] = [
         (1, "Launch & Games", "Launch", "Run"),
         (2, "Containers", "Containers", "Box"),
-        (3, "Drivers & Hub", "Drivers", "Drv"),
+        (3, "Drivers", "Drivers", "Drv"),
         (4, "Settings & Tweaks", "Tweaks", "Cfg"),
-        (5, "Logs", "Logs", "Log"),
+        (5, "Remote Hub", "Hub", "Hub"),
+        (6, "Logs", "Logs", "Log"),
     ];
 
     /// Label the strip selects for `index` at `width`.
@@ -715,7 +727,7 @@ mod tests {
 
     const SIX_HINTS: [(&str, &str); 6] = [
         ("Tab", "pane"),
-        ("1-5", "view"),
+        ("1-6", "view"),
         ("↑↓/jk", "nav"),
         ("Enter", "launch"),
         ("z", "sidebar"),
@@ -724,7 +736,7 @@ mod tests {
 
     const HINTS: [(&str, &str); 7] = [
         ("Tab", "pane"),
-        ("1-5", "view"),
+        ("1-6", "view"),
         ("↑↓/jk", "nav"),
         ("Enter", "launch"),
         ("t", "tweaks"),
@@ -760,7 +772,7 @@ mod tests {
     #[test]
     fn status_bar_narrow_has_two_lines() {
         let theme = Theme::dark();
-        let hints = [("Tab", "pane"), ("1-5", "view"), ("?", "help")];
+        let hints = [("Tab", "pane"), ("1-6", "view"), ("?", "help")];
         let lines = status_bar("NORMAL", "default · turnip", &hints, 80, true, &theme);
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|line| line.width() <= 80));
@@ -843,9 +855,11 @@ mod tests {
     }
 
     #[test]
-    fn tab_strip_fits_and_elides() {
-        for width in [0u16, 1, 20, 30, 45, 60, 71, 72, 90, 114, 115, 130, 200] {
-            for (active, _tab) in TABS.iter().enumerate() {
+    fn tab_strip_fits_every_width_and_active_tab() {
+        for width in [
+            0u16, 1, 20, 30, 45, 60, 71, 81, 82, 90, 124, 125, 130, 200,
+        ] {
+            for active in 0..TABS.len() {
                 let line = tab_strip(&TABS, active, width);
                 assert!(
                     line.width() <= width as usize,
@@ -865,49 +879,64 @@ mod tests {
                 }
             }
         }
-
-        // Compact labels fit at 45 but not at 30, where the viewport scrolls.
-        let fitted = tab_strip(&TABS, 4, 45).to_string();
-        assert!(fitted.contains("[5] Log"), "45-wide strip: {fitted:?}");
-        assert!(!fitted.contains('‹') && !fitted.contains('›'));
-        let scrolled = tab_strip(&TABS, 4, 30).to_string();
-        assert!(
-            scrolled.contains('‹') || scrolled.contains('›'),
-            "30-wide strip hides tabs without a marker: {scrolled:?}"
-        );
-        assert!(scrolled.contains("[5] Log"), "30-wide strip: {scrolled:?}");
     }
 
     #[test]
-    fn tab_strip_prefers_full_labels_when_they_fit() {
-        for width in [90u16, 200] {
+    fn tab_strip_shows_all_six_when_they_fit() {
+        for width in [130u16, 82, 60] {
             let text = tab_strip(&TABS, 0, width).to_string();
-            assert!(text.contains("Launch & Games"), "width {width}: {text:?}");
+            for number in 1..=6 {
+                assert!(
+                    text.contains(&format!("[{number}]")),
+                    "width {width}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tab_strip_switches_density_at_the_contract_thresholds() {
+        // Full labels from 125 columns up.
+        let full = tab_strip(&TABS, 0, 130).to_string();
+        assert!(full.contains("Launch & Games"), "130-wide: {full:?}");
+        assert!(full.contains("Remote Hub"), "130-wide: {full:?}");
+        assert!(full.contains("Settings & Tweaks"), "130-wide: {full:?}");
+
+        // Medium labels at 82..=124 columns.
+        for width in [90u16, 82] {
+            let medium = tab_strip(&TABS, 0, width).to_string();
             assert!(
-                text.contains("Settings & Tweaks"),
-                "width {width}: {text:?}"
+                medium.contains("[5] Hub") && medium.contains("[4] Tweaks"),
+                "width {width}: {medium:?}"
+            );
+            assert!(
+                !medium.contains("Remote Hub"),
+                "width {width} should not use full labels: {medium:?}"
             );
         }
+
+        // Compact labels below 82 columns.
+        let compact = tab_strip(&TABS, 4, 60).to_string();
+        assert!(compact.contains("[1] Run"), "60-wide: {compact:?}");
+        assert!(compact.contains("[5] Hub"), "60-wide: {compact:?}");
+        assert!(compact.contains("[6] Log"), "60-wide: {compact:?}");
     }
 
     #[test]
-    fn tab_strip_uses_medium_labels_in_narrow_workspace() {
-        let text = tab_strip(&TABS, 0, 64).to_string();
-        assert!(text.contains("[2] Containers"), "width 64: {text:?}");
-        assert!(text.contains("[5] Logs"), "width 64: {text:?}");
-        for number in 1..=5 {
-            assert!(text.contains(&format!("[{number}]")), "width 64: {text:?}");
+    fn tab_strip_scrolls_with_markers_below_compact() {
+        for width in [45u16, 30] {
+            let text = tab_strip(&TABS, 4, width).to_string();
+            assert!(
+                text.contains('‹') || text.contains('›'),
+                "width {width} hides tabs without a marker: {text:?}"
+            );
+            assert!(text.contains("[5] Hub"), "width {width}: {text:?}");
         }
-    }
 
-    #[test]
-    fn tab_strip_uses_compact_labels_below_the_medium_width() {
-        let text = tab_strip(&TABS, 0, 60).to_string();
-        assert!(text.contains("[1] Run"), "width 60: {text:?}");
-        assert!(text.contains("[5] Log"), "width 60: {text:?}");
-        for number in 1..=5 {
-            assert!(text.contains(&format!("[{number}]")), "width 60: {text:?}");
-        }
+        // An edge tab scrolls toward the neighbours it can still show.
+        let start = tab_strip(&TABS, 0, 30).to_string();
+        assert!(start.contains("[1] Run"), "30-wide: {start:?}");
+        assert!(start.contains('›'), "30-wide: {start:?}");
     }
 
     #[test]

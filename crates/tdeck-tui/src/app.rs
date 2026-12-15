@@ -49,8 +49,9 @@ const PROGRESS_DONE_LINGER: Duration = Duration::from_secs(2);
 pub enum Tab {
     Launch,
     Containers,
-    DriversHub,
+    Drivers,
     Settings,
+    Hub,
     Logs,
 }
 
@@ -59,8 +60,9 @@ impl Tab {
         match self {
             Self::Launch => "Launch & Games",
             Self::Containers => "Containers",
-            Self::DriversHub => "Drivers & Hub",
+            Self::Drivers => "Drivers",
             Self::Settings => "Settings & Tweaks",
+            Self::Hub => "Remote Hub",
             Self::Logs => "Logs",
         }
     }
@@ -70,8 +72,9 @@ impl Tab {
         match self {
             Self::Launch => "Launch",
             Self::Containers => "Containers",
-            Self::DriversHub => "Drivers",
+            Self::Drivers => "Drivers",
             Self::Settings => "Tweaks",
+            Self::Hub => "Hub",
             Self::Logs => "Logs",
         }
     }
@@ -81,37 +84,41 @@ impl Tab {
         match self {
             Self::Launch => "Run",
             Self::Containers => "Box",
-            Self::DriversHub => "Drv",
+            Self::Drivers => "Drv",
             Self::Settings => "Cfg",
+            Self::Hub => "Hub",
             Self::Logs => "Log",
         }
     }
 
-    /// One-based tab number shown in the tab bar and bound to `1`-`5`.
+    /// One-based tab number shown in the tab bar and bound to `1`-`6`.
     pub fn number(self) -> u8 {
         match self {
             Self::Launch => 1,
             Self::Containers => 2,
-            Self::DriversHub => 3,
+            Self::Drivers => 3,
             Self::Settings => 4,
-            Self::Logs => 5,
+            Self::Hub => 5,
+            Self::Logs => 6,
         }
     }
 
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Launch,
         Tab::Containers,
-        Tab::DriversHub,
+        Tab::Drivers,
         Tab::Settings,
+        Tab::Hub,
         Tab::Logs,
     ];
 
     fn next(self) -> Self {
         match self {
             Self::Launch => Self::Containers,
-            Self::Containers => Self::DriversHub,
-            Self::DriversHub => Self::Settings,
-            Self::Settings => Self::Logs,
+            Self::Containers => Self::Drivers,
+            Self::Drivers => Self::Settings,
+            Self::Settings => Self::Hub,
+            Self::Hub => Self::Logs,
             Self::Logs => Self::Launch,
         }
     }
@@ -120,9 +127,10 @@ impl Tab {
         match self {
             Self::Launch => Self::Logs,
             Self::Containers => Self::Launch,
-            Self::DriversHub => Self::Containers,
-            Self::Settings => Self::DriversHub,
-            Self::Logs => Self::Settings,
+            Self::Drivers => Self::Containers,
+            Self::Settings => Self::Drivers,
+            Self::Hub => Self::Settings,
+            Self::Logs => Self::Hub,
         }
     }
 }
@@ -787,7 +795,7 @@ impl App {
         self.selected_container()
     }
 
-    /// Name of the driver highlighted in Drivers & Hub.
+    /// Name of the driver highlighted in the Drivers tab.
     pub fn selected_driver_name(&self) -> Option<&str> {
         self.drivers
             .get(self.selected_driver)
@@ -882,13 +890,15 @@ impl App {
     }
 
     /// Switch cockpit tab, refresh container state, and rebuild settings for
-    /// the new target (game profile on Launch, container elsewhere).
+    /// the new target (game profile on Launch, container elsewhere). Selections
+    /// are clamped so a stale hub/driver index never points past its list.
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.search_focus = None;
         if tab == Tab::Containers {
             self.refresh_container_statuses();
         }
+        self.clamp_selection();
         self.rebuild_settings();
     }
 
@@ -1033,14 +1043,15 @@ impl App {
     }
 
     /// Enter for the active tab: launch a game, open a container desktop, test
-    /// the selected Vulkan ICD, or open the release picker for the highlighted
-    /// hub source.
+    /// the selected Vulkan ICD on Drivers, or open the release picker for the
+    /// highlighted hub source on Hub. Settings and Logs have no Enter action.
     pub fn enter_active_tab(&mut self) {
         match self.tab {
             Tab::Launch => self.request_launch(),
             Tab::Containers => self.launch_selected_container_desktop(),
-            Tab::DriversHub => self.test_selected_driver_icd(),
+            Tab::Drivers => self.test_selected_driver_icd(),
             Tab::Settings => self.activate_setting(),
+            Tab::Hub => self.open_version_picker(),
             Tab::Logs => {}
         }
     }
@@ -1496,7 +1507,8 @@ impl App {
         let version_label = version.as_deref().unwrap_or("latest");
         let label = format!("hub {kind}: {name} {version_label}");
 
-        self.tab = Tab::Logs;
+        // The Hub tab owns the progress bar, so stay there while downloading.
+        self.tab = Tab::Hub;
         self.push_log(format!(
             "── hub: installing {kind} '{name}' ({version_label}) ──"
         ));
@@ -1834,7 +1846,7 @@ impl App {
                     resolution,
                 ));
             }
-            Tab::DriversHub | Tab::Logs => {
+            Tab::Drivers | Tab::Hub | Tab::Logs => {
                 self.status = "tweaks are available on Launch and Containers".to_string();
             }
         }
@@ -2914,11 +2926,12 @@ impl App {
                     self.sync_launch_options();
                     self.rebuild_settings();
                 }
-                Tab::DriversHub => {
+                Tab::Drivers => {
                     self.selected_driver =
                         step_in_filtered(self.selected_driver, &self.filtered_drivers(), true)
                 }
                 Tab::Settings => self.setting_next(),
+                Tab::Hub => self.select_hub_next(),
                 Tab::Logs => self.scroll_log(-1),
             },
         }
@@ -2940,11 +2953,12 @@ impl App {
                     self.sync_launch_options();
                     self.rebuild_settings();
                 }
-                Tab::DriversHub => {
+                Tab::Drivers => {
                     self.selected_driver =
                         step_in_filtered(self.selected_driver, &self.filtered_drivers(), false)
                 }
                 Tab::Settings => self.setting_previous(),
+                Tab::Hub => self.select_hub_previous(),
                 Tab::Logs => self.scroll_log(1),
             },
         }
@@ -3558,7 +3572,7 @@ impl App {
                 "stop the highlighted container only",
             ),
             ("Import component", "scan or import a driver/runner/DXVK"),
-            ("Open hub", "switch to Drivers & Hub"),
+            ("Open hub", "switch to the Remote Hub tab"),
         ] {
             push(
                 SECTION_SYSTEM,
@@ -3796,7 +3810,7 @@ impl App {
             "Kill all Wine" => self.kill_all_wine_now(),
             "Kill selected container" => self.kill_selected_container(),
             "Import component" => self.open_modal(FormKind::Import),
-            "Open hub" => self.set_tab(Tab::DriversHub),
+            "Open hub" => self.set_tab(Tab::Hub),
             _ => {
                 self.status = format!("no action for '{}'", row.label);
             }
@@ -4638,9 +4652,10 @@ impl App {
             KeyCode::Char('z') => self.toggle_sidebar(),
             KeyCode::Char('1') => self.set_tab(Tab::Launch),
             KeyCode::Char('2') => self.set_tab(Tab::Containers),
-            KeyCode::Char('3') => self.set_tab(Tab::DriversHub),
+            KeyCode::Char('3') => self.set_tab(Tab::Drivers),
             KeyCode::Char('4') => self.set_tab(Tab::Settings),
-            KeyCode::Char('5') => self.set_tab(Tab::Logs),
+            KeyCode::Char('5') => self.set_tab(Tab::Hub),
+            KeyCode::Char('6') => self.set_tab(Tab::Logs),
             KeyCode::Tab => self.next_pane(),
             KeyCode::BackTab => self.previous_pane(),
             KeyCode::Char('0') => self.next_pane(),
@@ -4662,6 +4677,12 @@ impl App {
                 } else if self.tab == Tab::Logs {
                     self.log_filter_next();
                 }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if self.tab == Tab::Drivers => {
+                self.test_selected_driver_icd()
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if self.tab == Tab::Hub => {
+                self.open_version_picker()
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if self.tab == Tab::Settings {
@@ -4691,8 +4712,13 @@ impl App {
             }
             KeyCode::Char('t') => self.open_tweaks_editor(),
             KeyCode::Char('T') => self.next_tab(),
-            KeyCode::Char('/') => self.focus_search(),
-            KeyCode::Char('r') if matches!(self.tab, Tab::Launch | Tab::Settings | Tab::Logs) => {
+            KeyCode::Char('/') if self.tab != Tab::Hub => self.focus_search(),
+            KeyCode::Char('r')
+                if matches!(
+                    self.tab,
+                    Tab::Launch | Tab::Drivers | Tab::Settings | Tab::Hub | Tab::Logs
+                ) =>
+            {
                 self.refresh_current_tab()
             }
             KeyCode::Char('R') if self.tab == Tab::Launch => {
@@ -4763,8 +4789,9 @@ impl App {
             KeyCode::Char('X') if self.tab == Tab::Launch => self.cycle_game_dxvk(false),
             KeyCode::Char('a') if self.tab == Tab::Launch => self.open_modal(FormKind::AddGame),
             KeyCode::Char('e') if self.tab == Tab::Launch => self.open_modal(FormKind::EditGame),
-            // `i` expands/compacts the inspector unless Launch/Hub own it for
-            // importing a profile or installing the latest release.
+            // `i` expands/compacts the inspector unless Launch imports a
+            // profile, Drivers imports a local driver, or Hub installs the
+            // latest release of the highlighted source.
             KeyCode::Char('i')
                 if self.focus == Pane::Inspector
                     || matches!(self.tab, Tab::Containers | Tab::Settings | Tab::Logs) =>
@@ -4772,17 +4799,19 @@ impl App {
                 self.toggle_inspector()
             }
             KeyCode::Char('i') if self.tab == Tab::Launch => self.open_modal(FormKind::Import),
-            KeyCode::Char('m') if self.tab == Tab::Launch => self.open_modal(FormKind::Hub),
+            // A dedicated Hub tab owns remote sources; `m` just switches to it.
+            KeyCode::Char('m') if self.tab == Tab::Launch => self.set_tab(Tab::Hub),
             KeyCode::Char('n') if matches!(self.tab, Tab::Launch | Tab::Containers) => {
                 self.open_modal(FormKind::NewContainer)
             }
-            KeyCode::Char('v') if self.tab == Tab::DriversHub => self.test_selected_driver_icd(),
-            KeyCode::Char('V') if self.tab == Tab::DriversHub => self.open_version_picker(),
-            KeyCode::Char('i') if self.tab == Tab::DriversHub => self.install_selected_hub_source(),
-            KeyCode::Char('H') if self.tab == Tab::DriversHub => self.open_modal(FormKind::Hub),
-            KeyCode::Char('r') if self.tab == Tab::DriversHub => {
-                self.refresh_selected_hub_versions()
+            KeyCode::Char('v') if self.tab == Tab::Drivers => self.test_selected_driver_icd(),
+            KeyCode::Char('i') if self.tab == Tab::Drivers => self.open_modal(FormKind::Import),
+            KeyCode::Char('v') | KeyCode::Char('V') if self.tab == Tab::Hub => {
+                self.open_version_picker()
             }
+            KeyCode::Char('i') if self.tab == Tab::Hub => self.install_selected_hub_source(),
+            KeyCode::Char('H') if self.tab == Tab::Hub => self.open_modal(FormKind::Hub),
+            KeyCode::Char('/') if self.tab == Tab::Hub => self.open_modal(FormKind::Hub),
             KeyCode::F(5) => self.request_launch(),
             KeyCode::F(1) => self.help_open = true,
             _ => {}
@@ -4820,8 +4849,8 @@ impl App {
         match self.tab {
             Tab::Launch => self.search_focus = Some(SearchField::Games),
             Tab::Containers => self.search_focus = Some(SearchField::Containers),
-            Tab::DriversHub => self.search_focus = Some(SearchField::Drivers),
-            Tab::Settings | Tab::Logs => {
+            Tab::Drivers => self.search_focus = Some(SearchField::Drivers),
+            Tab::Settings | Tab::Hub | Tab::Logs => {
                 self.status = "search is available on Launch, Containers and Drivers".to_string()
             }
         }
@@ -4829,7 +4858,11 @@ impl App {
 
     fn refresh_current_tab(&mut self) {
         match self.tab {
-            Tab::DriversHub => self.refresh_selected_hub_versions(),
+            Tab::Drivers => {
+                self.refresh_components();
+                self.status = format!("refreshed {}", self.tab.title());
+            }
+            Tab::Hub => self.refresh_selected_hub_versions(),
             _ => {
                 self.refresh_components();
                 self.rebuild_settings();
@@ -5655,9 +5688,11 @@ mod tests {
         app.next_tab();
         assert_eq!(app.tab, Tab::Containers);
         app.next_tab();
-        assert_eq!(app.tab, Tab::DriversHub);
+        assert_eq!(app.tab, Tab::Drivers);
         app.next_tab();
         assert_eq!(app.tab, Tab::Settings);
+        app.next_tab();
+        assert_eq!(app.tab, Tab::Hub);
         app.next_tab();
         assert_eq!(app.tab, Tab::Logs);
         app.next_tab();
@@ -5665,9 +5700,11 @@ mod tests {
         app.previous_tab();
         assert_eq!(app.tab, Tab::Logs);
         app.previous_tab();
+        assert_eq!(app.tab, Tab::Hub);
+        app.previous_tab();
         assert_eq!(app.tab, Tab::Settings);
         app.previous_tab();
-        assert_eq!(app.tab, Tab::DriversHub);
+        assert_eq!(app.tab, Tab::Drivers);
         app.previous_tab();
         assert_eq!(app.tab, Tab::Containers);
         app.previous_tab();
@@ -5675,24 +5712,143 @@ mod tests {
     }
 
     #[test]
-    fn tab_order_includes_drivers() {
+    fn six_tab_order_and_numbers() {
         let (_tmp, app) = app_with_games(&["a"]);
         let order = Tab::ALL;
         for (index, tab) in order.iter().enumerate() {
             assert_eq!(tab.number(), index as u8 + 1);
         }
-        assert_eq!(Tab::DriversHub.title(), "Drivers & Hub");
         assert_eq!(
             order.iter().map(|tab| tab.title()).collect::<Vec<_>>(),
             vec![
                 "Launch & Games",
                 "Containers",
-                "Drivers & Hub",
+                "Drivers",
                 "Settings & Tweaks",
+                "Remote Hub",
                 "Logs"
             ]
         );
+        assert_eq!(
+            order
+                .iter()
+                .map(|tab| tab.medium_title())
+                .collect::<Vec<_>>(),
+            vec!["Launch", "Containers", "Drivers", "Tweaks", "Hub", "Logs"]
+        );
+        assert_eq!(
+            order
+                .iter()
+                .map(|tab| tab.compact_title())
+                .collect::<Vec<_>>(),
+            vec!["Run", "Box", "Drv", "Cfg", "Hub", "Log"]
+        );
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn number_keys_select_all_six_tabs() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        for (key, tab) in [
+            ('1', Tab::Launch),
+            ('2', Tab::Containers),
+            ('3', Tab::Drivers),
+            ('4', Tab::Settings),
+            ('5', Tab::Hub),
+            ('6', Tab::Logs),
+        ] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(app.tab, tab, "key '{key}' should select {tab:?}");
+            assert_eq!(app.tab.number(), key.to_digit(10).unwrap() as u8);
+        }
+    }
+
+    #[test]
+    fn nav_selects_hub_sources_on_hub_tab() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.select_tab(Tab::Hub);
+        assert_eq!(app.tab, Tab::Hub);
+        assert!(app.hub_sources.len() > 2);
+
+        assert_eq!(app.selected_hub, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.selected_hub, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.selected_hub, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.selected_hub, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.selected_hub, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.selected_hub, 0, "hub selection clamps at the top");
+    }
+
+    #[test]
+    fn hub_and_drivers_keys_are_separated() {
+        let (_tmp, mut app) = app_with_games(&[]);
+
+        // Drivers: `v` runs the ICD test and never opens the release picker.
+        // Point at a profile that is not on disk so the worker fails fast
+        // instead of shelling out to the host's `vulkaninfo`.
+        app.select_tab(Tab::Drivers);
+        app.drivers[0].name = "ghost".to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(app.status.starts_with("driver test"));
+        assert!(!app.version_picker_open());
+        wait_for_idle(&mut app);
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.contains("driver test FAILED: ghost")));
+        app.drivers = scan_drivers(&app.paths.drivers_dir());
+
+        // Drivers: `i` imports a local driver instead of installing a release.
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.modal.as_ref().map(|form| form.kind),
+            Some(FormKind::Import)
+        ));
+        app.close_modal();
+
+        // Hub: `v` opens the picker and never starts an ICD test.
+        app.select_tab(Tab::Hub);
+        app.release_hook = Some(std::sync::Arc::new(
+            move |_source: &HubSource, limit: usize| {
+                assert_eq!(limit, 15);
+                Ok(vec![release("v1.0.0", None)])
+            },
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(app.version_picker_open());
+        assert!(!app.task_busy());
+        assert!(!app.status.contains("driver test"));
+        wait_for_idle(&mut app);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.version_picker_open());
+
+        // Hub: Enter opens the picker too.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.version_picker_open());
+        assert!(!app.task_busy());
+        assert!(!app.status.contains("driver test"));
+        wait_for_idle(&mut app);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Hub: `i` installs the latest release of the highlighted source.
+        let source_name = app.selected_hub_source().unwrap().name.clone();
+        let recorded: RecordedInstall = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorder = recorded.clone();
+        app.install_hook = Some(std::sync::Arc::new(
+            move |source: &HubSource, version: Option<&str>, _log: &mut dyn FnMut(&str)| {
+                *recorder.lock().unwrap() =
+                    Some((source.name.clone(), version.map(str::to_string)));
+                Ok("latest installed".to_string())
+            },
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        wait_for_idle(&mut app);
+        assert_eq!(recorded.lock().unwrap().clone(), Some((source_name, None)));
+        assert_eq!(app.tab, Tab::Hub);
     }
 
     #[test]
@@ -5701,15 +5857,18 @@ mod tests {
         app.select_tab(Tab::Containers);
         assert_eq!(app.tab, Tab::Containers);
         assert_eq!(app.tab.number(), 2u8);
-        app.select_tab(Tab::DriversHub);
-        assert_eq!(app.tab, Tab::DriversHub);
+        app.select_tab(Tab::Drivers);
+        assert_eq!(app.tab, Tab::Drivers);
         assert_eq!(app.tab.number(), 3u8);
         app.select_tab(Tab::Settings);
         assert_eq!(app.tab, Tab::Settings);
         assert_eq!(app.tab.number(), 4u8);
+        app.select_tab(Tab::Hub);
+        assert_eq!(app.tab, Tab::Hub);
+        assert_eq!(app.tab.number(), 5u8);
         app.select_tab(Tab::Logs);
         assert_eq!(app.tab, Tab::Logs);
-        assert_eq!(app.tab.number(), 5u8);
+        assert_eq!(app.tab.number(), 6u8);
         app.select_tab(Tab::Launch);
         assert_eq!(app.tab, Tab::Launch);
         assert_eq!(app.tab.number(), 1u8);
@@ -5799,7 +5958,7 @@ mod tests {
         ));
 
         let selected_name = app.selected_hub_source().unwrap().name.clone();
-        app.select_tab(Tab::DriversHub);
+        app.select_tab(Tab::Hub);
         app.open_version_picker();
 
         assert!(app.version_picker_open());
@@ -5831,7 +5990,7 @@ mod tests {
         ));
 
         let selected_name = app.selected_hub_source().unwrap().name.clone();
-        app.select_tab(Tab::DriversHub);
+        app.select_tab(Tab::Hub);
         app.open_version_picker();
         wait_for_idle(&mut app);
 
@@ -5903,7 +6062,8 @@ mod tests {
         assert!(app.task_busy());
         wait_for_idle(&mut app);
         assert!(!app.task_busy());
-        assert_eq!(app.tab, Tab::Logs);
+        // A hub install keeps the Hub tab active so progress stays visible.
+        assert_eq!(app.tab, Tab::Hub);
 
         let request = recorded.lock().unwrap().clone();
         assert_eq!(request, Some((source_name, Some("v2.1.3".to_string()))));
@@ -5937,7 +6097,7 @@ mod tests {
             },
         ));
 
-        app.select_tab(Tab::DriversHub);
+        app.select_tab(Tab::Hub);
         app.open_version_picker();
         wait_for_idle(&mut app);
 
@@ -6008,7 +6168,7 @@ mod tests {
             move |_source: &HubSource, _limit: usize| Ok(hook_versions.clone()),
         ));
 
-        app.select_tab(Tab::DriversHub);
+        app.select_tab(Tab::Hub);
         app.open_version_picker();
         assert!(app.version_picker_open());
         wait_for_idle(&mut app);
@@ -6762,6 +6922,11 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         assert_eq!(app.tab, Tab::Settings);
 
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Hub);
+        app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Logs);
+
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert!(app.help_open);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -6892,14 +7057,16 @@ mod tests {
     fn tab_compact_and_medium_titles_are_stable() {
         assert_eq!(Tab::Launch.medium_title(), "Launch");
         assert_eq!(Tab::Containers.medium_title(), "Containers");
-        assert_eq!(Tab::DriversHub.medium_title(), "Drivers");
+        assert_eq!(Tab::Drivers.medium_title(), "Drivers");
         assert_eq!(Tab::Settings.medium_title(), "Tweaks");
+        assert_eq!(Tab::Hub.medium_title(), "Hub");
         assert_eq!(Tab::Logs.medium_title(), "Logs");
 
         assert_eq!(Tab::Launch.compact_title(), "Run");
         assert_eq!(Tab::Containers.compact_title(), "Box");
-        assert_eq!(Tab::DriversHub.compact_title(), "Drv");
+        assert_eq!(Tab::Drivers.compact_title(), "Drv");
         assert_eq!(Tab::Settings.compact_title(), "Cfg");
+        assert_eq!(Tab::Hub.compact_title(), "Hub");
         assert_eq!(Tab::Logs.compact_title(), "Log");
     }
 }

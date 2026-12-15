@@ -26,6 +26,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(Block::default().style(theme.base()), area);
 
     draw_header(frame, cockpit.header, app, &theme);
+    if cockpit.tabs.height > 0 && cockpit.tabs.width > 0 {
+        draw_tabs(frame, cockpit.tabs, app, &theme);
+    }
     if cockpit.show_sidebar && cockpit.sidebar.width > 0 && cockpit.sidebar.height > 0 {
         draw_sidebar(frame, cockpit.sidebar, app, &theme);
     }
@@ -115,6 +118,24 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines).style(theme.base()), area);
 }
 
+fn draw_tabs(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let tabs: Vec<(u8, &str, &str, &str)> = Tab::ALL
+        .iter()
+        .map(|tab| {
+            (
+                tab.number(),
+                tab.title(),
+                tab.medium_title(),
+                tab.compact_title(),
+            )
+        })
+        .collect();
+    let active = app.tab.number().saturating_sub(1) as usize;
+    // The strip is sized by the full frame, not the workspace column.
+    let strip = widgets::tab_strip(&tabs, active, area.width);
+    frame.render_widget(Paragraph::new(strip).style(theme.base()), area);
+}
+
 fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let block = widgets::pane("Navigation", app.focus == Pane::Sidebar, theme);
     let inner = block.inner(area);
@@ -122,15 +143,16 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).split(inner);
+    let rows = Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).split(inner);
 
     let mut nav = Vec::new();
     for tab in Tab::ALL {
         let count = match tab {
             Tab::Launch => app.games.len(),
             Tab::Containers => app.containers.len(),
-            Tab::DriversHub => app.drivers.len(),
+            Tab::Drivers => app.drivers.len(),
             Tab::Settings => app.settings_rows.len(),
+            Tab::Hub => app.hub_sources.len(),
             Tab::Logs => app.filtered_log().len(),
         };
         let running = match tab {
@@ -240,28 +262,13 @@ fn draw_workspace(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         return;
     }
 
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    let tabs: Vec<(u8, &str, &str, &str)> = Tab::ALL
-        .iter()
-        .map(|tab| {
-            (
-                tab.number(),
-                tab.title(),
-                tab.medium_title(),
-                tab.compact_title(),
-            )
-        })
-        .collect();
-    let active = app.tab.number().saturating_sub(1) as usize;
-    let strip = widgets::tab_strip(&tabs, active, rows[0].width);
-    frame.render_widget(Paragraph::new(strip).style(theme.base()), rows[0]);
-
     match app.tab {
-        Tab::Launch => draw_launch(frame, rows[1], app, theme),
-        Tab::Containers => draw_containers(frame, rows[1], app, theme),
-        Tab::DriversHub => draw_drivers_hub(frame, rows[1], app, theme),
-        Tab::Settings => draw_settings(frame, rows[1], app, theme),
-        Tab::Logs => draw_logs(frame, rows[1], app, theme),
+        Tab::Launch => draw_launch(frame, area, app, theme),
+        Tab::Containers => draw_containers(frame, area, app, theme),
+        Tab::Drivers => draw_drivers(frame, area, app, theme),
+        Tab::Settings => draw_settings(frame, area, app, theme),
+        Tab::Hub => draw_hub_tab(frame, area, app, theme),
+        Tab::Logs => draw_logs(frame, area, app, theme),
     }
 }
 
@@ -651,14 +658,14 @@ fn container_defaults_summary(container: &tdeck_core::ContainerInfo) -> String {
     format!("{driver} · {runner} · {dxvk} · {resolution}")
 }
 
-fn draw_drivers_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+fn draw_drivers(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 {
         return;
     }
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(4),
-        Constraint::Length(6),
+        Constraint::Length(1),
     ])
     .split(area);
 
@@ -725,7 +732,14 @@ fn draw_drivers_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     }
 
     draw_driver_details(frame, columns[1], app, theme);
-    draw_hub(frame, rows[2], app, theme);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " v/Enter test ICD · i import · r refresh",
+            Style::default().fg(theme.dim),
+        ))),
+        rows[2],
+    );
 }
 
 fn draw_driver_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
@@ -795,6 +809,111 @@ fn draw_driver_details(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) 
     );
 }
 
+fn draw_hub_tab(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 {
+        return;
+    }
+    let mut constraints = vec![Constraint::Length(1), Constraint::Min(4)];
+    if app.download_progress.is_some() {
+        constraints.push(Constraint::Length(1));
+    }
+    if app.version_picker.is_some() {
+        constraints.push(Constraint::Length(4));
+    }
+    let rows = Layout::vertical(constraints).split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " Remote Hub",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " · cached releases · r force-refresh",
+                Style::default().fg(theme.dim),
+            ),
+        ])),
+        rows[0],
+    );
+
+    draw_hub(frame, rows[1], app, theme);
+
+    let mut row = 2;
+    if let Some(progress) = &app.download_progress {
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", progress.stage),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(progress.item_name.clone(), Style::default().fg(theme.dim)),
+        ]);
+        frame.render_widget(Paragraph::new(line), rows[row]);
+        row += 1;
+    }
+    if let Some(picker) = &app.version_picker {
+        draw_version_summary(frame, rows[row], picker, theme);
+    }
+}
+
+/// Four-row inline summary of the open release picker.
+fn draw_version_summary(frame: &mut Frame, area: Rect, picker: &VersionPicker, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let block = widgets::pane("Versions", false, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines = Vec::new();
+    if picker.loading {
+        lines.push(Line::from(Span::styled(
+            "Loading releases…",
+            Style::default().fg(theme.accent),
+        )));
+    } else if let Some(error) = &picker.error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::default().fg(theme.danger),
+        )));
+    } else if let Some(version) = picker.versions.get(picker.selected) {
+        lines.push(Line::from(vec![
+            Span::styled("Versions: ", Style::default().fg(theme.dim)),
+            Span::styled(
+                version.tag.clone(),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · {} assets · Enter install", version.assets.len()),
+                Style::default().fg(theme.dim),
+            ),
+        ]));
+        if let Some(published) = version.published_at.as_deref() {
+            lines.push(Line::from(Span::styled(
+                format!("published {}", published_label(published)),
+                Style::default().fg(theme.dim),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "No releases found. Esc closes.",
+            Style::default().fg(theme.dim),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.pane())
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 {
         return;
@@ -855,18 +974,13 @@ fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         frame.render_stateful_widget(list, rows[0], &mut state);
     }
 
-    let mut footer = vec![Span::styled(
-        "V versions · i install latest · r refresh · H add source",
-        Style::default().fg(theme.dim),
-    )];
-    if let Some(progress) = &app.download_progress {
-        footer.push(Span::raw("  "));
-        footer.push(Span::styled(
-            format!("{} {}", progress.stage, progress.item_name),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(footer)), rows[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Enter/v versions · i install · r refresh · H add source · / custom source",
+            Style::default().fg(theme.dim),
+        ))),
+        rows[1],
+    );
 }
 
 fn draw_settings(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
@@ -1082,7 +1196,59 @@ fn draw_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Tab::Containers => {
             draw_container_details(frame, area, app, theme);
         }
-        Tab::DriversHub => {
+        Tab::Drivers => {
+            if let Some(driver) = app.drivers.get(app.selected_driver) {
+                let block = widgets::pane("Driver", app.focus == Pane::Inspector, theme);
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        driver.name.clone(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    )),
+                    field("Kind", driver.kind.as_str(), theme),
+                    field("API", &driver.api_version, theme),
+                    field("Path", &driver_location(driver), theme),
+                ];
+                if let Some(report) = &app.driver_test {
+                    let (verdict, style) = if report.ok {
+                        (
+                            "OK",
+                            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        (
+                            "FAILED",
+                            Style::default()
+                                .fg(theme.danger)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    };
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{} ", report.name), Style::default().fg(theme.dim)),
+                        Span::styled(verdict, style),
+                    ]));
+                    if !report.message.is_empty() {
+                        lines.push(field("Message", &report.message, theme));
+                    }
+                    for output in report.output.lines().take(MAX_DRIVER_OUTPUT_LINES) {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {output}"),
+                            Style::default().fg(theme.dim),
+                        )));
+                    }
+                }
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(block)
+                        .style(theme.pane())
+                        .wrap(Wrap { trim: true }),
+                    area,
+                );
+            } else {
+                inspector_empty(frame, area, "Select a driver.", theme);
+            }
+        }
+        Tab::Hub => {
             if let Some(source) = app.selected_hub_source() {
                 let block = widgets::pane("Hub Source", app.focus == Pane::Inspector, theme);
                 let mut lines = vec![
@@ -1097,11 +1263,48 @@ fn draw_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 if let Some(description) = &source.description {
                     lines.push(field("About", description, theme));
                 }
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "V versions · i latest · r refresh",
-                    Style::default().fg(theme.dim),
-                )));
+                if let Some(picker) = &app.version_picker {
+                    lines.push(Line::from(""));
+                    if picker.loading {
+                        lines.push(Line::from(Span::styled(
+                            "Loading releases…",
+                            Style::default().fg(theme.accent),
+                        )));
+                    } else if let Some(error) = &picker.error {
+                        lines.push(Line::from(Span::styled(
+                            format!("error: {error}"),
+                            Style::default().fg(theme.danger),
+                        )));
+                    } else if let Some(version) = picker.versions.get(picker.selected) {
+                        lines.push(field("Release", &version.tag, theme));
+                        if let Some(published) = version.published_at.as_deref() {
+                            lines.push(field("Date", &published_label(published), theme));
+                        }
+                        if version.assets.is_empty() {
+                            lines.push(Line::from(Span::styled(
+                                "  (no suitable asset)",
+                                Style::default().fg(theme.dim),
+                            )));
+                        }
+                        for asset in version.assets.iter().take(4) {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("  {} ", asset.name),
+                                    Style::default().fg(theme.dim),
+                                ),
+                                Span::styled(
+                                    asset_size(asset.size),
+                                    Style::default().fg(theme.text),
+                                ),
+                            ]));
+                        }
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            "No releases found.",
+                            Style::default().fg(theme.dim),
+                        )));
+                    }
+                }
                 if let Some(progress) = &app.download_progress {
                     lines.push(Line::from(""));
                     lines.push(widgets::gauge_line(
@@ -1118,26 +1321,8 @@ fn draw_inspector(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                         .wrap(Wrap { trim: true }),
                     area,
                 );
-            } else if let Some(driver) = app.drivers.get(app.selected_driver) {
-                let block = widgets::pane("Driver", app.focus == Pane::Inspector, theme);
-                let lines = vec![
-                    Line::from(Span::styled(
-                        driver.name.clone(),
-                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                    )),
-                    field("Kind", driver.kind.as_str(), theme),
-                    field("API", &driver.api_version, theme),
-                    field("Path", &driver_location(driver), theme),
-                ];
-                frame.render_widget(
-                    Paragraph::new(lines)
-                        .block(block)
-                        .style(theme.pane())
-                        .wrap(Wrap { trim: true }),
-                    area,
-                );
             } else {
-                inspector_empty(frame, area, "Select a driver or hub source.", theme);
+                inspector_empty(frame, area, "Select a hub source.", theme);
             }
         }
         Tab::Settings => {
@@ -1414,7 +1599,7 @@ fn compact_inspector_lines(
                 lines.push(inspector_text("n adds a container · / searches", dim, width));
             }
         },
-        Tab::DriversHub => {
+        Tab::Drivers => {
             match app.drivers.get(app.selected_driver) {
                 Some(driver) => {
                     lines.push(inspector_text(driver.name.clone(), text, width));
@@ -1446,24 +1631,75 @@ fn compact_inspector_lines(
                     lines.push(inspector_text(report.message.clone(), dim, width));
                 }
             }
+            lines.push(inspector_text(
+                "v/Enter test ICD · i import · r refresh",
+                accent,
+                width,
+            ));
+        }
+        Tab::Hub => {
             if let Some(source) = app.selected_hub_source() {
-                lines.push(inspector_text(
-                    format!("hub {} · {}", source.name, hub_kind_label(source.kind)),
-                    dim,
-                    width,
-                ));
                 let location = source
                     .repo
                     .as_deref()
                     .or(source.url.as_deref())
                     .unwrap_or("no repo or URL");
-                lines.push(inspector_text(location.to_string(), dim, width));
+                lines.push(inspector_text(source.name.clone(), text, width));
+                lines.push(inspector_text(
+                    format!("kind {} · {location}", hub_kind_label(source.kind)),
+                    dim,
+                    width,
+                ));
+                if let Some(description) = &source.description {
+                    lines.push(inspector_text(description.clone(), dim, width));
+                }
+                if let Some(picker) = &app.version_picker {
+                    if picker.loading {
+                        lines.push(inspector_text("releases loading…", accent, width));
+                    } else if let Some(error) = &picker.error {
+                        lines.push(inspector_text(
+                            format!("error: {error}"),
+                            Style::default().fg(theme.danger),
+                            width,
+                        ));
+                    } else if let Some(version) = picker.versions.get(picker.selected) {
+                        let published = version
+                            .published_at
+                            .as_deref()
+                            .map(published_label)
+                            .unwrap_or_else(|| "-".to_string());
+                        lines.push(inspector_text(
+                            format!("release {} · {published}", version.tag),
+                            accent,
+                            width,
+                        ));
+                        for asset in version.assets.iter().take(3) {
+                            lines.push(inspector_text(
+                                format!("  {} · {}", asset.name, asset_size(asset.size)),
+                                dim,
+                                width,
+                            ));
+                        }
+                    } else {
+                        lines.push(inspector_text("No releases found.", dim, width));
+                    }
+                }
+                if let Some(progress) = &app.download_progress {
+                    lines.push(inspector_text(
+                        format!("{} · {}", progress.stage, progress.item_name),
+                        dim,
+                        width,
+                    ));
+                }
+                lines.push(inspector_text(
+                    "Enter versions · i install · r refresh",
+                    accent,
+                    width,
+                ));
+            } else {
+                lines.push(inspector_text("No hub source selected.", text, width));
+                lines.push(inspector_text("H adds a source · r refreshes", dim, width));
             }
-            lines.push(inspector_text(
-                "v test ICD · V versions · i install",
-                accent,
-                width,
-            ));
         }
         Tab::Settings => {
             if let Some(row) = app.settings_rows.get(app.settings_index) {
@@ -1643,7 +1879,7 @@ fn status_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     // Essentials first: the status bar keeps the leading hints and drops the
     // tail when a narrow terminal runs out of room.
     let mut hints: Vec<(&str, &str)> = vec![
-        ("1-5", "tab"),
+        ("1-6", "tab"),
         ("Tab", "pane"),
         ("z", "nav"),
         ("?", "help"),
@@ -1661,10 +1897,9 @@ fn status_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             hints.push(("k", "kill"));
             hints.push(("d/y/x", "defaults"));
         }
-        Tab::DriversHub => {
+        Tab::Drivers => {
             hints.push(("Enter/v", "test ICD"));
-            hints.push(("V", "versions"));
-            hints.push(("i", "install"));
+            hints.push(("i", "import"));
             hints.push(("r", "refresh"));
         }
         Tab::Settings => {
@@ -1672,6 +1907,12 @@ fn status_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             hints.push(("←/→", "value"));
             hints.push(("Enter", "edit"));
             hints.push(("d", "doctor"));
+        }
+        Tab::Hub => {
+            hints.push(("Enter", "versions"));
+            hints.push(("i", "install"));
+            hints.push(("r", "refresh"));
+            hints.push(("H", "source"));
         }
         Tab::Logs => {
             hints.push(("↑↓/jk", "scroll"));
@@ -2075,6 +2316,22 @@ fn published_label(value: &str) -> String {
         .to_string()
 }
 
+/// Human-readable release-asset size, or `-` when GitHub omits it.
+fn asset_size(size: Option<u64>) -> String {
+    size.map(format_size).unwrap_or_else(|| "-".to_string())
+}
+
+fn format_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn version_assets(picker: &VersionPicker, version: &ReleaseVersion) -> String {
     if version.assets.is_empty() {
         return if is_box64_source(&picker.source) {
@@ -2149,6 +2406,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
+    use tdeck_core::hub::DownloadProgress;
     use tdeck_core::DeckPaths;
 
     fn render_app(cols: u16, rows: u16) -> (tempfile::TempDir, App, Terminal<TestBackend>) {
@@ -2175,7 +2433,7 @@ mod tests {
         (0..rows).map(|y| row_text(buffer, y, cols)).collect()
     }
 
-    /// The one row that carries `[1] … [5]`; density depends on the width.
+    /// The one row that carries `[1] … [6]`; density depends on the width.
     fn tab_row(text: &[String]) -> &String {
         text.iter()
             .find(|line| {
@@ -2228,6 +2486,15 @@ mod tests {
                     tab.number()
                 );
             }
+            if cols >= 125 {
+                for tab in Tab::ALL {
+                    assert!(
+                        tabs.contains(tab.title()),
+                        "full label {:?} missing at {cols}x{rows}: {tabs:?}",
+                        tab.title()
+                    );
+                }
+            }
 
             let normal_rows: Vec<usize> = text
                 .iter()
@@ -2270,9 +2537,10 @@ mod tests {
             let tabs = tab_row(&text);
 
             for tab in Tab::ALL {
-                let label = if cols >= 115 {
+                // Full labels need 125 columns, medium 82; 78 stays compact.
+                let label = if cols >= 125 {
                     tab.title()
-                } else if cols >= 72 {
+                } else if cols >= 82 {
                     tab.medium_title()
                 } else {
                     tab.compact_title()
@@ -2283,7 +2551,59 @@ mod tests {
                     "expected {expected:?} at {cols}x{rows}: {tabs:?}"
                 );
             }
+            assert!(
+                !tabs.contains('‹') && !tabs.contains('›'),
+                "all six tabs fit at {cols}x{rows}: {tabs:?}"
+            );
         }
+    }
+
+    #[test]
+    fn hub_tab_renders_sources_and_progress() {
+        let (cols, rows) = (90u16, 28u16);
+        let (_tmp, mut app, mut terminal) = render_app(cols, rows);
+        app.set_tab(Tab::Hub);
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let text = rows_text(terminal.backend().buffer(), cols, rows).join("\n");
+        assert!(text.contains("Remote Hub"), "hub header missing: {text}");
+        assert!(text.contains("Hub sources"), "hub pane missing: {text}");
+        let source_name = app
+            .hub_sources
+            .first()
+            .map(|source| source.name.clone())
+            .expect("built-in hub sources");
+        assert!(
+            text.contains(&source_name),
+            "hub source {source_name:?} missing: {text}"
+        );
+
+        app.download_progress = Some(DownloadProgress {
+            item_name: "hangover-termux".to_string(),
+            stage: "Downloading".to_string(),
+            percent: Some(40.0),
+            downloaded_bytes: 1024,
+            total_bytes: Some(2048),
+            speed_bps: 512,
+        });
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rows_text(terminal.backend().buffer(), cols, rows).join("\n");
+        assert!(
+            text.contains("Downloading"),
+            "download stage missing: {text}"
+        );
+    }
+
+    #[test]
+    fn drivers_tab_renders_icd_panel() {
+        let (cols, rows) = (90u16, 28u16);
+        let (_tmp, mut app, mut terminal) = render_app(cols, rows);
+        app.set_tab(Tab::Drivers);
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let text = rows_text(terminal.backend().buffer(), cols, rows).join("\n");
+        assert!(text.contains("Drivers"), "drivers pane missing: {text}");
+        assert!(text.contains("ICD Test"), "ICD panel missing: {text}");
     }
 
     #[test]

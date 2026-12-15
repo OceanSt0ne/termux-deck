@@ -522,13 +522,14 @@ conflict on purpose. The data root can also be set with `TERMUX_DECK_HOME`.
 `tdeck tui` (and `tdeck` in a terminal session) opens a dark, bordered
 multi-pane cockpit built on `ratatui`:
 
-* **Left** — a navigation tree for the five views with live counts and running
+* **Left** — a navigation tree for the six views with live counts and running
   dots, plus a summary card: active driver verdict, containers running, RAM use,
   and download/task progress.
 * **Center** — a tabbed workspace: `[1] Launch & Games`, `[2] Containers`,
-  `[3] Drivers & Hub`, `[4] Settings & Tweaks`, `[5] Logs`.
+  `[3] Drivers`, `[4] Settings & Tweaks`, `[5] Remote Hub`, `[6] Logs`.
 * **Right** — a context inspector: container details and quick actions, the
-  selected driver's `vulkaninfo` verdict, or the highlighted Hub release.
+  selected driver's `vulkaninfo` verdict, or the highlighted Remote Hub release
+  and its assets.
 * **Bottom** — a Vim-style status bar with a colored `NORMAL` / `EDIT` /
   `BUSY` pill, the active target (`container · driver · dxvk`) and width-aware
   key hints. On narrow screens it reflows to two lines and abbreviates instead
@@ -539,8 +540,11 @@ The layout is responsive: at `>=120` columns all three panes are visible; at
 the workspace; below `105` columns (portrait phones) the sidebar is hidden by
 default, the workspace and inspector stack, and `z` opens the sidebar as a
 drawer. `i` toggles the inspector between expanded and a compact 3-row strip.
-The tab bar uses full labels from 115 columns, medium labels below that and
-compact labels below 72, and always keeps `[1]`–`[5]` reachable.
+The tab bar uses full labels from 125 columns, medium labels from 82 and
+compact labels below that, and always keeps `[1]`–`[6]` reachable. The tab
+strip spans the full terminal width; `[3] Drivers` owns local driver import and
+ICD tests, while `[5] Remote Hub` is the GitHub Releases browser with cached
+version pickers and download progress.
 
 The TUI exposes every GUI setting inline: container create/clone/delete with
 Windows version, services, drive maps and launch defaults; per-launch runner,
@@ -564,7 +568,8 @@ Terminal keys:
 
 | Key | Action |
 |---|---|
-| `1`..`5` | switch view: Launch & Games, Containers, Drivers & Hub, Settings & Tweaks, Logs |
+| `1`..`6` | switch view: Launch & Games, Containers, Drivers, Settings & Tweaks,
+  Remote Hub, Logs |
 | `Tab` / `Shift+Tab` / `0` | cycle focus: sidebar → workspace → inspector |
 | `Up` / `k`, `Down` / `j` | move through the active list or settings |
 | `Left` / `h`, `Right` / `l` | change a choice or number (`< value >`) |
@@ -577,12 +582,15 @@ Terminal keys:
 | `d` | run the doctor (outside a driver/container list) |
 | `b` | toggle Benchmark HUD on the Launch view |
 | `R` | run the ad-hoc `.exe`, or open its path form |
-| `a` / `e` / `i` / `m` | add / edit / import / Remote Hub (Launch view) |
+| `a` / `e` / `i` / `m` | add / edit / import / switch to `[5] Remote Hub` |
 | `n` | new container (Launch and Containers) |
 | `f` / `w` / `g` / `c` | File Manager / WineCfg / Regedit / Cmd (Containers) |
 | `x` / `X`, `y` / `Y`, `c` / `C` | cycle DXVK / runner / container |
-| `v` / `V` | test the selected driver ICD / open the Hub version picker (Drivers & Hub) |
-| `i` / `r` | install the latest Hub release / refresh releases (Drivers & Hub) |
+| `v` / `Enter` | test the selected driver ICD (Drivers) |
+| `v` / `V` / `Enter` | open the Remote Hub version picker (Hub) |
+| `i` | import a local driver (Drivers) / install the latest release (Hub) |
+| `r` | refresh the driver list (Drivers) / force-refresh releases (Hub) |
+| `H` / `/` | add or enter a custom Hub source (Hub) |
 | `Delete` / `Backspace` | delete the selected game, container, or setting row |
 | `PageUp` / `PageDown` | scroll logs |
 | `F5` | launch the selected game |

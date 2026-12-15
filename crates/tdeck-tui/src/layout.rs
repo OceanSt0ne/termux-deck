@@ -11,6 +11,10 @@ pub const WIDE_MIN_WIDTH: u16 = 120;
 const HEADER_ROWS: u16 = 3;
 /// Short terminals collapse the header to a single row.
 const COMPACT_HEIGHT: u16 = 18;
+/// Frames shorter than this cannot spare a row for the tab strip.
+const MIN_TABS_HEIGHT: u16 = 5;
+/// The tab bar is a single full-width row below the header.
+const TAB_ROWS: u16 = 1;
 
 /// Sidebar width in the wide layout.
 const WIDE_SIDEBAR: u16 = 30;
@@ -48,6 +52,9 @@ pub enum Breakpoint {
 pub struct CockpitLayout {
     pub breakpoint: Breakpoint,
     pub header: Rect,
+    /// Full-width tab bar directly below the header. Zero-height only when the
+    /// frame is too short to spare a row.
+    pub tabs: Rect,
     /// Zero-width when the sidebar is hidden.
     pub sidebar: Rect,
     pub workspace: Rect,
@@ -70,7 +77,8 @@ pub fn breakpoint(area: Rect) -> Breakpoint {
     }
 }
 
-/// Split a frame area into header, sidebar, workspace, inspector and status.
+/// Split a frame area into header, tab bar, sidebar, workspace, inspector and
+/// status.
 ///
 /// `sidebar_open` pins the sidebar in the wide layout and opens the top drawer
 /// in the narrow layout. `inspector_expanded` raises the bottom inspector floor
@@ -82,22 +90,32 @@ pub fn cockpit(area: Rect, sidebar_open: bool, inspector_expanded: bool) -> Cock
     let breakpoint = breakpoint(area);
 
     let header_height = header_height(area);
-    let status_height = status_height(breakpoint, area, header_height);
+    let tabs_height = tabs_height(area);
+    let status_height = status_height(breakpoint, area, header_height, tabs_height);
+    let body_y = area
+        .y
+        .saturating_add(header_height)
+        .saturating_add(tabs_height);
     let body = Rect::new(
         area.x,
-        area.y.saturating_add(header_height),
+        body_y,
         area.width,
         area.height
             .saturating_sub(header_height)
+            .saturating_sub(tabs_height)
             .saturating_sub(status_height),
     );
 
     let header = Rect::new(area.x, area.y, area.width, header_height);
+    let tabs = Rect::new(
+        area.x,
+        area.y.saturating_add(header_height),
+        area.width,
+        tabs_height,
+    );
     let status = Rect::new(
         area.x,
-        area.y
-            .saturating_add(header_height)
-            .saturating_add(body.height),
+        body_y.saturating_add(body.height),
         area.width,
         status_height,
     );
@@ -109,6 +127,7 @@ pub fn cockpit(area: Rect, sidebar_open: bool, inspector_expanded: bool) -> Cock
     };
 
     let header = clamp(header, area);
+    let tabs = clamp(tabs, area);
     let sidebar = clamp(sidebar, area);
     let workspace = clamp(workspace, area);
     let inspector = clamp(inspector, area);
@@ -117,6 +136,7 @@ pub fn cockpit(area: Rect, sidebar_open: bool, inspector_expanded: bool) -> Cock
     CockpitLayout {
         breakpoint,
         header,
+        tabs,
         sidebar,
         workspace,
         inspector,
@@ -136,13 +156,31 @@ fn header_height(area: Rect) -> u16 {
     desired.min(area.height)
 }
 
-/// Status rows that still fit below the header.
-fn status_height(breakpoint: Breakpoint, area: Rect, header_height: u16) -> u16 {
+/// Tab rows for the frame: one normally, zero when the frame is very short.
+fn tabs_height(area: Rect) -> u16 {
+    if area.height < MIN_TABS_HEIGHT {
+        0
+    } else {
+        TAB_ROWS.min(area.height)
+    }
+}
+
+/// Status rows that still fit below the header and tab bar.
+fn status_height(
+    breakpoint: Breakpoint,
+    area: Rect,
+    header_height: u16,
+    tabs_height: u16,
+) -> u16 {
     let desired = match breakpoint {
         Breakpoint::Narrow => 2,
         Breakpoint::Wide | Breakpoint::Medium => 1,
     };
-    desired.min(area.height.saturating_sub(header_height))
+    desired.min(
+        area.height
+            .saturating_sub(header_height)
+            .saturating_sub(tabs_height),
+    )
 }
 
 /// Wide: `sidebar | gutter | workspace | gutter | inspector` (inspector full height).
@@ -325,10 +363,12 @@ mod tests {
     use super::*;
 
     /// Frame sizes exercised by the layout invariants.
-    const SIZES: [(u16, u16); 17] = [
+    const SIZES: [(u16, u16); 19] = [
         (0, 0),
         (1, 1),
         (2, 2),
+        (4, 4),
+        (5, 5),
         (20, 6),
         (40, 8),
         (55, 24),
@@ -363,9 +403,10 @@ mod tests {
             && b.y < a.y.saturating_add(a.height)
     }
 
-    fn regions(layout: &CockpitLayout) -> [(&'static str, Rect); 5] {
+    fn regions(layout: &CockpitLayout) -> [(&'static str, Rect); 6] {
         [
             ("header", layout.header),
+            ("tabs", layout.tabs),
             ("sidebar", layout.sidebar),
             ("workspace", layout.workspace),
             ("inspector", layout.inspector),
@@ -397,11 +438,12 @@ mod tests {
         assert!(layout.show_inspector);
 
         assert_eq!(layout.header, Rect::new(0, 0, 130, 3));
+        assert_eq!(layout.tabs, Rect::new(0, 3, 130, 1));
         assert_eq!(layout.status, Rect::new(0, 35, 130, 1));
         assert_eq!(layout.sidebar.width, 30);
-        assert_eq!(layout.sidebar.height, 32);
+        assert_eq!(layout.sidebar.height, 31);
         assert_eq!(layout.inspector.width, 34);
-        assert_eq!(layout.inspector.height, 32);
+        assert_eq!(layout.inspector.height, 31);
         // Two gutters separate the three columns.
         assert_eq!(
             layout.workspace.x,
@@ -411,8 +453,9 @@ mod tests {
             layout.inspector.x,
             layout.workspace.x + layout.workspace.width + 1
         );
-        assert_eq!(layout.workspace.height, 32);
+        assert_eq!(layout.workspace.height, 31);
         assert_eq!(layout.workspace.width, 64);
+        assert_eq!(layout.tabs.y + layout.tabs.height, layout.workspace.y);
     }
 
     #[test]
@@ -443,8 +486,8 @@ mod tests {
             layout.sidebar.x + layout.sidebar.width + 1
         );
         assert_eq!(layout.workspace.width, 85);
-        // Body is 24 rows: workspace 14, gutter 1, inspector 9 (38%).
-        assert_eq!(layout.workspace.height, 14);
+        // Body is 23 rows: workspace 13, gutter 1, inspector 9 (38%).
+        assert_eq!(layout.workspace.height, 13);
         assert_eq!(layout.inspector.width, 85);
         assert_eq!(layout.inspector.height, 9);
         assert_eq!(layout.inspector.x, layout.workspace.x);
@@ -458,6 +501,7 @@ mod tests {
         );
         assert_eq!(layout.status.height, 1);
         assert_eq!(layout.status.y + layout.status.height, frame.height);
+        assert_eq!(layout.tabs.y + layout.tabs.height, layout.workspace.y);
     }
 
     #[test]
@@ -467,7 +511,7 @@ mod tests {
         assert_eq!(layout.sidebar.width, 0);
         assert_eq!(layout.workspace.x, 0);
         assert_eq!(layout.workspace.width, 110);
-        assert_eq!(layout.workspace.height, 14);
+        assert_eq!(layout.workspace.height, 13);
         assert_eq!(layout.inspector, Rect::new(0, 18, 110, 9));
     }
 
@@ -479,8 +523,8 @@ mod tests {
         assert!(!layout.show_sidebar);
         assert!(layout.show_inspector);
         assert_eq!(layout.sidebar.width, 0);
-        // Header 3, status 2, body 19: workspace 9, gutter 1, inspector 9.
-        assert_eq!(layout.workspace, Rect::new(0, 3, 55, 9));
+        // Header 3, tabs 1, status 2, body 18: workspace 8, gutter 1, inspector 9.
+        assert_eq!(layout.workspace, Rect::new(0, 4, 55, 8));
         assert_eq!(layout.inspector, Rect::new(0, 13, 55, 9));
         assert_eq!(layout.status, Rect::new(0, 22, 55, 2));
     }
@@ -492,9 +536,9 @@ mod tests {
         assert_eq!(layout.breakpoint, Breakpoint::Narrow);
         assert!(layout.show_sidebar);
         assert!(layout.show_inspector);
-        // Body 19 rows; drawer gets 40% (7), rest keeps the bottom inspector.
-        assert_eq!(layout.sidebar, Rect::new(0, 3, 55, 7));
-        assert_eq!(layout.workspace, Rect::new(0, 10, 55, 2));
+        // Body 18 rows; drawer gets 40% (7), rest keeps the bottom inspector.
+        assert_eq!(layout.sidebar, Rect::new(0, 4, 55, 7));
+        assert_eq!(layout.workspace, Rect::new(0, 11, 55, 1));
         assert_eq!(layout.inspector, Rect::new(0, 13, 55, 9));
         assert_eq!(layout.sidebar.y + layout.sidebar.height, layout.workspace.y);
         assert!(!overlaps(layout.sidebar, layout.workspace));
@@ -579,11 +623,11 @@ mod tests {
         let expanded = cockpit(frame, false, true);
         let collapsed = cockpit(frame, false, false);
 
-        // Body 31 rows: expanded inspector 38% (11), compact fixed 3.
+        // Body 30 rows: expanded inspector 38% (11), compact fixed 3.
         assert_eq!(expanded.inspector.height, 11);
         assert_eq!(collapsed.inspector.height, 3);
-        assert_eq!(expanded.workspace.height, 19);
-        assert_eq!(collapsed.workspace.height, 27);
+        assert_eq!(expanded.workspace.height, 18);
+        assert_eq!(collapsed.workspace.height, 26);
         assert!(
             collapsed.workspace.height > expanded.workspace.height,
             "collapsed {:?} must be taller than expanded {:?}",
@@ -598,6 +642,39 @@ mod tests {
         assert_eq!(cockpit(area(130, 17), true, false).header.height, 1);
         assert_eq!(cockpit(area(130, 19), true, false).header.height, 3);
         assert_eq!(cockpit(area(55, 6), true, false).header.height, 1);
+    }
+
+    #[test]
+    fn tabs_span_the_full_width() {
+        for (width, height) in SIZES {
+            let frame = area(width, height);
+            let layout = cockpit(frame, true, true);
+            assert_eq!(layout.tabs.x, frame.x, "at {width}x{height}");
+            assert_eq!(layout.tabs.width, frame.width, "at {width}x{height}");
+            assert_eq!(
+                layout.tabs.y,
+                layout.header.y + layout.header.height,
+                "at {width}x{height}"
+            );
+            if height < MIN_TABS_HEIGHT {
+                assert_eq!(layout.tabs.height, 0, "at {width}x{height}");
+            } else {
+                assert_eq!(layout.tabs.height, 1, "at {width}x{height}");
+                // Wide bodies start immediately below the tab bar.
+                if layout.breakpoint == Breakpoint::Wide && layout.workspace.height > 0 {
+                    assert_eq!(
+                        layout.tabs.y + layout.tabs.height,
+                        layout.workspace.y,
+                        "at {width}x{height}"
+                    );
+                    assert_eq!(
+                        layout.tabs.y + layout.tabs.height,
+                        layout.inspector.y,
+                        "at {width}x{height}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -677,7 +754,7 @@ mod tests {
                 for inspector_expanded in [false, true] {
                     let frame = area(width, height);
                     let layout = cockpit(frame, sidebar_open, inspector_expanded);
-                    let body_top = layout.header.y.saturating_add(layout.header.height);
+                    let body_top = layout.tabs.y.saturating_add(layout.tabs.height);
                     let body_bottom = layout.status.y;
                     for (name, rect) in [
                         ("sidebar", layout.sidebar),
