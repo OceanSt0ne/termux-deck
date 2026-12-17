@@ -501,7 +501,11 @@ impl Tweaks {
         env.insert("BOX64_DYNAREC_FASTNAN".to_string(), bit(b.fastnan));
         env.insert("BOX64_DYNAREC_FASTROUND".to_string(), bit(b.fastround));
         env.insert("BOX64_DYNAREC_X87DOUBLE".to_string(), bit(b.x87double));
-        env.insert("BOX64_DYNAREC_WAIT".to_string(), bit(b.wait));
+        // Only emit when enabled; explicit "0" breaks 32-bit Wine titles and DXVK under
+        // Hangover/Box64 (verified live with AIO Graphics Test, D3D11 via DXVK-Sarek).
+        if b.wait {
+            env.insert("BOX64_DYNAREC_WAIT".to_string(), "1".to_string());
+        }
         env.insert("BOX64_DYNAREC_CALLRET".to_string(), bit(b.callret));
         env.insert(
             "BOX64_DYNAREC_ALIGNED_ATOMICS".to_string(),
@@ -783,7 +787,19 @@ mod tests {
             env.get("BOX64_DYNAREC_FASTNAN").map(String::as_str),
             Some("1")
         );
-        assert_eq!(env.get("BOX64_DYNAREC_WAIT").map(String::as_str), Some("0"));
+        // When wait is disabled, BOX64_DYNAREC_WAIT must not be emitted (explicit "0"
+        // crashes/hangs 32-bit Wine titles and DXVK under Hangover/Box64).
+        if b.wait {
+            assert_eq!(
+                env.get("BOX64_DYNAREC_WAIT").map(String::as_str),
+                Some("1")
+            );
+        } else {
+            assert!(
+                env.get("BOX64_DYNAREC_WAIT").is_none(),
+                "BOX64_DYNAREC_WAIT should be omitted when wait is disabled"
+            );
+        }
         assert_eq!(env.get("WINEESYNC").map(String::as_str), Some("1"));
         assert_eq!(
             env.get("STAGING_SHARED_MEMORY").map(String::as_str),

@@ -705,6 +705,8 @@ tdeck run witcher3 --x11-backend termux-x11-extra
 tdeck container desktop witcher --x11-backend termux-x11
 ```
 
+**⚠️ BOX64_DYNAREC_WAIT**: only emit `1` when the tweak is enabled; omitting it entirely when disabled prevents crashes/hangs in 32-bit Wine titles and DXVK under Hangover/Box64 (verified live with AIO Graphics Test, D3D11 via DXVK-Sarek). Do **not** set `wait=0` explicitly — an explicit `0` value is what breaks titles.
+
 ## Drivers
 
 A driver is a directory under `drivers/<name>/` with a `lib/` folder that owns

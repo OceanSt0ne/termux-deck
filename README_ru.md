@@ -745,6 +745,8 @@ tdeck run witcher3 --x11-backend termux-x11-extra
 tdeck container desktop witcher --x11-backend termux-x11
 ```
 
+**⚠️ BOX64_DYNAREC_WAIT**: только emit `1` когда твик включен; при отключении entirely избегает крашей/висаний 32-bit Wine titles и DXVK under Hangover/Box64 (проверено живо с AIO Graphics Test, D3D11 через DXVK-Sarek). Не задавайте `wait=0` явно — именно эксплицитный `0` ломает титулы.
+
 ## Драйверы
 
 Драйвер — это каталог `drivers/<name>/` с папкой `lib/`, где лежит Vulkan ICD:
