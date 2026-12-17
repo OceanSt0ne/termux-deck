@@ -23,8 +23,9 @@ use tdeck_core::discover::{auto_discover, import_path};
 use tdeck_core::drivers::scan_drivers;
 use tdeck_core::dxvk::scan_dxvk;
 use tdeck_core::hub::{
-    available_sources, builtin_sources, DownloadProgress, HubClient, HubKind, HubSource,
-    ReleaseVersion,
+    available_sources, builtin_sources, catalog_entries_to_releases, fetch_source_catalog_cached,
+    filter_catalog, source_is_catalog, CatalogCategory, CatalogEntry, DownloadProgress, HubClient,
+    HubKind, HubSource, ReleaseVersion,
 };
 use tdeck_core::launch::launch_game;
 use tdeck_core::models::validate_resolution;
@@ -245,6 +246,7 @@ pub enum SearchField {
     Games,
     Containers,
     Drivers,
+    Hub,
 }
 
 const SECTION_CONTAINER: &str = "Container";
@@ -626,6 +628,10 @@ pub struct App {
     pub dxvk: Vec<DxvkProfile>,
     pub hub_sources: Vec<HubSource>,
     pub selected_hub: usize,
+    pub hub_category: CatalogCategory,
+    pub hub_search: String,
+    pub hub_catalog: Vec<CatalogEntry>,
+    hub_catalog_source: Option<String>,
     pub version_picker: Option<VersionPicker>,
     pub tab: Tab,
     pub focus: Pane,
@@ -728,6 +734,10 @@ impl App {
             dxvk,
             hub_sources,
             selected_hub: 0,
+            hub_category: CatalogCategory::All,
+            hub_search: String::new(),
+            hub_catalog: Vec::new(),
+            hub_catalog_source: None,
             version_picker: None,
             tab: Tab::Launch,
             focus: Pane::Workspace,
@@ -819,6 +829,62 @@ impl App {
         self.hub_sources.get(self.selected_hub)
     }
 
+    pub fn hub_category_label(&self) -> &'static str {
+        self.hub_category.label()
+    }
+
+    /// Advance the catalogue category filter and reload the selected source.
+    pub fn cycle_hub_category(&mut self) {
+        let categories = CatalogCategory::ALL;
+        let index = categories
+            .iter()
+            .position(|category| *category == self.hub_category)
+            .unwrap_or(0);
+        self.hub_category = categories[(index + 1) % categories.len()];
+        self.reload_hub_catalog(false);
+    }
+
+    /// Filtered catalogue entries for the selected source, or empty when the
+    /// selected source is not a catalogue.
+    pub fn filtered_hub_catalog(&self) -> Vec<CatalogEntry> {
+        let Some(source) = self.selected_hub_source() else {
+            return Vec::new();
+        };
+        if !source_is_catalog(source) {
+            return Vec::new();
+        }
+        filter_catalog(&self.hub_catalog, self.hub_category, &self.hub_search)
+    }
+
+    /// Fetch and cache the selected catalogue source's entries.
+    pub fn reload_hub_catalog(&mut self, force: bool) {
+        let Some(source) = self.selected_hub_source().cloned() else {
+            self.hub_catalog.clear();
+            self.hub_catalog_source = None;
+            return;
+        };
+        if !source_is_catalog(&source) {
+            self.hub_catalog.clear();
+            self.hub_catalog_source = None;
+            return;
+        }
+        match fetch_source_catalog_cached(&self.paths, &source, force) {
+            Ok(entries) => {
+                self.hub_catalog = entries;
+                self.hub_catalog_source = Some(source.name);
+            }
+            Err(err) => {
+                self.hub_catalog.clear();
+                self.hub_catalog_source = None;
+                self.status = format!("catalog lookup failed: {err}");
+                self.push_log(format!(
+                    "hub: catalog lookup failed for '{}': {err}",
+                    source.name
+                ));
+            }
+        }
+    }
+
     pub fn select_next(&mut self) {
         if !self.games.is_empty() {
             self.selected = (self.selected + 1).min(self.games.len() - 1);
@@ -857,14 +923,22 @@ impl App {
 
     /// Move the hub highlight down, clamped to the last entry.
     pub fn select_hub_next(&mut self) {
+        let previous = self.selected_hub;
         if !self.hub_sources.is_empty() {
             self.selected_hub = (self.selected_hub + 1).min(self.hub_sources.len() - 1);
+        }
+        if self.selected_hub != previous {
+            self.reload_hub_catalog(false);
         }
     }
 
     /// Move the hub highlight up, clamped at zero.
     pub fn select_hub_previous(&mut self) {
+        let previous = self.selected_hub;
         self.selected_hub = self.selected_hub.saturating_sub(1);
+        if self.selected_hub != previous {
+            self.reload_hub_catalog(false);
+        }
     }
 
     /// Move the highlight for the active tab. Logs has no list.
@@ -897,6 +971,9 @@ impl App {
         self.search_focus = None;
         if tab == Tab::Containers {
             self.refresh_container_statuses();
+        }
+        if tab == Tab::Hub {
+            self.reload_hub_catalog(false);
         }
         self.clamp_selection();
         self.rebuild_settings();
@@ -1342,6 +1419,7 @@ impl App {
 
     /// Re-run the selected hub source's release lookup, bypassing the cache.
     pub fn refresh_selected_hub_versions(&mut self) {
+        self.reload_hub_catalog(true);
         self.open_version_picker_with_refresh(true);
     }
 
@@ -1362,8 +1440,54 @@ impl App {
                 }
             },
         };
-        let paths = self.paths.clone();
         let name = source.name.clone();
+        if source_is_catalog(&source) {
+            let entries = if self.hub_catalog_source.as_deref() == Some(name.as_str()) {
+                self.hub_catalog.clone()
+            } else {
+                match fetch_source_catalog_cached(&self.paths, &source, force_refresh) {
+                    Ok(entries) => {
+                        self.hub_catalog = entries.clone();
+                        self.hub_catalog_source = Some(name.clone());
+                        entries
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        self.hub_catalog.clear();
+                        self.hub_catalog_source = None;
+                        self.version_picker = Some(VersionPicker {
+                            source,
+                            versions: Vec::new(),
+                            selected: 0,
+                            loading: false,
+                            error: Some(message.clone()),
+                        });
+                        self.status = "release lookup failed — see Logs".to_string();
+                        self.push_log(format!("release lookup failed: {message}"));
+                        return;
+                    }
+                }
+            };
+            let filtered = filter_catalog(&entries, self.hub_category, &self.hub_search);
+            let versions = catalog_entries_to_releases(&filtered);
+            let count = versions.len();
+            self.version_picker = Some(VersionPicker {
+                source,
+                versions,
+                selected: 0,
+                loading: false,
+                error: None,
+            });
+            let message = if count == 0 {
+                format!("no releases for {name}")
+            } else {
+                format!("{count} releases for {name}")
+            };
+            self.status = message.clone();
+            self.push_log(format!("hub: {message}"));
+            return;
+        }
+        let paths = self.paths.clone();
         let (tx, rx) = mpsc::channel();
 
         self.version_picker = Some(VersionPicker {
@@ -2744,6 +2868,7 @@ impl App {
         self.hub_sources = available_sources(&self.paths);
         self.refresh_container_statuses();
         self.clamp_selection();
+        self.reload_hub_catalog(false);
         self.rebuild_settings();
     }
 
@@ -3179,6 +3304,18 @@ impl App {
                     .and_then(|c| c.default_dxvk.clone())
             })
             .unwrap_or_else(|| "none".to_string());
+        let container_default_env = target_container
+            .as_ref()
+            .map(|container| container.default_env.clone())
+            .unwrap_or_default();
+        let vkd3d = container_default_env
+            .get("TDECK_VKD3D")
+            .cloned()
+            .unwrap_or_else(|| "none".to_string());
+        let translator = container_default_env
+            .get("TDECK_TRANSLATOR")
+            .cloned()
+            .unwrap_or_else(|| "none".to_string());
         let resolution = self.active_resolution();
         let x11 = self.active_x11();
         let services = target_container
@@ -3239,6 +3376,21 @@ impl App {
             dxvk,
             SettingKind::Choice,
             "DXVK build; none disables managed DXVK".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "VKD3D".to_string(),
+            vkd3d,
+            SettingKind::Choice,
+            "VKD3D-Proton d3d12 injection component; none disables it".to_string(),
+        );
+        push(
+            SECTION_CONTAINER,
+            "Translator".to_string(),
+            translator,
+            SettingKind::Choice,
+            "x86 translator: WOWBox64 · FEXCore or a component under translators/"
+                .to_string(),
         );
         push(
             SECTION_CONTAINER,
@@ -3674,6 +3826,24 @@ impl App {
             (SECTION_CONTAINER, "Driver") => self.container_driver_choices(),
             (SECTION_CONTAINER, "Runner") => self.container_runner_choices(),
             (SECTION_CONTAINER, "DXVK") => self.dxvk_choices(),
+            (SECTION_CONTAINER, "VKD3D") => {
+                let mut choices = vec!["none".to_string()];
+                choices.extend(component_dirs(&tdeck_core::archive::vkd3d_dir(&self.paths)));
+                choices
+            }
+            (SECTION_CONTAINER, "Translator") => {
+                let mut choices = vec![
+                    "none".to_string(),
+                    "wowbox64".to_string(),
+                    "fexcore".to_string(),
+                ];
+                for name in component_dirs(&tdeck_core::archive::translators_dir(&self.paths)) {
+                    if !choices.iter().any(|choice| choice == &name) {
+                        choices.push(name);
+                    }
+                }
+                choices
+            }
             (SECTION_CONTAINER, "Resolution") => RESOLUTIONS
                 .iter()
                 .map(|value| (*value).to_string())
@@ -3938,6 +4108,20 @@ impl App {
                         result,
                         format!("container '{name}' dxvk → {value}"),
                     );
+                }
+            }
+            "VKD3D" => {
+                if value == "none" {
+                    self.remove_env_value(false, "TDECK_VKD3D");
+                } else {
+                    self.set_env_value(false, "TDECK_VKD3D", value);
+                }
+            }
+            "Translator" => {
+                if value == "none" {
+                    self.remove_env_value(false, "TDECK_TRANSLATOR");
+                } else {
+                    self.set_env_value(false, "TDECK_TRANSLATOR", value);
                 }
             }
             "Resolution" => {
@@ -4712,7 +4896,7 @@ impl App {
             }
             KeyCode::Char('t') => self.open_tweaks_editor(),
             KeyCode::Char('T') => self.next_tab(),
-            KeyCode::Char('/') if self.tab != Tab::Hub => self.focus_search(),
+            KeyCode::Char('/') => self.focus_search(),
             KeyCode::Char('r')
                 if matches!(
                     self.tab,
@@ -4810,8 +4994,8 @@ impl App {
                 self.open_version_picker()
             }
             KeyCode::Char('i') if self.tab == Tab::Hub => self.install_selected_hub_source(),
+            KeyCode::Char('c') if self.tab == Tab::Hub => self.cycle_hub_category(),
             KeyCode::Char('H') if self.tab == Tab::Hub => self.open_modal(FormKind::Hub),
-            KeyCode::Char('/') if self.tab == Tab::Hub => self.open_modal(FormKind::Hub),
             KeyCode::F(5) => self.request_launch(),
             KeyCode::F(1) => self.help_open = true,
             _ => {}
@@ -4842,6 +5026,7 @@ impl App {
             SearchField::Games => Some(&mut self.game_search),
             SearchField::Containers => Some(&mut self.container_search),
             SearchField::Drivers => Some(&mut self.driver_search),
+            SearchField::Hub => Some(&mut self.hub_search),
         }
     }
 
@@ -4850,8 +5035,10 @@ impl App {
             Tab::Launch => self.search_focus = Some(SearchField::Games),
             Tab::Containers => self.search_focus = Some(SearchField::Containers),
             Tab::Drivers => self.search_focus = Some(SearchField::Drivers),
-            Tab::Settings | Tab::Hub | Tab::Logs => {
-                self.status = "search is available on Launch, Containers and Drivers".to_string()
+            Tab::Hub => self.search_focus = Some(SearchField::Hub),
+            Tab::Settings | Tab::Logs => {
+                self.status =
+                    "search is available on Launch, Containers, Drivers and Hub".to_string()
             }
         }
     }
@@ -5544,6 +5731,26 @@ fn hub_choice(
     Err("source must be a built-in name, owner/repo, or URL".to_string())
 }
 
+/// Sorted directory names directly under `dir`; a missing directory is empty.
+fn component_dirs(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_type()
+                        .map(|kind| kind.is_dir())
+                        .unwrap_or(false)
+                })
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// Next/previous entry in a name list, starting at the first when unknown.
 fn step(names: &[String], current: &str, forward: bool) -> String {
     let count = names.len();
@@ -5927,6 +6134,150 @@ mod tests {
                 "unexpected builtin hub source {name}"
             );
         }
+    }
+
+    #[test]
+    fn hub_category_cycles_and_filters_catalog() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let before_label = app.hub_category_label();
+        app.cycle_hub_category();
+        assert_ne!(app.hub_category_label(), before_label);
+        assert_eq!(app.hub_category_label(), CatalogCategory::GpuDrivers.label());
+
+        let catalog_index = app
+            .hub_sources
+            .iter()
+            .position(source_is_catalog)
+            .expect("a built-in catalog source");
+        app.selected_hub = catalog_index;
+        app.hub_category = CatalogCategory::All;
+        app.hub_catalog = vec![
+            CatalogEntry {
+                content_type: "DXVK".to_string(),
+                name: "dxvk-2.4".to_string(),
+                version_code: "1".to_string(),
+                url: "https://example.invalid/dxvk.zip".to_string(),
+                channel: Some("stable".to_string()),
+            },
+            CatalogEntry {
+                content_type: "VKD3D".to_string(),
+                name: "vkd3d-2.12".to_string(),
+                version_code: "2".to_string(),
+                url: "https://example.invalid/vkd3d.zip".to_string(),
+                channel: None,
+            },
+        ];
+
+        app.hub_category = CatalogCategory::Dxvk;
+        let dxvk = app.filtered_hub_catalog();
+        assert_eq!(dxvk.len(), 1);
+        assert_eq!(dxvk[0].name, "dxvk-2.4");
+
+        app.hub_category = CatalogCategory::Vkd3d;
+        let vkd3d = app.filtered_hub_catalog();
+        assert_eq!(vkd3d.len(), 1);
+        assert_eq!(vkd3d[0].name, "vkd3d-2.12");
+
+        app.hub_category = CatalogCategory::All;
+        app.hub_search = "DXVK".to_string();
+        let searched = app.filtered_hub_catalog();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].name, "dxvk-2.4");
+
+        // Non-catalog sources never expose catalog entries.
+        app.selected_hub = 0;
+        assert!(!source_is_catalog(&app.hub_sources[0]));
+        assert!(app.filtered_hub_catalog().is_empty());
+    }
+
+    #[test]
+    fn hub_search_focus_edits_query() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.select_tab(Tab::Hub);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(app.search_focus, Some(SearchField::Hub));
+        assert_eq!(app.mode(), Mode::Edit);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.hub_search, "dx");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.hub_search, "d");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.search_focus, None);
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn container_settings_include_vkd3d_and_translator() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        let vkd3d_dir = tdeck_core::archive::vkd3d_dir(&app.paths);
+        std::fs::create_dir_all(vkd3d_dir.join("vkd3d-b")).unwrap();
+        std::fs::create_dir_all(vkd3d_dir.join("vkd3d-a")).unwrap();
+        std::fs::write(vkd3d_dir.join("not-a-dir"), b"file").unwrap();
+        let translators_dir = tdeck_core::archive::translators_dir(&app.paths);
+        std::fs::create_dir_all(translators_dir.join("wowbox64")).unwrap();
+        std::fs::create_dir_all(translators_dir.join("custom-translator")).unwrap();
+
+        app.select_tab(Tab::Settings);
+        let row = |app: &App, label: &str| {
+            app.settings_rows
+                .iter()
+                .find(|row| row.section == SECTION_CONTAINER && row.label == label)
+                .unwrap_or_else(|| panic!("missing container setting {label}"))
+                .clone()
+        };
+        assert_eq!(row(&app, "VKD3D").value, "none");
+        assert_eq!(row(&app, "Translator").value, "none");
+
+        assert_eq!(
+            app.setting_choices(SECTION_CONTAINER, "VKD3D"),
+            vec![
+                "none".to_string(),
+                "vkd3d-a".to_string(),
+                "vkd3d-b".to_string()
+            ]
+        );
+        let translators = app.setting_choices(SECTION_CONTAINER, "Translator");
+        assert_eq!(
+            translators,
+            vec![
+                "none".to_string(),
+                "wowbox64".to_string(),
+                "fexcore".to_string(),
+                "custom-translator".to_string()
+            ]
+        );
+
+        app.apply_setting_value(
+            SECTION_CONTAINER,
+            "VKD3D",
+            "vkd3d-a".to_string(),
+        );
+        app.apply_setting_value(
+            SECTION_CONTAINER,
+            "Translator",
+            "fexcore".to_string(),
+        );
+        let info = load_container(&app.paths, "default").unwrap();
+        assert_eq!(
+            info.default_env.get("TDECK_VKD3D").map(String::as_str),
+            Some("vkd3d-a")
+        );
+        assert_eq!(
+            info.default_env.get("TDECK_TRANSLATOR").map(String::as_str),
+            Some("fexcore")
+        );
+        assert_eq!(row(&app, "VKD3D").value, "vkd3d-a");
+        assert_eq!(row(&app, "Translator").value, "fexcore");
+
+        app.apply_setting_value(SECTION_CONTAINER, "VKD3D", "none".to_string());
+        let info = load_container(&app.paths, "default").unwrap();
+        assert!(!info.default_env.contains_key("TDECK_VKD3D"));
+        assert_eq!(
+            info.default_env.get("TDECK_TRANSLATOR").map(String::as_str),
+            Some("fexcore")
+        );
+        assert_eq!(row(&app, "VKD3D").value, "none");
     }
 
     #[test]

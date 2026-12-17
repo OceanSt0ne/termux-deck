@@ -13,7 +13,7 @@ use crate::app::{
 use crate::layout::{self, Breakpoint};
 use crate::theme::{Theme, BRAND};
 use crate::widgets;
-use tdeck_core::hub::{DownloadProgress, HubSource, ReleaseVersion};
+use tdeck_core::hub::{source_is_catalog, DownloadProgress, HubSource, ReleaseVersion};
 
 /// Upper bound for ICD test output lines shown in the driver inspector.
 const MAX_DRIVER_OUTPUT_LINES: usize = 10;
@@ -813,7 +813,11 @@ fn draw_hub_tab(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 {
         return;
     }
-    let mut constraints = vec![Constraint::Length(1), Constraint::Min(4)];
+    let mut constraints = vec![
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
+    ];
     if app.download_progress.is_some() {
         constraints.push(Constraint::Length(1));
     }
@@ -837,10 +841,11 @@ fn draw_hub_tab(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ])),
         rows[0],
     );
+    frame.render_widget(Paragraph::new(hub_filter_line(app, theme)), rows[1]);
 
-    draw_hub(frame, rows[1], app, theme);
+    draw_hub(frame, rows[2], app, theme);
 
-    let mut row = 2;
+    let mut row = 3;
     if let Some(progress) = &app.download_progress {
         let line = Line::from(vec![
             Span::styled(
@@ -857,6 +862,36 @@ fn draw_hub_tab(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if let Some(picker) = &app.version_picker {
         draw_version_summary(frame, rows[row], picker, theme);
     }
+}
+
+fn hub_filter_line(app: &App, theme: &Theme) -> Line<'static> {
+    let focused = matches!(app.search_focus, Some(crate::app::SearchField::Hub));
+    let mut search = if app.hub_search.is_empty() {
+        "—".to_string()
+    } else {
+        app.hub_search.clone()
+    };
+    if focused {
+        search.push('▌');
+    }
+    Line::from(vec![
+        Span::styled(" Category: ", Style::default().fg(theme.accent)),
+        Span::styled(
+            app.hub_category_label().to_string(),
+            Style::default()
+                .fg(theme.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  Search: ", Style::default().fg(theme.accent)),
+        Span::styled(
+            search,
+            Style::default().fg(if focused { theme.text } else { theme.dim }),
+        ),
+        Span::styled(
+            "  [c category · / search]",
+            Style::default().fg(theme.dim),
+        ),
+    ])
 }
 
 /// Four-row inline summary of the open release picker.
@@ -918,6 +953,32 @@ fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 {
         return;
     }
+    let is_catalog = app
+        .selected_hub_source()
+        .is_some_and(source_is_catalog);
+    if !is_catalog {
+        draw_hub_sources(frame, area, app, theme, true);
+        return;
+    }
+    let source_height = (app.hub_sources.len() as u16 + 2)
+        .clamp(4, (area.height / 2).max(4))
+        .min(area.height);
+    let rows = Layout::vertical([Constraint::Length(source_height), Constraint::Min(0)])
+        .split(area);
+    draw_hub_sources(frame, rows[0], app, theme, false);
+    draw_hub_catalog(frame, rows[1], app, theme);
+}
+
+fn draw_hub_sources(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    theme: &Theme,
+    show_footer: bool,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     let block = widgets::pane(
         &format!("Hub sources ({})", app.hub_sources.len()),
         false,
@@ -928,7 +989,19 @@ fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let rows = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(inner);
+    let list_area = if show_footer {
+        let rows = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Enter/v versions · i install · r refresh · c category · / search · H add source",
+                Style::default().fg(theme.dim),
+            ))),
+            rows[1],
+        );
+        rows[0]
+    } else {
+        inner
+    };
     let items: Vec<ListItem> = app
         .hub_sources
         .iter()
@@ -959,7 +1032,7 @@ fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 "No hub sources. Press H to add one.",
                 theme,
             )),
-            rows[0],
+            list_area,
         );
     } else {
         let list = List::new(items)
@@ -971,12 +1044,81 @@ fn draw_hub(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             )
             .highlight_symbol("▸ ");
         let mut state = ListState::default().with_selected(Some(app.selected_hub));
+        frame.render_stateful_widget(list, list_area, &mut state);
+    }
+}
+
+fn draw_hub_catalog(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let filtered = app.filtered_hub_catalog();
+    let total = app.hub_catalog.len();
+    let block = widgets::pane(
+        &format!("Catalog ({} of {})", filtered.len(), total),
+        false,
+        theme,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    if filtered.is_empty() {
+        let message = if total == 0 {
+            "Press r to load catalog"
+        } else {
+            "No catalog entries match this filter."
+        };
+        frame.render_widget(
+            Paragraph::new(widgets::empty_state(message, theme)),
+            rows[0],
+        );
+    } else {
+        let window = rows[0].height.max(1) as usize;
+        let items: Vec<ListItem> = filtered
+            .iter()
+            .take(window)
+            .map(|entry| {
+                let mut spans = vec![
+                    Span::styled(
+                        format!("[{}]", entry.content_type),
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        entry.name.clone(),
+                        Style::default()
+                            .fg(theme.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if let Some(channel) = entry
+                    .channel
+                    .as_deref()
+                    .filter(|channel| !channel.trim().is_empty())
+                {
+                    spans.push(Span::styled(
+                        format!(" ({channel})"),
+                        Style::default().fg(theme.dim),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        let mut state = ListState::default().with_selected(Some(0));
         frame.render_stateful_widget(list, rows[0], &mut state);
     }
-
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Enter/v versions · i install · r refresh · H add source · / custom source",
+            "Enter/v versions · i install · r reload · c category · / search",
             Style::default().fg(theme.dim),
         ))),
         rows[1],
@@ -1912,6 +2054,8 @@ fn status_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             hints.push(("Enter", "versions"));
             hints.push(("i", "install"));
             hints.push(("r", "refresh"));
+            hints.push(("c", "category"));
+            hints.push(("/", "search"));
             hints.push(("H", "source"));
         }
         Tab::Logs => {

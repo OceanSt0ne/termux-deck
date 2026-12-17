@@ -130,6 +130,10 @@ fn find_adrenotools_library(dir: &Path) -> Option<PathBuf> {
 /// exact source, so the compiler only runs when that content changes or the
 /// wrapper is missing.
 pub fn ensure_wrapper(paths: &DeckPaths) -> Result<PathBuf> {
+    ensure_wrapper_with_source(paths, WRAPPER_SOURCE)
+}
+
+fn ensure_wrapper_with_source(paths: &DeckPaths, source: &str) -> Result<PathBuf> {
     let runtime = paths.root().join("runtime");
     fs::create_dir_all(&runtime)
         .map_err(|e| Error::io(format!("create {}", runtime.display()), e))?;
@@ -140,11 +144,11 @@ pub fn ensure_wrapper(paths: &DeckPaths) -> Result<PathBuf> {
     let marker = runtime.join("adpkg-icd.src");
 
     let marker_current = fs::read_to_string(&marker)
-        .map(|existing| existing == WRAPPER_SOURCE)
+        .map(|existing| existing == source)
         .unwrap_or(false);
     if !destination.is_file() || !marker_current {
-        compile_wrapper(&runtime, &destination)?;
-        atomic_write(&marker, WRAPPER_SOURCE)?;
+        compile_wrapper(&runtime, &destination, source)?;
+        atomic_write(&marker, source)?;
     }
 
     // The driver NEEDs `libnativewindow.so`; alias it to the wrapper so its AHB
@@ -162,7 +166,7 @@ pub fn ensure_wrapper(paths: &DeckPaths) -> Result<PathBuf> {
     Ok(destination)
 }
 
-fn compile_wrapper(runtime: &Path, destination: &Path) -> Result<()> {
+fn compile_wrapper(runtime: &Path, destination: &Path, source_text: &str) -> Result<()> {
     let compiler = crate::runners::which("cc")
         .or_else(|| crate::runners::which("clang"))
         .ok_or_else(|| {
@@ -173,7 +177,7 @@ fn compile_wrapper(runtime: &Path, destination: &Path) -> Result<()> {
         })?;
 
     let source = runtime.join(format!("adpkg-icd-{}.c", std::process::id()));
-    atomic_write(&source, WRAPPER_SOURCE)?;
+    atomic_write(&source, source_text)?;
     let output = Command::new(&compiler)
         .arg("-shared")
         .arg("-fPIC")
@@ -343,6 +347,12 @@ pub fn environment(
             ld.push(parent);
         }
     }
+    // Qualcomm AdrenoTools drivers NEED vendor HAL libraries that live in
+    // `/vendor/lib64`; that directory is not searched by default in Termux.
+    let vendor_lib = Path::new("/vendor/lib64");
+    if vendor_lib.is_dir() {
+        ld.push(vendor_lib.to_path_buf());
+    }
     ld.push(prefix.join("lib"));
     let ld_refs: Vec<&Path> = ld.iter().map(PathBuf::as_path).collect();
     env.insert(
@@ -504,6 +514,35 @@ mod tests {
 
         // A second call is cached and still succeeds.
         assert_eq!(ensure_wrapper(&paths).unwrap(), wrapper);
+    }
+
+    #[test]
+    fn wrapper_rebuilds_when_source_changes() {
+        if crate::runners::which("cc").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        const SOURCE_A: &str = "int tdeck_wrapper_source_a(void) { return 1; }";
+        const SOURCE_B: &str = "int tdeck_wrapper_source_b(void) { return 2; }";
+
+        let wrapper = ensure_wrapper_with_source(&paths, SOURCE_A).expect("source A compiled");
+        let bytes_a = fs::read(&wrapper).unwrap();
+        assert!(bytes_a
+            .windows("tdeck_wrapper_source_a".len())
+            .any(|window| window == b"tdeck_wrapper_source_a"));
+        let marker = paths.root().join("runtime/adpkg-icd.src");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), SOURCE_A);
+
+        let wrapper = ensure_wrapper_with_source(&paths, SOURCE_B).expect("source B compiled");
+        let bytes_b = fs::read(&wrapper).unwrap();
+        assert!(bytes_b
+            .windows("tdeck_wrapper_source_b".len())
+            .any(|window| window == b"tdeck_wrapper_source_b"));
+        assert!(!bytes_b
+            .windows("tdeck_wrapper_source_a".len())
+            .any(|window| window == b"tdeck_wrapper_source_a"));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), SOURCE_B);
     }
 
     #[test]

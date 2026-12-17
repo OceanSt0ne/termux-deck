@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adpkg;
+pub mod archive;
 pub mod bootstrap;
 pub mod config;
 pub mod container_runner;
@@ -16,6 +17,7 @@ pub mod dxvk;
 pub mod env;
 pub mod error;
 pub mod hub;
+pub mod inject;
 pub mod launch;
 pub mod models;
 pub mod paths;

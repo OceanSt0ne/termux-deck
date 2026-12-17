@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::models::{validate_id, RunnerKind};
-use crate::paths::DeckPaths;
+use crate::paths::{prefix_dir, DeckPaths};
 use crate::util::{copy_dir_all, ensure_symlink};
 
 /// Architecture of an ELF executable, as recorded in its header.
@@ -55,6 +55,165 @@ pub fn detect_binary_arch(path: &Path) -> Option<BinaryArch> {
     })
 }
 
+fn read_uint(bytes: &[u8], offset: usize, width: usize, little_endian: bool) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(width)?)?;
+    let mut value = 0u64;
+    if little_endian {
+        for (index, byte) in slice.iter().enumerate() {
+            value |= (*byte as u64) << (index * 8);
+        }
+    } else {
+        for byte in slice {
+            value = (value << 8) | (*byte as u64);
+        }
+    }
+    Some(value)
+}
+
+/// Read the `PT_INTERP` string of an ELF64 or ELF32 executable.
+///
+/// Returns `None` for non-ELF files, scripts, unreadable paths and binaries
+/// without an interpreter segment.
+pub fn elf_interpreter(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut ident = [0u8; 16];
+    file.read_exact(&mut ident).ok()?;
+    if !ident.starts_with(b"\x7fELF") {
+        return None;
+    }
+    let is64 = match ident[4] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let little_endian = match ident[5] {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let header_len = if is64 { 64usize } else { 52usize };
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut header = vec![0u8; header_len];
+    file.read_exact(&mut header).ok()?;
+
+    let (phoff, phentsize, phnum, min_phentsize) = if is64 {
+        (
+            read_uint(&header, 32, 8, little_endian)?,
+            read_uint(&header, 54, 2, little_endian)? as usize,
+            read_uint(&header, 56, 2, little_endian)? as usize,
+            56usize,
+        )
+    } else {
+        (
+            read_uint(&header, 28, 4, little_endian)?,
+            read_uint(&header, 42, 2, little_endian)? as usize,
+            read_uint(&header, 44, 2, little_endian)? as usize,
+            32usize,
+        )
+    };
+    if phentsize < min_phentsize || phnum == 0 || phnum > 1024 {
+        return None;
+    }
+
+    for index in 0..phnum {
+        let offset = phoff.checked_add((index as u64).checked_mul(phentsize as u64)?)?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut entry = vec![0u8; phentsize];
+        file.read_exact(&mut entry).ok()?;
+        let p_type = read_uint(&entry, 0, 4, little_endian)?;
+        if p_type != 3 {
+            continue;
+        }
+        let (p_offset, p_filesz) = if is64 {
+            (
+                read_uint(&entry, 8, 8, little_endian)?,
+                read_uint(&entry, 32, 8, little_endian)?,
+            )
+        } else {
+            (
+                read_uint(&entry, 4, 4, little_endian)?,
+                read_uint(&entry, 16, 4, little_endian)?,
+            )
+        };
+        let len = p_filesz.min(4096) as usize;
+        if len == 0 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(p_offset)).ok()?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes).ok()?;
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        let value = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+        return if value.is_empty() { None } else { Some(value) };
+    }
+    None
+}
+
+/// Is this ELF interpreter Termux's glibc loader rather than Android's Bionic?
+fn is_glibc_interpreter(interpreter: &str) -> bool {
+    let interpreter = interpreter.trim();
+    if interpreter.is_empty() {
+        return false;
+    }
+    if interpreter.contains("/system/bin/linker") {
+        return false;
+    }
+    if interpreter.starts_with("/system") || interpreter.contains("/system/") {
+        return false;
+    }
+    interpreter.contains("ld-linux")
+}
+
+/// Loader prefix for a glibc-linked program, using Termux's glibc loader.
+///
+/// Returns `None` when the program is native (Bionic/script/not ELF), not
+/// glibc-linked, or when the glibc loader is not installed.
+fn glibc_prefix(program: &Path) -> Option<Vec<String>> {
+    let interpreter = elf_interpreter(program)?;
+    if !is_glibc_interpreter(&interpreter) {
+        return None;
+    }
+    let prefix = prefix_dir();
+    let loader = prefix.join("glibc/lib/ld-linux-aarch64.so.1");
+    if !loader.is_file() {
+        return None;
+    }
+    let mut libs: Vec<String> = Vec::new();
+    if let Some(parent) = program.parent() {
+        for dir in [
+            parent.join("../lib"),
+            parent.join("../lib64"),
+            prefix.join("glibc/lib"),
+        ] {
+            if !dir.is_dir() {
+                continue;
+            }
+            let value = dir.to_string_lossy().to_string();
+            if !value.is_empty() && !libs.contains(&value) {
+                libs.push(value);
+            }
+        }
+    }
+    Some(vec![
+        loader.to_string_lossy().to_string(),
+        "--inhibit-cache".to_string(),
+        "--library-path".to_string(),
+        libs.join(":"),
+        program.to_string_lossy().to_string(),
+    ])
+}
+
+/// Prefix for a program that may be glibc-linked: returns `[ld_loader, "--inhibit-cache", "--library-path", libs, program]`
+/// when the program needs Termux's glibc loader, otherwise `[program]`.
+pub fn program_with_loader(program: &Path) -> Vec<String> {
+    glibc_prefix(program).unwrap_or_else(|| vec![program.to_string_lossy().to_string()])
+}
+
 /// Everything needed to start Wine for a game.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WineRuntime {
@@ -72,25 +231,48 @@ pub struct WineRuntime {
 }
 
 impl WineRuntime {
-    /// Command line prefix: `[wrapper] wine`.
+    /// Command line prefix: `[wrapper] wine`, with Termux's glibc loader in
+    /// front of whichever binary is glibc-linked.
     pub fn command_prefix(&self) -> Vec<String> {
-        let mut parts = Vec::new();
+        let wine = self.wine.to_string_lossy().to_string();
         if let Some(wrapper) = &self.wrapper {
-            parts.push(wrapper.to_string_lossy().to_string());
+            if let Some(mut parts) = glibc_prefix(wrapper) {
+                parts.push(wine);
+                parts
+            } else {
+                let mut parts = vec![wrapper.to_string_lossy().to_string()];
+                if let Some(prefix) = glibc_prefix(&self.wine) {
+                    parts.extend(prefix);
+                } else {
+                    parts.push(wine);
+                }
+                parts
+            }
+        } else {
+            glibc_prefix(&self.wine).unwrap_or_else(|| vec![wine])
         }
-        parts.push(self.wine.to_string_lossy().to_string());
-        parts
     }
 
     /// Full `wineserver` command, wrapped when the binary needs Box64.
     pub fn wineserver_command(&self) -> Option<Vec<String>> {
         let wineserver = self.wineserver.as_ref()?;
-        let mut parts = Vec::new();
+        let server = wineserver.to_string_lossy().to_string();
         if let Some(wrapper) = &self.wineserver_wrapper {
-            parts.push(wrapper.to_string_lossy().to_string());
+            if let Some(mut parts) = glibc_prefix(wrapper) {
+                parts.push(server);
+                Some(parts)
+            } else {
+                let mut parts = vec![wrapper.to_string_lossy().to_string()];
+                if let Some(prefix) = glibc_prefix(wineserver) {
+                    parts.extend(prefix);
+                } else {
+                    parts.push(server);
+                }
+                Some(parts)
+            }
+        } else {
+            Some(glibc_prefix(wineserver).unwrap_or_else(|| vec![server]))
         }
-        parts.push(wineserver.to_string_lossy().to_string());
-        Some(parts)
     }
 }
 
@@ -632,6 +814,124 @@ mod tests {
 
     fn write_script(path: &Path) {
         fs::write(path, b"#!/bin/sh\n").unwrap();
+    }
+
+    fn write_elf_with_interp(path: &Path, machine: u16, interpreter: &str) {
+        let interp = interpreter.as_bytes();
+        let header_len: u64 = 64;
+        let ph_len: u16 = 56;
+        let phoff: u64 = header_len;
+        let data_offset: u64 = header_len + ph_len as u64;
+        let mut bytes = vec![0u8; data_offset as usize];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELF64
+        bytes[5] = 1; // little-endian
+        bytes[6] = 1; // version
+        bytes[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[32..40].copy_from_slice(&phoff.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&ph_len.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+        // Program header: PT_INTERP.
+        let p = phoff as usize;
+        bytes[p..p + 4].copy_from_slice(&3u32.to_le_bytes());
+        bytes[p + 4..p + 8].copy_from_slice(&4u32.to_le_bytes());
+        bytes[p + 8..p + 16].copy_from_slice(&data_offset.to_le_bytes());
+        let filesz = (interp.len() + 1) as u64;
+        bytes[p + 32..p + 40].copy_from_slice(&filesz.to_le_bytes());
+        bytes[p + 40..p + 48].copy_from_slice(&filesz.to_le_bytes());
+        bytes[p + 48..p + 56].copy_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(interp);
+        bytes.push(0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn elf_interpreter_reads_pt_interp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("glibc-elf");
+        write_elf_with_interp(&path, 0xB7, "/lib/ld-linux-aarch64.so.1");
+        assert_eq!(
+            elf_interpreter(&path).as_deref(),
+            Some("/lib/ld-linux-aarch64.so.1")
+        );
+
+        let script = tmp.path().join("script");
+        write_script(&script);
+        assert_eq!(elf_interpreter(&script), None);
+
+        let truncated = tmp.path().join("truncated");
+        fs::write(&truncated, b"\x7fELF").unwrap();
+        assert_eq!(elf_interpreter(&truncated), None);
+        assert_eq!(elf_interpreter(&tmp.path().join("missing")), None);
+    }
+
+    #[test]
+    fn bionic_interpreter_is_not_glibc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bionic-elf");
+        write_elf_with_interp(&path, 0xB7, "/system/bin/linker64");
+        assert_eq!(
+            elf_interpreter(&path).as_deref(),
+            Some("/system/bin/linker64")
+        );
+        let expected = vec![path.to_string_lossy().to_string()];
+        assert_eq!(program_with_loader(&path), expected);
+
+        let script = tmp.path().join("wine-script");
+        write_script(&script);
+        assert_eq!(
+            program_with_loader(&script),
+            vec![script.to_string_lossy().to_string()]
+        );
+    }
+
+    #[test]
+    fn glibc_program_gets_termux_loader() {
+        let loader = prefix_dir().join("glibc/lib/ld-linux-aarch64.so.1");
+        if !loader.is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let wine = tmp.path().join("runner/bin/wine");
+        fs::create_dir_all(tmp.path().join("runner/lib")).unwrap();
+        write_elf_with_interp(&wine, 0xB7, "/lib/ld-linux-aarch64.so.1");
+        let wine_string = wine.to_string_lossy().to_string();
+
+        let prefix = program_with_loader(&wine);
+        assert!(prefix[0].ends_with("ld-linux-aarch64.so.1"));
+        assert!(prefix.iter().any(|arg| arg == "--inhibit-cache"));
+        assert!(prefix.iter().any(|arg| arg == "--library-path"));
+        assert_eq!(prefix.last().map(String::as_str), Some(wine_string.as_str()));
+
+        let runtime = WineRuntime {
+            wine: wine.clone(),
+            wineserver: None,
+            wrapper: None,
+            arch: Some(BinaryArch::Aarch64),
+            wineserver_wrapper: None,
+            label: "glibc wine".into(),
+        };
+        let command = runtime.command_prefix();
+        assert!(command[0].ends_with("ld-linux-aarch64.so.1"));
+        assert_eq!(command.last().map(String::as_str), Some(wine_string.as_str()));
+
+        let wrapper = tmp.path().join("runner/bin/box64");
+        write_elf_with_interp(&wrapper, 0xB7, "/lib/ld-linux-aarch64.so.1");
+        let wrapper_string = wrapper.to_string_lossy().to_string();
+        let mut wrapped = runtime.clone();
+        wrapped.wrapper = Some(wrapper);
+        let command = wrapped.command_prefix();
+        assert!(command[0].ends_with("ld-linux-aarch64.so.1"));
+        assert_eq!(command.last().map(String::as_str), Some(wine_string.as_str()));
+        let wrapper_index = command
+            .iter()
+            .position(|arg| arg == &wrapper_string)
+            .expect("wrapper path in command");
+        assert!(wrapper_index < command.len() - 1);
     }
 
     fn fake_runner_arch(

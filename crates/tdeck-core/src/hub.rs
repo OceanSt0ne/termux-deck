@@ -66,6 +66,458 @@ pub struct HubConfig {
     pub sources: Vec<HubSource>,
 }
 
+/// Deserialize a string that may arrive as JSON string or number.
+fn de_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+/// Category filter for Winlator content catalogues (`contents.json`/`pack.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogCategory {
+    All,
+    GpuDrivers,
+    Dxvk,
+    D7vk,
+    Vkd3d,
+    Box64,
+    WowBox64,
+    FexCore,
+    Wine,
+    Proton,
+}
+
+impl CatalogCategory {
+    pub const ALL: [CatalogCategory; 10] = [
+        Self::All,
+        Self::GpuDrivers,
+        Self::Dxvk,
+        Self::D7vk,
+        Self::Vkd3d,
+        Self::Box64,
+        Self::WowBox64,
+        Self::FexCore,
+        Self::Wine,
+        Self::Proton,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::GpuDrivers => "GPU Drivers",
+            Self::Dxvk => "DXVK",
+            Self::D7vk => "D7VK",
+            Self::Vkd3d => "VKD3D",
+            Self::Box64 => "Box64",
+            Self::WowBox64 => "WOWBox64",
+            Self::FexCore => "FEXCore",
+            Self::Wine => "Wine",
+            Self::Proton => "Proton",
+        }
+    }
+
+    pub fn matches_type(self, content_type: &str) -> bool {
+        let lower = content_type.trim().to_ascii_lowercase();
+        let normalized: String = lower
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect();
+        match self {
+            Self::All => true,
+            Self::GpuDrivers => ["turnip", "gpu", "adreno", "driver"]
+                .iter()
+                .any(|keyword| lower.contains(keyword)),
+            Self::Dxvk => normalized.starts_with("dxvk"),
+            Self::D7vk => normalized.starts_with("d7vk"),
+            Self::Vkd3d => normalized.starts_with("vkd3d"),
+            Self::Box64 => normalized.starts_with("box64"),
+            Self::WowBox64 => normalized.starts_with("wowbox64"),
+            Self::FexCore => normalized.starts_with("fexcore") || normalized == "fex",
+            Self::Wine => normalized.starts_with("wine"),
+            Self::Proton => normalized.starts_with("proton"),
+        }
+    }
+
+    pub fn from_type(content_type: &str) -> CatalogCategory {
+        for category in [
+            Self::WowBox64,
+            Self::D7vk,
+            Self::Vkd3d,
+            Self::FexCore,
+            Self::Dxvk,
+            Self::Box64,
+            Self::Wine,
+            Self::Proton,
+            Self::GpuDrivers,
+        ] {
+            if category.matches_type(content_type) {
+                return category;
+            }
+        }
+        Self::All
+    }
+}
+
+/// One entry from a Winlator content catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    #[serde(rename = "type", alias = "category", default)]
+    pub content_type: String,
+    #[serde(alias = "versionName", alias = "verName", default)]
+    pub name: String,
+    #[serde(
+        rename = "versionCode",
+        alias = "verCode",
+        alias = "version_code",
+        default,
+        deserialize_with = "de_string"
+    )]
+    pub version_code: String,
+    #[serde(
+        alias = "url",
+        alias = "downloadUrl",
+        alias = "remoteUrl",
+        alias = "downloadURL",
+        default
+    )]
+    pub url: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+}
+
+/// Parse a Winlator catalogue JSON document.
+///
+/// Accepts a top-level array as well as `{"contents":[...]}`, `{"pack":[...]}`
+/// and `{"items":[...]}` wrappers. Entries are read field-by-field because real
+/// catalogues often carry both legacy and modern keys (`verName` and
+/// `versionName`) in the same object; serde aliases would reject that as a
+/// duplicate field. Entries without an http(s) URL are skipped.
+pub fn parse_catalog(json: &str) -> Result<Vec<CatalogEntry>> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| Error::Hub(format!("invalid catalog JSON: {e}")))?;
+    let items = if let Some(array) = value.as_array() {
+        array.as_slice()
+    } else if let Some(object) = value.as_object() {
+        ["contents", "pack", "items"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(|v| v.as_array()))
+            .ok_or_else(|| {
+                Error::Hub("catalog JSON has no entries array (contents/pack/items)".to_string())
+            })?
+            .as_slice()
+    } else {
+        return Err(Error::Hub(
+            "catalog JSON must be an array or object".to_string(),
+        ));
+    };
+
+    let mut entries = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let content_type = ["type", "category"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let name = ["verName", "versionName", "name"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let version_code = ["verCode", "versionCode", "version_code"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(catalog_version_code))
+            .unwrap_or_default();
+        let Some(url) = ["remoteUrl", "url", "downloadUrl"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !is_http_url(&url) {
+            continue;
+        }
+        let channel = object
+            .get("channel")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        entries.push(CatalogEntry {
+            content_type,
+            name,
+            version_code,
+            url,
+            channel,
+        });
+    }
+    Ok(entries)
+}
+
+fn catalog_version_code(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Known Winlator content catalogue repositories (lowercase `owner/repo`).
+const CATALOG_REPOS: &[(&str, &str)] = &[
+    (
+        "the412banner/winlator-contents",
+        "https://raw.githubusercontent.com/The412Banner/winlator-contents/main/contents.json",
+    ),
+    (
+        "stevenmxz/winlator-contents",
+        "https://raw.githubusercontent.com/StevenMXZ/Winlator-Contents/main/contents.json",
+    ),
+    (
+        "arihany/winlatorwcphub",
+        "https://raw.githubusercontent.com/Arihany/WinlatorWCPHub/main/pack.json",
+    ),
+];
+
+fn catalog_repo_url(repo: &str) -> Option<&'static str> {
+    let lower = repo.to_ascii_lowercase();
+    CATALOG_REPOS
+        .iter()
+        .find(|(known, _)| *known == lower)
+        .map(|(_, url)| *url)
+}
+
+/// Whether a source points at a content catalogue rather than GitHub releases
+/// or a direct archive.
+pub fn source_is_catalog(source: &HubSource) -> bool {
+    if let Some(url) = &source.url {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        if path
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .ends_with(".json")
+        {
+            return true;
+        }
+    }
+    source
+        .repo
+        .as_deref()
+        .map(|repo| catalog_repo_url(repo).is_some())
+        .unwrap_or(false)
+}
+
+fn catalog_url(source: &HubSource) -> Result<String> {
+    if let Some(url) = source.url.as_deref().filter(|url| !url.trim().is_empty()) {
+        return Ok(url.to_string());
+    }
+    if let Some(repo) = source.repo.as_deref() {
+        if let Some(url) = catalog_repo_url(repo) {
+            return Ok(url.to_string());
+        }
+    }
+    Err(Error::Hub(format!(
+        "hub source '{}' has no catalog URL",
+        source.name
+    )))
+}
+
+fn fetch_catalog_text(source: &HubSource) -> Result<String> {
+    let url = catalog_url(source)?;
+    if which("curl").is_none() {
+        return Err(Error::Hub("curl not found on PATH".to_string()));
+    }
+    let output = Command::new("curl")
+        .args(["-fsSL", "-H", "User-Agent: tdeck", &url])
+        .output()
+        .map_err(|e| Error::Hub(format!("failed to run curl: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Hub(format!(
+            "catalog lookup failed for '{}': {}",
+            source.name,
+            stderr.trim()
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| Error::Hub(format!("catalog response is not UTF-8: {e}")))
+}
+
+/// Fetch and parse a Winlator content catalogue directly.
+pub fn fetch_source_catalog(source: &HubSource) -> Result<Vec<CatalogEntry>> {
+    let text = fetch_catalog_text(source)?;
+    parse_catalog(&text)
+}
+
+/// Cached variant of [`fetch_source_catalog`] using
+/// `cache/hub-releases/catalog-<name>.json` and a 10 minute TTL.
+pub fn fetch_source_catalog_cached(
+    paths: &DeckPaths,
+    source: &HubSource,
+    force: bool,
+) -> Result<Vec<CatalogEntry>> {
+    let key = catalog_cache_key(source);
+    let path = catalog_cache_path(paths, source);
+    if !force {
+        if let Some(text) = read_memory_catalog(&key) {
+            if let Ok(entries) = parse_catalog(&text) {
+                return Ok(entries);
+            }
+        }
+        if cache_fresh(&path) {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(entries) = parse_catalog(&text) {
+                    write_memory_catalog(&key, &text);
+                    return Ok(entries);
+                }
+            }
+        }
+    }
+
+    let text = fetch_catalog_text(source)?;
+    let entries = parse_catalog(&text)?;
+    write_memory_catalog(&key, &text);
+    let _ = atomic_write(&path, &text);
+    Ok(entries)
+}
+
+/// Keep entries matching the category and an optional case-insensitive query
+/// over the entry name or type.
+pub fn filter_catalog(
+    entries: &[CatalogEntry],
+    category: CatalogCategory,
+    query: &str,
+) -> Vec<CatalogEntry> {
+    let query = query.trim().to_ascii_lowercase();
+    entries
+        .iter()
+        .filter(|entry| category.matches_type(&entry.content_type))
+        .filter(|entry| {
+            query.is_empty()
+                || entry.name.to_ascii_lowercase().contains(&query)
+                || entry.content_type.to_ascii_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Present catalogue entries as release versions for the hub UI.
+pub fn catalog_entries_to_releases(entries: &[CatalogEntry]) -> Vec<ReleaseVersion> {
+    entries
+        .iter()
+        .map(|entry| ReleaseVersion {
+            tag: entry.name.clone(),
+            published_at: Some(String::new()),
+            assets: vec![ReleaseAsset {
+                name: url_file_name(&entry.url),
+                url: entry.url.clone(),
+                size: Some(0),
+            }],
+        })
+        .collect()
+}
+
+fn select_catalog_entry<'a>(
+    entries: &'a [CatalogEntry],
+    source: &HubSource,
+    version: Option<&str>,
+    asset_name: Option<&str>,
+) -> Result<&'a CatalogEntry> {
+    let found = if let Some(tag) = version {
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.name.eq_ignore_ascii_case(tag))
+    } else if let Some(asset) = asset_name {
+        entries
+            .iter()
+            .rev()
+            .find(|entry| url_file_name(&entry.url).eq_ignore_ascii_case(asset))
+    } else {
+        entries.last()
+    };
+    found.ok_or_else(|| {
+        let wanted = version.or(asset_name).unwrap_or("latest");
+        Error::Hub(format!(
+            "catalog '{}' has no matching entry for '{wanted}' (available: {})",
+            source.name,
+            entries.len()
+        ))
+    })
+}
+
+/// Download and install one resolved catalogue entry through `install_wcp`.
+pub fn install_catalog_entry_with_progress(
+    paths: &DeckPaths,
+    source: &HubSource,
+    entry: &CatalogEntry,
+    log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(&DownloadProgress),
+) -> Result<InstalledComponent> {
+    paths.ensure_layout()?;
+    let file_name = url_file_name(&entry.url);
+    let suffix = archive_suffix(&file_name).ok_or_else(|| {
+        Error::Hub(format!(
+            "catalog entry '{}' does not point at a supported archive: {file_name}",
+            entry.name
+        ))
+    })?;
+    let name = versioned_component_name(&source.name, &entry.name);
+    let download_name = sanitize_name(&name);
+    let download_path = paths
+        .cache_dir()
+        .join(format!("download-catalog-{download_name}{suffix}"));
+    let _ = fs::remove_file(&download_path);
+
+    log(&format!("downloading {}", entry.url));
+    let mut forward = |progress: DownloadProgress| on_progress(&progress);
+    let summary = match curl_download_with_progress(&entry.url, &download_path, &name, &mut forward)
+    {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = fs::remove_file(&download_path);
+            return Err(error);
+        }
+    };
+    log(&format!("downloaded {}", download_path.display()));
+
+    emit_stage(
+        &name,
+        "Extracting",
+        Some(100.0),
+        summary.downloaded_bytes,
+        summary.total_bytes,
+        &mut forward,
+    );
+    let type_hint = Some(entry.content_type.as_str()).filter(|value| !value.trim().is_empty());
+    let result = crate::archive::install_wcp(paths, &download_path, Some(&name), type_hint, log);
+    let _ = fs::remove_file(&download_path);
+    let installed = result?;
+    emit_stage(
+        &name,
+        "Done",
+        summary.total_bytes.map(|_| 100.0),
+        summary.downloaded_bytes,
+        summary.total_bytes,
+        &mut forward,
+    );
+    Ok(installed)
+}
+
 /// A component that was downloaded and installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledComponent {
@@ -109,6 +561,7 @@ pub struct ReleaseVersion {
 enum SourceProfile {
     PurpleTurnip,
     TermuxDesktop,
+    AdrenoDriver,
     ProtonWine,
     HangoverTermux,
     WineBuilds,
@@ -122,6 +575,11 @@ fn source_profile(repo: &str) -> SourceProfile {
     match repo.to_ascii_lowercase().as_str() {
         "mrpurple666/purple-turnip" => SourceProfile::PurpleTurnip,
         "sabamdarif/termux-desktop" => SourceProfile::TermuxDesktop,
+        "k11mch1/adrenotoolsdrivers"
+        | "winnative-emu/drivers"
+        | "the412banner/banners-turnip"
+        | "whitebelyash/adrenotoolsdrivers"
+        | "stevenmxz/adreno-tools-drivers" => SourceProfile::AdrenoDriver,
         "gamenative/proton-wine" => SourceProfile::ProtonWine,
         "alexvorxx/hangover-termux" => SourceProfile::HangoverTermux,
         "kron4ek/wine-builds" => SourceProfile::WineBuilds,
@@ -194,6 +652,81 @@ pub fn builtin_sources() -> Vec<HubSource> {
             url: None,
             asset: Some("sarek".to_string()),
             description: Some("Lightweight DXVK-Sarek for Vulkan 1.1/1.2".to_string()),
+        },
+        HubSource {
+            name: "winhub-banner".to_string(),
+            kind: HubKind::Dxvk,
+            repo: Some("The412Banner/winlator-contents".to_string()),
+            url: Some(
+                "https://raw.githubusercontent.com/The412Banner/winlator-contents/main/contents.json"
+                    .to_string(),
+            ),
+            asset: None,
+            description: Some(
+                "Winlator contents (DXVK, D7VK, VKD3D, Box64, WOWBox64, FEXCore, Wine, Proton, Turnip)"
+                    .to_string(),
+            ),
+        },
+        HubSource {
+            name: "winhub-stevenmxz".to_string(),
+            kind: HubKind::Dxvk,
+            repo: Some("StevenMXZ/Winlator-Contents".to_string()),
+            url: Some(
+                "https://raw.githubusercontent.com/StevenMXZ/Winlator-Contents/main/contents.json"
+                    .to_string(),
+            ),
+            asset: None,
+            description: Some("Winlator contents by StevenMXZ".to_string()),
+        },
+        HubSource {
+            name: "winhub-arihany".to_string(),
+            kind: HubKind::Dxvk,
+            repo: Some("Arihany/WinlatorWCPHub".to_string()),
+            url: Some(
+                "https://raw.githubusercontent.com/Arihany/WinlatorWCPHub/main/pack.json".to_string(),
+            ),
+            asset: None,
+            description: Some("Winlator WCP pack catalog by Arihany".to_string()),
+        },
+        HubSource {
+            name: "k11mch1-drivers".to_string(),
+            kind: HubKind::Driver,
+            repo: Some("K11MCH1/AdrenoToolsDrivers".to_string()),
+            url: None,
+            asset: None,
+            description: Some("AdrenoTools Turnip drivers by K11MCH1".to_string()),
+        },
+        HubSource {
+            name: "winnative-drivers".to_string(),
+            kind: HubKind::Driver,
+            repo: Some("WinNative-Emu/Drivers".to_string()),
+            url: None,
+            asset: Some("Turnip".to_string()),
+            description: Some("WinNative Emu Turnip drivers for Adreno".to_string()),
+        },
+        HubSource {
+            name: "banners-turnip".to_string(),
+            kind: HubKind::Driver,
+            repo: Some("The412Banner/Banners-Turnip".to_string()),
+            url: None,
+            asset: Some("Turnip".to_string()),
+            description: Some("Banners Turnip drivers for Adreno".to_string()),
+        },
+        HubSource {
+            name: "whitebelyash-drivers".to_string(),
+            kind: HubKind::Driver,
+            repo: Some("whitebelyash/AdrenoToolsDrivers".to_string()),
+            url: None,
+            asset: None,
+            description: Some("AdrenoTools Turnip drivers by whitebelyash".to_string()),
+        },
+        HubSource {
+            name: "stevenmxz-drivers".to_string(),
+            kind: HubKind::Driver,
+            repo: Some("StevenMXZ/Adreno-Tools-Drivers".to_string()),
+            url: None,
+            asset: Some("Turnip".to_string()),
+            description: Some("Adreno Tools Turnip drivers by StevenMXZ".to_string()),
         },
     ]
 }
@@ -298,6 +831,10 @@ impl HubClient {
         install_from_hub_with_progress(&self.paths, source, version, asset_name, log, on_progress)
     }
 
+    pub fn fetch_catalog(&self, source: &HubSource, force: bool) -> Result<Vec<CatalogEntry>> {
+        fetch_source_catalog_cached(&self.paths, source, force)
+    }
+
     pub fn fetch_source_releases(
         &self,
         source: &HubSource,
@@ -380,6 +917,13 @@ pub fn install_from_hub_with_progress(
     log: &mut dyn FnMut(&str),
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<InstalledComponent> {
+    if source_is_catalog(source) {
+        let entries = fetch_source_catalog_cached(paths, source, version.is_some())?;
+        let entry = select_catalog_entry(&entries, source, version, asset_name)?;
+        let mut forward = |progress: &DownloadProgress| on_progress(progress.clone());
+        return install_catalog_entry_with_progress(paths, source, entry, log, &mut forward);
+    }
+
     if let Some(url) = &source.url {
         if version.is_some() || asset_name.is_some() {
             return Err(Error::Hub(
@@ -1205,6 +1749,33 @@ fn profile_asset_score(profile: SourceProfile, name: &str) -> Option<i32> {
                 score += 10;
             }
         }
+        SourceProfile::AdrenoDriver => {
+            if ["linux", "glibc", "symbols", ".tsv", "source"]
+                .iter()
+                .any(|token| name.contains(token))
+            {
+                return None;
+            }
+            score += 20;
+            score += extension_bonus(name, &[(".adpkg", 10), (".zip", 12)]);
+            if ["turnip", "adreno", "freedreno"]
+                .iter()
+                .any(|token| name.contains(token))
+            {
+                score += 10;
+            }
+            if name.contains("wayland") {
+                score -= 15;
+            }
+            if [
+                "a8xx", "a7xx", "a6xx", "aio", "banners", "adpkg", "standard",
+            ]
+            .iter()
+            .any(|token| name.contains(token))
+            {
+                score += 5;
+            }
+        }
         SourceProfile::ProtonWine => {
             // ARM64EC is mandatory; x86_64/amd64-only assets never reach here.
             if !name.contains("arm64ec") {
@@ -1437,6 +2008,11 @@ pub fn fetch_repo_releases(repo: &str, limit: usize) -> Result<Vec<ReleaseVersio
 
 /// List releases for a hub source, applying its asset-name filter.
 pub fn fetch_source_releases(source: &HubSource, limit: usize) -> Result<Vec<ReleaseVersion>> {
+    if source_is_catalog(source) {
+        let entries = fetch_source_catalog(source)?;
+        let versions = catalog_entries_to_releases(&entries);
+        return Ok(apply_source_asset_filter(source, versions));
+    }
     if source.url.is_some() {
         return Err(Error::Hub(
             "release listing requires a GitHub repository source".to_string(),
@@ -1475,6 +2051,7 @@ type ReleaseJsonCache = Mutex<HashMap<String, (Instant, String)>>;
 
 static RELEASE_MEMORY: OnceLock<ReleaseListCache> = OnceLock::new();
 static RELEASE_JSON_MEMORY: OnceLock<ReleaseJsonCache> = OnceLock::new();
+static CATALOG_MEMORY: OnceLock<ReleaseJsonCache> = OnceLock::new();
 
 fn release_memory() -> &'static ReleaseListCache {
     RELEASE_MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1482,6 +2059,38 @@ fn release_memory() -> &'static ReleaseListCache {
 
 fn release_json_memory() -> &'static ReleaseJsonCache {
     RELEASE_JSON_MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn catalog_memory() -> &'static ReleaseJsonCache {
+    CATALOG_MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn catalog_cache_key(source: &HubSource) -> String {
+    format!("catalog::{}", source.name.to_ascii_lowercase())
+}
+
+fn catalog_cache_path(paths: &DeckPaths, source: &HubSource) -> PathBuf {
+    let name = sanitize_name(&source.name.to_ascii_lowercase());
+    release_cache_dir(paths).join(format!("catalog-{name}.json"))
+}
+
+fn read_memory_catalog(key: &str) -> Option<String> {
+    let cache = catalog_memory();
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(key)
+        .filter(|(stored, _)| stored.elapsed() < HUB_RELEASE_CACHE_TTL)
+        .map(|(_, text)| text.clone())
+}
+
+fn write_memory_catalog(key: &str, text: &str) {
+    let cache = catalog_memory();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key.to_string(), (Instant::now(), text.to_string()));
 }
 
 fn cache_key(repo: &str, limit: usize) -> String {
@@ -1602,6 +2211,11 @@ pub fn fetch_source_releases_cached(
     limit: usize,
     force_refresh: bool,
 ) -> Result<Vec<ReleaseVersion>> {
+    if source_is_catalog(source) {
+        let entries = fetch_source_catalog_cached(paths, source, force_refresh)?;
+        let versions = catalog_entries_to_releases(&entries);
+        return Ok(apply_source_asset_filter(source, versions));
+    }
     if source.url.is_some() {
         return Err(Error::Hub(
             "release listing requires a GitHub repository source".to_string(),
@@ -2690,7 +3304,7 @@ mod tests {
     #[test]
     fn builtins_ship_only_bionic_termux_sources() {
         let sources = builtin_sources();
-        assert_eq!(sources.len(), 6);
+        assert_eq!(sources.len(), 14);
         for (index, repo) in [
             "alexvorxx/hangover-termux",
             "wirawira941/box64-termux",
@@ -2708,6 +3322,45 @@ mod tests {
                 "unexpected builtin at position {index}"
             );
         }
+        for (name, repo) in [
+            ("winhub-banner", "The412Banner/winlator-contents"),
+            ("winhub-stevenmxz", "StevenMXZ/Winlator-Contents"),
+            ("winhub-arihany", "Arihany/WinlatorWCPHub"),
+            ("k11mch1-drivers", "K11MCH1/AdrenoToolsDrivers"),
+            ("winnative-drivers", "WinNative-Emu/Drivers"),
+            ("banners-turnip", "The412Banner/Banners-Turnip"),
+            ("whitebelyash-drivers", "whitebelyash/AdrenoToolsDrivers"),
+            ("stevenmxz-drivers", "StevenMXZ/Adreno-Tools-Drivers"),
+        ] {
+            let source = sources
+                .iter()
+                .find(|source| source.name == name)
+                .unwrap_or_else(|| panic!("missing builtin {name}"));
+            assert_eq!(
+                source.repo.as_deref(),
+                Some(repo),
+                "unexpected repo for {name}"
+            );
+        }
+        let catalogs: Vec<&HubSource> = sources
+            .iter()
+            .filter(|source| source_is_catalog(source))
+            .collect();
+        assert_eq!(catalogs.len(), 3);
+        assert!(sources.iter().any(|source| {
+            source.name == "winhub-banner"
+                && source.url.as_deref()
+                    == Some(
+                        "https://raw.githubusercontent.com/The412Banner/winlator-contents/main/contents.json",
+                    )
+        }));
+        assert!(sources.iter().any(|source| {
+            source.name == "winhub-arihany"
+                && source.url.as_deref()
+                    == Some(
+                        "https://raw.githubusercontent.com/Arihany/WinlatorWCPHub/main/pack.json",
+                    )
+        }));
         for repo in ["GameNative/proton-wine", "Kron4ek/Wine-Builds"] {
             assert!(
                 !sources.iter().any(|source| source
@@ -2718,6 +3371,282 @@ mod tests {
                 "unsupported builtin {repo} must not ship"
             );
         }
+    }
+
+    #[test]
+    fn parses_winlator_contents_and_pack_json() {
+        let entries = parse_catalog(
+            r#"[
+                {"type":"DXVK","verName":"1.10.3","verCode":"0","remoteUrl":"https://e/dxvk-1.10.3.wcp"},
+                {"type":"Turnip","versionName":"25.1.0","versionCode":42,"downloadUrl":"https://e/turnip.zip","channel":"stable"},
+                {"type":"DXVK","verName":"2.0","verCode":"1","versionName":"2.0-dup","versionCode":2,"category":"DXVK","remoteUrl":"https://e/dup.wcp","url":"https://e/dup2.wcp"},
+                {"type":"Wine","verName":"missing","verCode":"1","remoteUrl":""},
+                {"type":"Wine","verName":"ftp","verCode":"1","remoteUrl":"ftp://e/wine.wcp"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].content_type, "DXVK");
+        assert_eq!(entries[0].name, "1.10.3");
+        assert_eq!(entries[0].version_code, "0");
+        assert_eq!(entries[0].url, "https://e/dxvk-1.10.3.wcp");
+        assert_eq!(entries[1].name, "25.1.0");
+        assert_eq!(entries[1].version_code, "42");
+        assert_eq!(entries[1].channel.as_deref(), Some("stable"));
+        assert_eq!(entries[2].name, "2.0");
+        assert_eq!(entries[2].version_code, "1");
+        assert_eq!(entries[2].url, "https://e/dup.wcp");
+
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert_eq!(parse_catalog(&serialized).unwrap(), entries);
+
+        for key in ["contents", "pack", "items"] {
+            let wrapped = serde_json::json!({
+                key: [
+                    {"type": "D7VK", "verName": "1.0", "verCode": 7, "url": "https://e/d7vk.wcp"}
+                ]
+            })
+            .to_string();
+            let wrapped = parse_catalog(&wrapped).unwrap();
+            assert_eq!(wrapped.len(), 1, "wrapper {key}");
+            assert_eq!(wrapped[0].content_type, "D7VK");
+            assert_eq!(wrapped[0].version_code, "7");
+        }
+    }
+
+    #[test]
+    fn catalog_category_matches_types() {
+        assert_eq!(
+            CatalogCategory::ALL.map(|category| category.label()),
+            [
+                "All",
+                "GPU Drivers",
+                "DXVK",
+                "D7VK",
+                "VKD3D",
+                "Box64",
+                "WOWBox64",
+                "FEXCore",
+                "Wine",
+                "Proton"
+            ]
+        );
+        assert!(CatalogCategory::All.matches_type("anything"));
+        for kind in ["Turnip", "GPU", "Adreno", "driver"] {
+            assert!(CatalogCategory::GpuDrivers.matches_type(kind), "{kind}");
+        }
+        assert!(CatalogCategory::Dxvk.matches_type("dxvk"));
+        assert!(CatalogCategory::D7vk.matches_type("D7VK"));
+        assert!(CatalogCategory::Vkd3d.matches_type("VKD3D"));
+        assert!(CatalogCategory::Box64.matches_type("Box64"));
+        assert!(CatalogCategory::WowBox64.matches_type("WOWBox64"));
+        assert!(CatalogCategory::FexCore.matches_type("FEXCore"));
+        assert!(CatalogCategory::Wine.matches_type("wine"));
+        assert!(CatalogCategory::Proton.matches_type("Proton"));
+        assert!(!CatalogCategory::Dxvk.matches_type("D7VK"));
+        assert_eq!(CatalogCategory::from_type("DXVK"), CatalogCategory::Dxvk);
+        assert_eq!(
+            CatalogCategory::from_type("wowbox64"),
+            CatalogCategory::WowBox64
+        );
+        assert_eq!(
+            CatalogCategory::from_type("Turnip"),
+            CatalogCategory::GpuDrivers
+        );
+        assert_eq!(CatalogCategory::from_type("unknown"), CatalogCategory::All);
+    }
+
+    #[test]
+    fn filter_catalog_matches_query_and_category() {
+        let entries = parse_catalog(
+            r#"[
+                {"type":"DXVK","verName":"2.4","remoteUrl":"https://e/a.wcp"},
+                {"type":"DXVK","verName":"1.10.3","remoteUrl":"https://e/b.wcp"},
+                {"type":"Turnip","verName":"25.1","remoteUrl":"https://e/c.zip"},
+                {"type":"Wine","verName":"9.0","remoteUrl":"https://e/d.wcp"}
+            ]"#,
+        )
+        .unwrap();
+
+        let dxvk = filter_catalog(&entries, CatalogCategory::Dxvk, "");
+        assert_eq!(dxvk.len(), 2);
+        let matching = filter_catalog(&entries, CatalogCategory::All, "1.10");
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].name, "1.10.3");
+        let by_type = filter_catalog(&entries, CatalogCategory::All, "turnip");
+        assert_eq!(by_type.len(), 1);
+        assert_eq!(by_type[0].name, "25.1");
+        assert!(filter_catalog(&entries, CatalogCategory::Proton, "").is_empty());
+
+        let releases = catalog_entries_to_releases(&matching);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].tag, "1.10.3");
+        assert_eq!(releases[0].assets[0].name, "b.wcp");
+        assert_eq!(releases[0].assets[0].url, "https://e/b.wcp");
+    }
+
+    #[test]
+    fn adreno_driver_scoring_rejects_linux_and_wayland_prefers_standard() {
+        assert_eq!(
+            profile_asset_score(SourceProfile::AdrenoDriver, "turnip-v25-linux.zip"),
+            None
+        );
+        assert_eq!(
+            profile_asset_score(SourceProfile::AdrenoDriver, "turnip-v25-source.zip"),
+            None
+        );
+        assert!(profile_asset_score(SourceProfile::AdrenoDriver, "turnip-v25-glibc.zip").is_none());
+        assert!(
+            profile_asset_score(SourceProfile::AdrenoDriver, "turnip-v25-symbols.zip").is_none()
+        );
+        assert_eq!(
+            source_profile("K11MCH1/AdrenoToolsDrivers"),
+            SourceProfile::AdrenoDriver
+        );
+
+        let banners = release(
+            "v25.1",
+            &[
+                ("Turnip-v25.1.0-Linux.zip", "https://e/linux.zip"),
+                ("Turnip-v25.1.0-Wayland.zip", "https://e/wayland.zip"),
+                ("Turnip-v25.1.0-A8xx.zip", "https://e/a8xx.zip"),
+            ],
+        );
+        let (_, url, name) = select_source_asset(
+            &source(
+                "The412Banner/Banners-Turnip",
+                HubKind::Driver,
+                Some("Turnip"),
+            ),
+            &banners,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(name, "Turnip-v25.1.0-A8xx.zip");
+        assert_eq!(url, "https://e/a8xx.zip");
+
+        let standard = release(
+            "v25.1",
+            &[
+                ("Turnip-v25.1.0-Wayland.zip", "https://e/wayland.zip"),
+                ("Turnip-v25.1.0-standard.zip", "https://e/standard.zip"),
+            ],
+        );
+        let (_, _, name) = select_source_asset(
+            &source(
+                "The412Banner/Banners-Turnip",
+                HubKind::Driver,
+                Some("Turnip"),
+            ),
+            &standard,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(name, "Turnip-v25.1.0-standard.zip");
+
+        let winnative = release(
+            "v1",
+            &[
+                ("WN-Turnip-25.1-Linux.zip", "https://e/linux.zip"),
+                ("WN-Turnip-25.1-A7xx.zip", "https://e/a7xx.zip"),
+            ],
+        );
+        let (_, _, name) = select_source_asset(
+            &source("WinNative-Emu/Drivers", HubKind::Driver, Some("Turnip")),
+            &winnative,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(name, "WN-Turnip-25.1-A7xx.zip");
+
+        // Generic profile still accepts .wcp and .zip without arm64 in the name.
+        let generic = release(
+            "v1",
+            &[
+                ("runner-android.wcp", "https://e/android.wcp"),
+                ("runner-x86_64.zip", "https://e/x86.zip"),
+            ],
+        );
+        let selected =
+            select_source_asset(&source("someone/project", HubKind::Runner, None), &generic)
+                .unwrap()
+                .unwrap();
+        assert!(selected.2 == "runner-android.wcp" || selected.2 == "runner-x86_64.zip");
+    }
+
+    #[test]
+    fn catalog_sources_are_detected() {
+        let by_url = HubSource {
+            name: "custom".to_string(),
+            kind: HubKind::Dxvk,
+            repo: None,
+            url: Some("https://example.test/LIST.JSON?raw=1".to_string()),
+            asset: None,
+            description: None,
+        };
+        assert!(source_is_catalog(&by_url));
+
+        let by_repo = HubSource {
+            name: "known".to_string(),
+            kind: HubKind::Dxvk,
+            repo: Some("The412Banner/winlator-contents".to_string()),
+            url: None,
+            asset: None,
+            description: None,
+        };
+        assert!(source_is_catalog(&by_repo));
+
+        let direct = HubSource {
+            name: "direct".to_string(),
+            kind: HubKind::Runner,
+            repo: None,
+            url: Some("https://example.test/wine.tar.xz".to_string()),
+            asset: None,
+            description: None,
+        };
+        assert!(!source_is_catalog(&direct));
+
+        let release = source("doitsujin/dxvk", HubKind::Dxvk, None);
+        assert!(!source_is_catalog(&release));
+    }
+
+    #[test]
+    fn catalog_cached_releases_round_trip_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = install(tmp.path());
+        let catalog_source = HubSource {
+            name: "cached-catalog-test".to_string(),
+            kind: HubKind::Dxvk,
+            repo: None,
+            url: Some("https://example.test/contents.json".to_string()),
+            asset: None,
+            description: None,
+        };
+        let raw = r#"[
+            {"type":"DXVK","verName":"2.5","verCode":"1","remoteUrl":"https://e/dxvk-2.5.wcp"},
+            {"type":"Turnip","verName":"25.1","verCode":"2","remoteUrl":"https://e/turnip-25.1.zip"}
+        ]"#;
+        let path = catalog_cache_path(&paths, &catalog_source);
+        atomic_write(&path, raw).unwrap();
+
+        let releases = fetch_source_releases_cached(&paths, &catalog_source, 10, false).unwrap();
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].tag, "2.5");
+        assert_eq!(releases[0].assets[0].name, "dxvk-2.5.wcp");
+        assert_eq!(releases[1].tag, "25.1");
+
+        let clipped = fetch_source_releases_cached(
+            &paths,
+            &HubSource {
+                asset: Some("turnip".to_string()),
+                ..catalog_source
+            },
+            10,
+            false,
+        )
+        .unwrap();
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].tag, "25.1");
     }
 
     #[test]

@@ -789,14 +789,14 @@ mod tests {
         );
         // When wait is disabled, BOX64_DYNAREC_WAIT must not be emitted (explicit "0"
         // crashes/hangs 32-bit Wine titles and DXVK under Hangover/Box64).
-        if b.wait {
+        if t.box64.wait {
             assert_eq!(
                 env.get("BOX64_DYNAREC_WAIT").map(String::as_str),
                 Some("1")
             );
         } else {
             assert!(
-                env.get("BOX64_DYNAREC_WAIT").is_none(),
+                !env.contains_key("BOX64_DYNAREC_WAIT"),
                 "BOX64_DYNAREC_WAIT should be omitted when wait is disabled"
             );
         }

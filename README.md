@@ -202,11 +202,53 @@ The TUI and the cockpit show the same six builtin Hub sources from core:
 `hangover-termux`, `box64-termux`, `purple-turnip`, `termux-desktop-turnip`,
 `DXVK` and `dxvk-sarek`.
 
-GameNative/Winlator `.wcp` Proton builds lack the X11 driver (`winex11.drv`), so
-they run without a visible window under Termux:X11, and Kron4ek builds are glibc, so they fail
-with `dlopen(ntdll.so)` on Bionic. Neither is a builtin. They can still be
-installed only through an explicit `owner/repo` query as an experimental path,
-for example `tdeck hub install <owner>/<repo> --kind runner`.
+## WinHub catalogs
+
+The built-in catalogue now includes Winlator catalogs and GPU driver repos,
+expanding the total to 14 builtin sources. Winlator catalog entries are
+converted from release tags into `contents.json`/`pack.json` entries; their
+`type`, `verName`/`versionName`, `verCode`, `remoteUrl`/`url`, and `channel`
+fields map to release versions.
+
+- **Winlator catalogs:**
+  - `winhub-banner` → `The412Banner/winlator-contents` `contents.json`
+  - `winhub-stevenmxz` → `StevenMXZ/Winlator-Contents` `contents.json`
+  - `winhub-arihany` → `Arihany/WinlatorWCPHub` `pack.json`
+- **GPU driver repos:**
+  - `k11mch1-drivers`
+  - `winnative-drivers`
+  - `banners-turnip`
+  - `whitebelyash-drivers`
+  - `stevenmxz-drivers`
+
+`tdeck hub versions <id>` lists up to 15 release tags with suitable assets and
+catalog entry metadata; `tdeck hub install <id> --version <verName>` installs a
+specific catalog entry (e.g. `tdeck hub install winhub-banner --version dxvk-3.2.1`).
+
+The TUI `[5] Remote Hub` category filter cycles with `c` through
+`All`, `GPU Drivers`, `DXVK`, `D7VK`, `VKD3D`, `Box64`, `WOWBox64`, `FEXCore`,
+`Wine`, `Proton`. The `/` key searches the catalog, `r` force-refreshes, and the
+picker lists filtered entries.
+
+`.wcp`, `.wcp.xz`, `.wcp.zst`, `.tzst` and `.tar.zst` archives are auto-detected
+by magic bytes (zstd/xz/gzip/bzip2/raw tar/zip). The contained `profile.json` is
+parsed and components are routed as follows:
+  - DXVK/D7VK → `dxvk/<name>`
+  - VKD3D → `vkd3d/<name>`
+  - Box64/WOWBox64/FEXCore → `translators/<name>`
+  - Wine/Proton → `runners/<name>` via the AdrenoTools bridge
+
+No false `arm64` filename rejection is applied for `.wcp`/`.zip` files (Windows
+PE DLLs / translators work on aarch64); Banners/WinNative Linux/Wayland variants
+are filtered, and standard Android zips are preferred.
+
+```toml
+# ~/.local/share/termux-deck/hub.toml
+[[sources]]
+name = "winhub-banner"
+kind = "runner"
+repo = "The412Banner/winlator-contents"
+```
 
 ```toml
 # ~/.local/share/termux-deck/hub.toml
@@ -503,8 +545,8 @@ WINEDEBUG = "-all"
 | `tdeck list` | print every profile with container, driver, DXVK and resolution |
 | `tdeck doctor` | print session, GUI backend, counts, both X11 clients, tool locations (including a Hub-installed `runners/box64*/bin/box64`), a `system runners` section with candidate names and paths, a `vulkaninfo` line, `x11-repo`/`tur-repo` status, an install `hint` and `no-pkg` line when Wine/Box64 are missing, a `shmem` line and `/dev/shm`, and a runtime deps section (libxcb, libx11, libxshmfence, libdrm, vulkaninfo, termux-x11) |
 | `tdeck hub list` | print the built-in and `hub.toml` sources with id, kind and repository |
-| `tdeck hub versions <id_or_repo>` | print up to 15 release tags, dates and suitable assets; source-build releases are marked `(source build)` |
-| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | download and install one Remote Hub source; latest by default, or pin a release tag or exact asset |
+| `tdeck hub versions <id_or_repo>` | print up to 15 release tags, dates and suitable assets; source-build releases are marked `(source build)`; also lists WinHub catalog sources (entries listed as tags; `--version <verName>` pins a catalog entry) |
+| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | download and install one Remote Hub source; latest by default, or pin a release tag or exact asset; `--version <verName>` can pin a WinHub catalog entry |
 | `tdeck container list` | print every container with architecture, default driver, runner, resolution and game count |
 | `tdeck container desktop <name> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | open that container's Wine desktop directly, no game profile; when neither the launch nor the container specifies a resolution, it auto-detects the container's album resolution |
 | `tdeck container exe <name> <exe> [--runner <name>] [--driver <name>] [--dxvk <name>] [--resolution WxH] [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | run an ad-hoc `.exe` in that container, without a game profile |
@@ -773,12 +815,17 @@ host compiler the first time such a driver is prepared:
 * `runtime/lib/libtdeck_adpkg_icd.so` exports `vk_icdGetInstanceProcAddr`, reads
   the driver's ELF symbol table to find the real entrypoint, and also exports
   the six `AHardwareBuffer_*` functions as the `libnativewindow.so` alias;
+* the ICD wrapper now also supports stripped Android Vulkan HAL drivers exporting
+  only `HMI` (`hw_module_t` → `open("vk0")` → `hwvulkan_device_t` GetInstanceProcAddr/CreateInstance)
+  in addition to ELF symtab entrypoints, and adds `/vendor/lib64` when present;
 * `drivers/<name>/adpkg-icd.json` and `icd.json` point at the wrapper;
 * launches and `tdeck driver test` set `TDECK_ADPKG_PATH`, prepend
   `runtime/lib` to `LD_LIBRARY_PATH`, and keep `$PREFIX/lib` last.
 
 This makes `purple-turnip` and K11MCH1 `.adpkg` zips pass
 `vulkaninfo --summary` and load under `hangover-wine` without root or proot.
+Kimchi/K11MCH1, WinNative, Banners-Turnip, whitebelyash and StevenMXZ AdrenoTools zips
+all pass `tdeck driver test`.
 `clang`/`cc` must be installed; the wrapper is cached and rebuilt only when its
 embedded source changes.
 
@@ -819,6 +866,12 @@ invocation:
 * any other name — a directory under `runners/<name>/`. TermuxDeck looks for
   `bin/wine`, `bin/wine64`, `files/bin/wine`, `files/bin/wine64`, `wine` or
   `wine64`, plus the matching `wineserver`.
+
+Downloaded Winlator Wine/Proton runners can be x86-64 ELF (run under Box64) or
+glibc-linked; `runners::elf_interpreter` auto-wraps glibc binaries with
+`$PREFIX/glibc/lib/ld-linux-aarch64.so.1 --inhibit-cache --library-path ...`.
+Note a fresh x86-64 Wine prefix's first `wineboot -u` under Box64 can take 1–2
+minutes.
 
 Direct container launches resolve the runner in this order: the CLI `--runner`
 flag, then the container's `.tdeck-container.toml` `default_runner`, then `wine`.
@@ -896,6 +949,18 @@ locale, `TERM`, `TMPDIR`/`TEMP`/`TMP`, `USER`, `LOGNAME`, `SHELL`,
 `[env]` still wins for every other variable, but cannot override these temp vars
 or `LIBGL_DRI3_DISABLE`; it can add preload entries after the shim.
 
+Container `default_env` selector keys:
+- `TDECK_VKD3D` — injects `d3d12.dll` into the prefix before launch
+- `TDECK_D7VK` — injects `ddraw.dll` into the prefix before launch
+- `TDECK_TRANSLATOR` — can be `wowbox64`, `fexcore`, a component name, or `none`;
+  injects translator DLLs (and FEXCore `.so` into `.tdeck-translator`) into the prefix
+  before launch
+
+Additionally, `WINEDLLOVERRIDES` (`d3d12=n,b`, `d3d12core=n,b`, `ddraw=n,b`)
+is applied per the standard DXVK override scheme.
+
+TUI Settings → Container rows **VKD3D** and **Translator** control these values.
+
 The runtime follows the scheme mobox and xow64-wine use: Wine and Box64 get a
 self-contained environment instead of the host's. `BOX64_PATH` points at the
 Wine `bin` directory, and `BOX64_LD_LIBRARY_PATH` lists the runner's
@@ -956,6 +1021,8 @@ overridable with `--root DIR` or `TERMUX_DECK_HOME`.
 ├── runtime/lib/               # private ICD wrapper + versioned soname aliases
 ├── runners/<name>/            # Wine, Proton-GE, Box64, FEX-Emu
 ├── dxvk/<name>/x64/ + x32/    # DXVK / VKD3D DLLs
+├── vkd3d/<name>/              # VKD3D DLLs
+├── translators/<name>/         # Box64, WOWBox64, FEX-Emu components
 ├── containers/<name>/         # a full WINEPREFIX
 ├── games/<id>.toml            # one profile per game
 ├── cache/                     # downloads and extracted archives
@@ -1076,6 +1143,7 @@ ever installed into `$PREFIX/lib`.
   and some kernels omit those files.
 * **Profile errors** — `tdeck list` and `tdeck doctor` print the file and the
   parse error; they exit with code `2` when any profile is invalid.
+* **Wine/Proton `.wcp` runner `could not load kernel32.dll` or hangs on first launch** — let the fresh prefix finish `wineboot -u` (slow under Box64) and avoid sharing a prefix bootstrapped by a different Wine build; for 32-bit titles/DXVK ensure `BOX64_DYNAREC_WAIT` is not `0` and `services_mode = "full"`.
 
 ## License
 

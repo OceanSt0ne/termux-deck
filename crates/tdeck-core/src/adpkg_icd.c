@@ -30,8 +30,16 @@ typedef uint32_t (*TdeckNegotiate)(uint32_t *version);
 EXPORT void *vk_icdGetInstanceProcAddr(void *instance, const char *name);
 EXPORT uint32_t vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *version);
 
-static TdeckGetInstanceProcAddr g_get_proc;static TdeckNegotiate g_negotiate;
+static TdeckGetInstanceProcAddr g_get_proc;
+static TdeckNegotiate g_negotiate;
 static int g_initialised; /* 0 = not yet, 1 = tried (success stored in g_get_proc) */
+
+static void *g_library;
+static void *g_hal_device; /* hwvulkan_device_t, kept alive for process lifetime */
+static int g_hal_tried;
+static void *g_hal_enum;
+static void *g_hal_create;
+static TdeckGetInstanceProcAddr g_hal_gipa;
 
 static int name_matches(const char *name, uint64_t available, const char *target) {
     size_t length = strlen(target);
@@ -206,6 +214,7 @@ static void initialise(void) {
     if (!library) {
         return;
     }
+    g_library = library;
 
     /* The driver NEEDs `libnativewindow.so`, which is this wrapper: dlsym on
      * the driver therefore also sees *our* exported ICD entrypoints. Always
@@ -254,10 +263,86 @@ static void initialise(void) {
     }
 }
 
+/* --- Android Vulkan HAL bridge -------------------------------------------
+ *
+ * Newer stripped AdrenoTools builds export only `HMI`, a `hw_module_t`. Its
+ * methods->open(hmi, "vk0", &device) returns a `hwvulkan_device_t` whose
+ * tail holds the three entrypoints. Open the device lazily, once.
+ */
+
+static int plausible_pointer(uintptr_t value) {
+    return value > 0x1000 && value < 0x0001000000000000ULL;
+}
+
+static void setup_hal(void) {
+    if (g_hal_tried) {
+        return;
+    }
+    g_hal_tried = 1;
+    if (!g_library) {
+        return;
+    }
+    void *hmi = dlsym(g_library, "HMI");
+    if (!hmi) {
+        return;
+    }
+    uintptr_t methods = 0;
+    memcpy(&methods, (const char *)hmi + 32, sizeof(methods));
+    if (!plausible_pointer(methods)) {
+        return;
+    }
+    uintptr_t open_address = 0;
+    memcpy(&open_address, (const void *)methods, sizeof(open_address));
+    if (!plausible_pointer(open_address)) {
+        return;
+    }
+    int (*open_module)(const void *, const char *, void **) =
+        (int (*)(const void *, const char *, void **))open_address;
+    void *device = NULL;
+    if (open_module(hmi, "vk0", &device) != 0 || !device) {
+        return;
+    }
+    uintptr_t hal_enum = 0;
+    uintptr_t hal_create = 0;
+    uintptr_t hal_gipa = 0;
+    memcpy(&hal_enum, (const char *)device + 120, sizeof(hal_enum));
+    memcpy(&hal_create, (const char *)device + 128, sizeof(hal_create));
+    memcpy(&hal_gipa, (const char *)device + 136, sizeof(hal_gipa));
+    if (plausible_pointer(hal_enum)) {
+        g_hal_enum = (void *)hal_enum;
+    }
+    if (plausible_pointer(hal_create)) {
+        g_hal_create = (void *)hal_create;
+    }
+    if (plausible_pointer(hal_gipa)) {
+        g_hal_gipa = (TdeckGetInstanceProcAddr)hal_gipa;
+    }
+    g_hal_device = device;
+}
+
 EXPORT void *vk_icdGetInstanceProcAddr(void *instance, const char *name) {
     initialise();
+    void *result = NULL;
     if (g_get_proc && g_get_proc != &vk_icdGetInstanceProcAddr) {
-        return g_get_proc(instance, name);
+        result = g_get_proc(instance, name);
+    }
+    if (result) {
+        return result;
+    }
+    /* Fall back to the Android Vulkan HAL bridge (stripped AdrenoTools
+     * drivers export only `HMI`). */
+    setup_hal();
+    if (name) {
+        if (strcmp(name, "vkCreateInstance") == 0 && g_hal_create) {
+            return g_hal_create;
+        }
+        if (strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0 &&
+            g_hal_enum) {
+            return g_hal_enum;
+        }
+    }
+    if (g_hal_gipa && g_hal_gipa != &vk_icdGetInstanceProcAddr) {
+        return g_hal_gipa(instance, name);
     }
     return NULL;
 }

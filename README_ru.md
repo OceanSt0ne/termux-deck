@@ -229,11 +229,53 @@ TUI и кокпит показывают одни и те же шесть вст
 `hangover-termux`, `box64-termux`, `purple-turnip`, `termux-desktop-turnip`,
 `DXVK` и `dxvk-sarek`.
 
-Proton-сборки `.wcp` из GameNative/Winlator не содержат X11-драйвер
-(`winex11.drv`), поэтому под Termux:X11 работают без видимого окна, а сборки Kron4ek —
-glibc, поэтому на Bionic падают с `dlopen(ntdll.so)`. В встроенный каталог они
-не входят. Экспериментально установить их можно только явным запросом
-`owner/repo`, например `tdeck hub install <owner>/<repo> --kind runner`.
+## WinHub catalogs
+
+Встроенный каталог теперь включает Winlator catalogs и GPU driver repos,
+расширяя общий до_COUNT до 14 builtin sources. Winlator catalog entries are
+converted from release tags into `contents.json`/`pack.json` entries; their
+`type`, `verName`/`versionName`, `verCode`, `remoteUrl`/`url`, and `channel`
+fields map to release versions.
+
+- **Winlator catalogs:**
+  - `winhub-banner` → `The412Banner/winlator-contents` `contents.json`
+  - `winhub-stevenmxz` → `StevenMXZ/Winlator-Contents` `contents.json`
+  - `winhub-arihany` → `Arihany/WinlatorWCPHub` `pack.json`
+- **GPU driver repos:**
+  - `k11mch1-drivers`
+  - `winnative-drivers`
+  - `banners-turnip`
+  - `whitebelyash-drivers`
+  - `stevenmxz-drivers`
+
+`tdeck hub versions <id>` печатает до 15 тегов релизов с подходящими ассетами
+и метаданными каталоговых записей; `tdeck hub install <id> --version <verName>`
+устанавливает конкретный catalog entry (например, `tdeck hub install winhub-banner --version dxvk-3.2.1`).
+
+TUI `[5] Remote Hub` категорийный фильтр переключается клавишей `c` через
+`All`, `GPU Drivers`, `DXVK`, `D7VK`, `VKD3D`, `Box64`, `WOWBox64`, `FEXCore`,
+`Wine`, `Proton`. Клавиша `/` осуществляет поиск по каталогу, `r` — принудительное
+обновление, а пиккер показывает отфильтрованные записи.
+
+`.wcp`, `.wcp.xz`, `.wcp.zst`, `.tzst` и `.tar.zst` архивыDetected by magic
+bytes (zstd/xz/gzip/bzip2/raw tar/zip). The contained `profile.json` is parsed
+and components are routed as follows:
+  - DXVK/D7VK → `dxvk/<name>`
+  - VKD3D → `vkd3d/<name>`
+  - Box64/WOWBox64/FEXCore → `translators/<name>`
+  - Wine/Proton → `runners/<name>` via the AdrenoTools bridge
+
+No false `arm64` filename rejection is applied for `.wcp`/`.zip` files (Windows
+PE DLLs / translators work on aarch64); Banners/WinNative Linux/Wayland variants
+are filtered, and standard Android zips are preferred.
+
+```toml
+# ~/.local/share/termux-deck/hub.toml
+[[sources]]
+name = "winhub-banner"
+kind = "runner"
+repo = "The412Banner/winlator-contents"
+```
 
 Источник задаётся именем из каталога, строкой `owner/repo` или прямой ссылкой
 на архив. Для `owner/repo` по умолчанию берётся последний релиз через GitHub
@@ -549,8 +591,8 @@ WINEDEBUG = "-all"
 | `tdeck container create <name> [--arch win64\|win32] [--runner <name>] [--driver <name>]` | создаёт контейнер и записывает его значения по умолчанию |
 | `tdeck runners` | печатает псевдонимы `wine`/`proton`, затем объединённое сканирование (`hangover-wine`, `glibc-wine`, `system-wine`, затем установленные записи `runners/<name>`), пригодные для `--runner`, плюс строку `box64 <path>`, если Box64 найден |
 | `tdeck hub list` | печатает все источники Remote Hub |
-| `tdeck hub versions <id_or_repo>` | печатает до 15 тегов релизов, дату публикации, подходящие ассеты и `(source build)`, если подходящего бинарника нет |
-| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | скачивает и устанавливает источник; без флагов берёт последний релиз, `--version` закрепляет тег, `--asset` выбирает точное имя ассета, а `--kind` нужен для прямого URL и источника вне каталога |
+| `tdeck hub versions <id_or_repo>` | печатает до 15 тегов релизов, дату публикации, подходящие ассеты и `(source build)`, если подходящего бинарника нет; также перечисляет источники WinHub (entries listed as tags; `--version <verName>` pins a catalog entry) |
+| `tdeck hub install <id_or_repo> [--kind driver\|runner\|dxvk] [--version <tag>] [--asset <name>]` | скачивает и устанавливает источник; без флагов берёт последний релиз, `--version` закрепляет тег, `--asset` выбирает точное имя ассета, а `--kind` нужен для прямого URL и источника вне каталога; `--version <verName>` can pin a WinHub catalog entry |
 | `tdeck doctor` | печатает сессию, GUI-бэкенд, счётчики, раздел `system runners` с именами и путями кандидатов, оба X11-клиента, пути инструментов (включая установленный из Hub `runners/box64*/bin/box64`), статус `x11-repo`/`tur-repo`, строки `hint` и `no-pkg`, когда Wine или Box64 нет, строку `vulkaninfo`, строку `shmem` и `/dev/shm`, а также раздел зависимостей времени выполнения (libxcb, libx11, libxshmfence, libdrm, vulkaninfo, termux-x11) |
 | `tdeck --version` / `tdeck --help` | версия и полная справка |
 
@@ -814,12 +856,18 @@ glibc-runtime, который Bionic `vulkaninfo` загрузить не мож
   читает таблицу символов ELF драйвера, чтобы найти настоящую точку входа, и
   заодно экспортирует шесть функций `AHardwareBuffer_*` как псевдоним
   `libnativewindow.so`;
+* обёртка ICD теперь также поддерживает stripped Android Vulkan HAL drivers,
+  экспортирующие только `HMI` (`hw_module_t` → `open("vk0")` → `hwvulkan_device_t`
+  GetInstanceProcAddr/CreateInstance), дополнительно к entrypoints из ELF symtab,
+  и добавляет `/vendor/lib64` когда присутствует;
 * `drivers/<name>/adpkg-icd.json` и `icd.json` указывают на обёртку;
 * запуски и `tdeck driver test` выставляют `TDECK_ADPKG_PATH`, добавляют
   `runtime/lib` в начало `LD_LIBRARY_PATH` и оставляют `$PREFIX/lib` в конце.
 
 Благодаря этому `purple-turnip` и `.adpkg`-архивы K11MCH1 проходят
 `vulkaninfo --summary` и загружаются под `hangover-wine` без root и proot.
+Kimchi/K11MCH1, WinNative, Banners-Turnip, whitebelyash and StevenMXZ AdrenoTools zips
+all pass `tdeck driver test`.
 Нужны `clang`/`cc`; обёртка кэшируется и пересобирается только при изменении
 встроенного в неё исходника.
 
@@ -855,6 +903,12 @@ Mesa под Bionic загружается без записи в `$PREFIX/lib`.
 * любое другое имя — каталог `runners/<name>/`. TermuxDeck ищет `bin/wine`,
   `bin/wine64`, `files/bin/wine`, `files/bin/wine64`, `wine` или `wine64`, а
   также соответствующий `wineserver`.
+
+Downloaded Winlator Wine/Proton runners can be x86-64 ELF (run under Box64) or
+glibc-linked; `runners::elf_interpreter` auto-wraps glibc binaries with
+`$PREFIX/glibc/lib/ld-linux-aarch64.so.1 --inhibit-cache --library-path ...`.
+Note a fresh x86-64 Wine prefix's first `wineboot -u` under Box64 can take 1–2
+minutes.
 
 Системные раннеры находятся автоматически, без ручного симлинка. `auto_discover`
 и `doctor` сканируют `<PREFIX>/opt/hangover-wine/bin/hangover-wine`,
@@ -929,6 +983,17 @@ x86_64, — а затем добивают через SIGKILL остатки п�
    DLL; переопределения DLL дополняют список DXVK;
 5. блок `[env]` профиля, который перекрывает всё перечисленное, кроме
    принудительных temp-переменных и `LIBGL_DRI3_DISABLE`.
+Container `default_env` selector keys:
+- `TDECK_VKD3D` — injects `d3d12.dll` into the prefix before launch
+- `TDECK_D7VK` — injects `ddraw.dll` into the prefix before launch
+- `TDECK_TRANSLATOR` — can be `wowbox64`, `fexcore`, a component name, or `none`;
+  injects translator DLLs (and FEXCore `.so` into `.tdeck-translator`) into the prefix
+  before launch
+
+Additionally, `WINEDLLOVERRIDES` (`d3d12=n,b`, `d3d12core=n,b`, `ddraw=n,b`)
+is applied per the standard DXVK override scheme.
+
+TUI Settings → Container rows **VKD3D** and **Translator** control these values.
 
 Среда выполнения повторяет схему mobox и xow64-wine: Wine и Box64 получают
 самодостаточное окружение вместо окружения хоста. `BOX64_PATH` указывает на
@@ -1122,6 +1187,7 @@ ASCII-буквы, цифры, `_` или `.`.
   чтение идёт без root и по лучшему усилию, остальной кокпит работает.
 * **Ошибки профилей** — `tdeck list` и `tdeck doctor` печатают файл и ошибку
   разбора; они завершаются с кодом `2`, если какой-то профиль невалиден.
+* **Wine/Proton `.wcp` runner `could not load kernel32.dll` или виснет при первом запуске** — дайте свежему префиксу завершиться `wineboot -u` (بطيء под Box64) и избегайте совместного префикса, bootstrapрованного другой сборкой Wine; для 32-bit titles/DXVK убедитесь, что `BOX64_DYNAREC_WAIT` не `0` и `services_mode = "full"`.
 
 ## Лицензия
 

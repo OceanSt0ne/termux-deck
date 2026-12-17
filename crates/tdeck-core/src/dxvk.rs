@@ -74,12 +74,12 @@ pub fn load_dxvk(dxvk_dir: &Path, name: &str) -> Result<DxvkProfile> {
             name: name.to_string(),
         });
     }
-    let x64_dir = ["x64", "x86_64"]
+    let x64_dir = ["x64", "x86_64", "system32"]
         .iter()
         .map(|sub| path.join(sub))
         .find(|dir| has_dlls(dir))
         .or_else(|| has_dlls(&path).then(|| path.clone()));
-    let x32_dir = ["x32", "x86", "win32"]
+    let x32_dir = ["x32", "x86", "win32", "syswow64"]
         .iter()
         .map(|sub| path.join(sub))
         .find(|dir| has_dlls(dir));
@@ -167,8 +167,12 @@ fn install_dll(source: &Path, target_dir: &Path) -> Result<PathBuf> {
     remove_file_if_exists(&target)?;
     let absolute = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
     if std::os::unix::fs::symlink(&absolute, &target).is_err() {
-        fs::copy(&absolute, &target)
-            .map_err(|e| Error::io(format!("copy {} -> {}", absolute.display(), target.display()), e))?;
+        fs::copy(&absolute, &target).map_err(|e| {
+            Error::io(
+                format!("copy {} -> {}", absolute.display(), target.display()),
+                e,
+            )
+        })?;
     }
     Ok(target)
 }
@@ -181,19 +185,30 @@ fn already_synced(container: &ContainerInfo, profile: &DxvkProfile, marker: &Dxv
     let mut expected = BTreeSet::new();
     if let Some(dir) = &profile.x64_dir {
         for dll in collect_dlls(dir) {
-            expected.insert(("system32", dll.file_name().unwrap().to_string_lossy().to_string()));
+            expected.insert((
+                "system32",
+                dll.file_name().unwrap().to_string_lossy().to_string(),
+            ));
         }
     }
     if container.syswow64().is_dir() {
         if let Some(dir) = &profile.x32_dir {
             for dll in collect_dlls(dir) {
-                expected.insert(("syswow64", dll.file_name().unwrap().to_string_lossy().to_string()));
+                expected.insert((
+                    "syswow64",
+                    dll.file_name().unwrap().to_string_lossy().to_string(),
+                ));
             }
         }
     }
     !expected.is_empty()
         && expected.iter().all(|(sub, name)| {
-            container.path.join("drive_c/windows").join(sub).join(name).exists()
+            container
+                .path
+                .join("drive_c/windows")
+                .join(sub)
+                .join(name)
+                .exists()
         })
 }
 
@@ -310,6 +325,20 @@ mod tests {
         paths.ensure_layout().unwrap();
         let info = create_container(&paths, "game", WineArch::Win64).unwrap();
         (paths, info)
+    }
+
+    #[test]
+    fn scans_windows_system_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let release = tmp.path().join("wcp");
+        fs::create_dir_all(release.join("system32")).unwrap();
+        fs::create_dir_all(release.join("syswow64")).unwrap();
+        fs::write(release.join("system32/d3d11.dll"), b"one").unwrap();
+        fs::write(release.join("syswow64/ddraw.dll"), b"two").unwrap();
+
+        let profile = load_dxvk(tmp.path(), "wcp").unwrap();
+        assert!(profile.x64_dir.unwrap().ends_with("system32"));
+        assert!(profile.x32_dir.unwrap().ends_with("syswow64"));
     }
 
     #[test]

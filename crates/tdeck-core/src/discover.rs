@@ -18,7 +18,8 @@ use crate::runners::{import_runner, which};
 
 /// Archive suffixes that can be imported.
 const ARCHIVE_SUFFIXES: &[&str] = &[
-    ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.gz", ".tgz", ".zip", ".deb", ".adpkg",
+    ".wcp.xz", ".wcp.zst", ".wcp", ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.gz", ".tgz",
+    ".zip", ".deb", ".adpkg",
 ];
 
 /// What kind of component a directory contains.

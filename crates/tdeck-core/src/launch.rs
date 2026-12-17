@@ -20,6 +20,7 @@ use crate::drivers::{prepare_driver, PreparedDriver};
 use crate::dxvk::{load_dxvk, sync_dxvk};
 use crate::env::{self, EnvironmentSpec};
 use crate::error::{Error, Result};
+use crate::inject;
 use crate::models::{ContainerInfo, DxvkProfile, GameConfig};
 use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners::{self, WineRuntime};
@@ -139,6 +140,10 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         };
     }
     let tweak_env = tweaks.environment();
+    let mut game_env = spec.container.default_env.clone();
+    for (key, value) in &spec.game.env {
+        game_env.insert(key.clone(), value.clone());
+    }
     let mut child_env = env::build(&EnvironmentSpec {
         prefix: spec.prefix,
         container: &spec.container.path,
@@ -149,7 +154,7 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         driver_env: &spec.driver.environment(spec.prefix),
         dxvk: spec.dxvk.is_some(),
         tweak_env: &tweak_env,
-        game_env: &spec.game.env,
+        game_env: &game_env,
     });
     env::apply_runtime_environment(
         &mut child_env,
@@ -234,8 +239,19 @@ pub fn execute(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) -> Result<ExitStatu
     Ok(status)
 }
 
+/// Whether a plan's program is the glibc ELF interpreter (`ld-linux*`).
+fn is_elf_loader(program: &Path) -> bool {
+    program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("ld-linux"))
+}
+
 /// Whether a plan's program is a Box64/FEX wrapper.
 fn is_wrapper(program: &Path) -> bool {
+    if is_elf_loader(program) {
+        return false;
+    }
     program
         .file_name()
         .and_then(|name| name.to_str())
@@ -262,6 +278,14 @@ fn wineboot_arguments(plan: &LaunchPlan) -> Vec<String> {
     let mut parts = vec![plan.program.to_string_lossy().to_string()];
     if is_wrapper(&plan.program) && plan.args.first().is_some_and(|arg| is_wine_binary(arg)) {
         parts.push(plan.args[0].clone());
+    } else if is_elf_loader(&plan.program) {
+        // Keep the loader flags and the launcher chain up to Wine; game
+        // arguments after Wine belong to the game, not to `wineboot`.
+        if let Some(index) = plan.args.iter().position(|arg| is_wine_binary(arg)) {
+            parts.extend(plan.args[..=index].iter().cloned());
+        } else {
+            parts.extend(plan.args.iter().cloned());
+        }
     } else if !is_wrapper(&plan.program) {
         let program_name = plan.program.to_string_lossy();
         if !is_wine_binary(program_name.as_ref()) {
@@ -570,7 +594,7 @@ pub fn launch_game_with_x11_backend(
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
     paths.ensure_layout()?;
-    let game = find_game(&paths.games_dir(), game_id)?;
+    let mut game = find_game(&paths.games_dir(), game_id)?;
     log(&format!("game: {} ({})", game.title, game.id));
 
     let container = ensure_container(paths, &game.container, game.arch)?;
@@ -598,6 +622,15 @@ pub fn launch_game_with_x11_backend(
         } else {
             log(&format!("dxvk {} already current", report.profile));
         }
+    }
+
+    let mut effective_env = container.default_env.clone();
+    for (key, value) in &game.env {
+        effective_env.insert(key.clone(), value.clone());
+    }
+    let injection = inject::inject_container_components(paths, &container, &effective_env, log)?;
+    if !injection.overrides.is_empty() {
+        inject::merge_overrides(&mut game.env, &injection.overrides);
     }
 
     let runtime = match runners::resolve(paths, &game.runner) {
@@ -1158,6 +1191,68 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(plan.env["MESA_NO_ERROR"], "0");
+    }
+
+    #[test]
+    fn container_default_env_reaches_game_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut game, mut container, driver, runtime) = fixture(tmp.path());
+        container
+            .default_env
+            .insert("CUSTOM_VAR".into(), "from-container".into());
+        container
+            .default_env
+            .insert("SHARED".into(), "container".into());
+        game.env.insert("SHARED".into(), "game".into());
+        game.env.insert("GAME_ONLY".into(), "game".into());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["CUSTOM_VAR"], "from-container");
+        assert_eq!(plan.env["SHARED"], "game");
+        assert_eq!(plan.env["GAME_ONLY"], "game");
+    }
+
+    #[test]
+    fn wineboot_arguments_load_wine_through_the_glibc_loader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        plan.program = PathBuf::from("/prefix/glibc/lib/ld-linux-aarch64.so.1");
+        plan.args = vec![
+            "--inhibit-cache".into(),
+            "--library-path".into(),
+            "/prefix/glibc/lib".into(),
+            "/usr/bin/wine".into(),
+            "C:/game.exe".into(),
+            "-flag".into(),
+        ];
+        assert_eq!(
+            wineboot_arguments(&plan),
+            vec![
+                "/prefix/glibc/lib/ld-linux-aarch64.so.1",
+                "--inhibit-cache",
+                "--library-path",
+                "/prefix/glibc/lib",
+                "/usr/bin/wine",
+                "wineboot",
+                "-u",
+            ]
+        );
     }
 
     #[test]

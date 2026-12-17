@@ -12,6 +12,7 @@ use crate::drivers::prepare_driver;
 use crate::dxvk::{load_dxvk, sync_dxvk};
 use crate::env::{self, EnvironmentSpec};
 use crate::error::{Error, Result};
+use crate::inject;
 use crate::launch::{self, LaunchPlan};
 use crate::models::{validate_resolution, ContainerInfo, WineArch};
 use crate::paths::{prefix_dir, DeckPaths};
@@ -214,6 +215,13 @@ fn build_container_plan_for(
         None => None,
     };
 
+    let mut effective_env = container.default_env.clone();
+    for (key, value) in &options.extra_env {
+        effective_env.insert(key.clone(), value.clone());
+    }
+    let injection =
+        inject::inject_container_components(paths, container, &effective_env, &mut |_line: &str| {})?;
+
     let runtime = runners::resolve(paths, &runner_name)?;
 
     let mut tweaks = container
@@ -272,6 +280,9 @@ fn build_container_plan_for(
     env::normalize_library_path(&mut child_env, &prefix);
     for (key, value) in &options.extra_env {
         child_env.insert(key.clone(), value.clone());
+    }
+    if !injection.overrides.is_empty() {
+        inject::merge_overrides(&mut child_env, &injection.overrides);
     }
     // Per-launch overrides must not drop the driver/runtime library dirs.
     env::normalize_library_path(&mut child_env, &prefix);
@@ -531,6 +542,13 @@ fn build_ad_hoc_plan_for(
         None => None,
     };
 
+    let mut effective_env = container.default_env.clone();
+    for (key, value) in &options.extra_env {
+        effective_env.insert(key.clone(), value.clone());
+    }
+    let injection =
+        inject::inject_container_components(paths, container, &effective_env, &mut |_line: &str| {})?;
+
     let runtime = runners::resolve(paths, &runner_name)?;
 
     let mut tweaks = container
@@ -581,6 +599,9 @@ fn build_ad_hoc_plan_for(
     env::normalize_library_path(&mut child_env, &prefix);
     for (key, value) in &options.extra_env {
         child_env.insert(key.clone(), value.clone());
+    }
+    if !injection.overrides.is_empty() {
+        inject::merge_overrides(&mut child_env, &injection.overrides);
     }
     // Per-launch overrides must not drop the driver/runtime library dirs.
     env::normalize_library_path(&mut child_env, &prefix);
@@ -1751,6 +1772,39 @@ mod tests {
         // And an unconfigured container falls back to system wine.
         let plain = create_container(&paths, "plain", WineArch::Win64).unwrap();
         assert_eq!(kill_runner_name(&plain), "wine");
+    }
+
+    #[test]
+    fn container_component_injection_reaches_the_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        fake_runner(&paths, "proton-wine");
+        create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let dll = crate::archive::vkd3d_dir(&paths).join("vk1/system32/d3d12.dll");
+        fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        fs::write(&dll, b"vkd3d").unwrap();
+        let env = BTreeMap::from([("TDECK_VKD3D".to_string(), "vk1".to_string())]);
+        set_container_env(&paths, "direct", &env).unwrap();
+
+        let plan = plan_container_launch(
+            &paths,
+            "direct",
+            None,
+            &session(tmp.path(), SessionMode::X11),
+        )
+        .unwrap();
+        assert!(paths
+            .containers_dir()
+            .join("direct/drive_c/windows/system32/d3d12.dll")
+            .is_file());
+        let overrides = plan
+            .env
+            .get("WINEDLLOVERRIDES")
+            .expect("injected overrides");
+        assert!(overrides.split(';').any(|part| part == "d3d12=n,b"));
+        assert!(overrides.split(';').any(|part| part == "d3d12core=n,b"));
     }
 
     #[test]
