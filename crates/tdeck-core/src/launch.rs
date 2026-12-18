@@ -26,7 +26,7 @@ use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners::{self, WineRuntime};
 use crate::session::{SessionInfo, SessionMode};
 use crate::tweaks::ServicesMode;
-use crate::x11::{X11Backend, X11Session};
+use crate::x11::{self, X11Backend, X11Session};
 
 /// All inputs needed to build one Wine command line.
 pub struct LaunchSpec<'a> {
@@ -95,6 +95,188 @@ fn display_for(session: SessionMode, requested: Option<&str>) -> Option<String> 
         SessionMode::Terminal => requested.map(str::to_string),
         SessionMode::X11 => requested.map(str::to_string),
         SessionMode::Wayland => requested.map(str::to_string),
+    }
+}
+
+/// Wayland display name from the live environment or the session socket.
+pub(crate) fn session_wayland_display(session: &SessionInfo) -> Option<String> {
+    std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            session
+                .wayland_socket
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+        })
+}
+
+/// Result of choosing how Wine presents its window for a launch.
+pub(crate) struct Presentation {
+    pub display: Option<String>,
+    pub x11: Option<X11Session>,
+    pub native_wayland: bool,
+    pub wayland_display: Option<String>,
+}
+
+/// Select the presentation route shared by games, containers and ad-hoc exes.
+///
+/// * Native Wayland (`winewayland.drv`) when explicitly requested and available.
+/// * Otherwise the existing terminal / X11 / Wayland bridge, with an automatic
+///   switch to a free Termux:X11 display when the selected display is Xwayland
+///   without DRI3.
+pub(crate) fn select_presentation(
+    session: &SessionInfo,
+    x11_backend: X11Backend,
+    runner_supports_winewayland: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<Presentation> {
+    let wayland_display = session_wayland_display(session);
+    if env::native_wayland_requested() {
+        if wayland_display.is_some() && runner_supports_winewayland {
+            log("native Wayland presentation (winewayland.drv)");
+            return Ok(Presentation {
+                display: None,
+                x11: None,
+                native_wayland: true,
+                wayland_display,
+            });
+        }
+        if wayland_display.is_none() {
+            log("warning: native Wayland presentation requested but WAYLAND_DISPLAY is not set; using the default X11 route");
+        } else {
+            log("warning: native Wayland presentation requested but the runner has no winewayland.drv; using the default X11 route");
+        }
+    }
+
+    let mut x11 = None;
+    let display = match session.mode {
+        SessionMode::Terminal => {
+            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
+        SessionMode::X11 => Some(
+            session
+                .display
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| ":0".to_string()),
+        ),
+        SessionMode::Wayland => {
+            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
+            x11 = Some(guard);
+            Some(display)
+        }
+    };
+    let Some(display) = display else {
+        return Ok(Presentation {
+            display: None,
+            x11,
+            native_wayland: false,
+            wayland_display,
+        });
+    };
+
+    let xwayland = x11::display_is_xwayland(&display);
+    let dri3 = x11::probe_display_dri3(&display);
+    let fallback_disabled = x11::wayland_fallback_disabled();
+    if !x11::display_needs_termux_fallback(&display, xwayland, dri3) {
+        return Ok(Presentation {
+            display: Some(display),
+            x11,
+            native_wayland: false,
+            wayland_display,
+        });
+    }
+    if fallback_disabled {
+        let detail = if xwayland {
+            "is Xwayland without DRI3"
+        } else {
+            "has no DRI3"
+        };
+        log(&format!(
+            "warning: DISPLAY {display} {detail}; {}=1 keeps it",
+            x11::NO_WAYLAND_FALLBACK_ENV
+        ));
+        return Ok(Presentation {
+            display: Some(display),
+            x11,
+            native_wayland: false,
+            wayland_display,
+        });
+    }
+
+    let Some(free) = x11::find_free_x11_display(&session.runtime_dir, 1) else {
+        log(&format!(
+            "warning: no free display for Termux:X11 fallback; keeping {display}"
+        ));
+        return Ok(Presentation {
+            display: Some(display),
+            x11,
+            native_wayland: false,
+            wayland_display,
+        });
+    };
+    let detail = if xwayland {
+        "is Xwayland without DRI3"
+    } else {
+        "has no DRI3"
+    };
+    log(&format!(
+        "tdeck: DISPLAY {display} {detail} — falling back to Termux:X11 on {free} (Wayland/Wayland-native: set {}={})",
+        env::WINE_WAYLAND_ENV,
+        "native"
+    ));
+    match X11Session::ensure_with(&session.runtime_dir, &free, x11_backend, log) {
+        Ok(guard) => {
+            if let Some(previous) = x11.take() {
+                previous.stop(log);
+            }
+            Ok(Presentation {
+                display: Some(free),
+                x11: Some(guard),
+                native_wayland: false,
+                wayland_display,
+            })
+        }
+        Err(err) => {
+            log(&format!(
+                "warning: Termux:X11 fallback on {free} failed: {err}; keeping {display}"
+            ));
+            Ok(Presentation {
+                display: Some(display),
+                x11,
+                native_wayland: false,
+                wayland_display,
+            })
+        }
+    }
+}
+
+/// Apply native Wayland presentation to a plan built through the Wayland env
+/// branch: no `DISPLAY`, keep `WAYLAND_DISPLAY`.
+pub(crate) fn apply_native_wayland(
+    plan: &mut LaunchPlan,
+    mode: SessionMode,
+    wayland_display: Option<&str>,
+) {
+    plan.mode = mode;
+    plan.display = None;
+    plan.env.remove("DISPLAY");
+    if let Some(wayland) = wayland_display {
+        let missing = plan
+            .env
+            .get("WAYLAND_DISPLAY")
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true);
+        if missing {
+            plan.env
+                .insert("WAYLAND_DISPLAY".to_string(), wayland.to_string());
+        }
     }
 }
 
@@ -314,11 +496,12 @@ fn wineboot_arguments(plan: &LaunchPlan) -> Vec<String> {
     parts
 }
 
-/// Environment for `wineboot`, with gstreamer/mscoree disabled like mobox.
+/// Environment for `wineboot`, with gstreamer/mscoree/mshtml disabled like
+/// mobox.
 ///
 /// A fresh prefix otherwise hangs waiting on those services.
 fn wineboot_environment(plan: &LaunchPlan) -> BTreeMap<String, String> {
-    const WINEBOOT_OVERRIDES: &str = "winegstreamer=disabled,mscoree=disabled";
+    const WINEBOOT_OVERRIDES: &str = "winegstreamer=disabled,mscoree=d;mshtml=d";
     let mut env = plan.env.clone();
     let merged = match env
         .get("WINEDLLOVERRIDES")
@@ -329,6 +512,234 @@ fn wineboot_environment(plan: &LaunchPlan) -> BTreeMap<String, String> {
     };
     env.insert("WINEDLLOVERRIDES".into(), merged);
     env
+}
+
+/// Registry/metadata files stored in a cached prefix template.
+const PREFIX_TEMPLATE_FILES: [&str; 4] = [
+    "system.reg",
+    "user.reg",
+    "userdef.reg",
+    ".update-timestamp",
+];
+
+/// Deck root for a container prefix (`<root>/containers/<name>`), if it has
+/// that layout. Prefixes created by unit tests outside a deck are not cached.
+fn cache_root_for_prefix(prefix: &Path) -> Option<PathBuf> {
+    let containers = prefix.parent()?;
+    if containers.file_name().and_then(|name| name.to_str()) != Some("containers") {
+        return None;
+    }
+    containers.parent().map(Path::to_path_buf)
+}
+
+fn sanitize_template_component(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Runner directory name from a launcher path (`.../name/bin/wine`, Proton
+/// `.../name/files/bin/wine`).
+fn runner_name_from_path(path: &Path) -> Option<String> {
+    let mut current = path.parent()?;
+    for _ in 0..2 {
+        let name = current.file_name().and_then(|name| name.to_str());
+        if matches!(name, Some("bin" | "bin64" | "files" | "dist")) {
+            current = current.parent()?;
+        } else {
+            break;
+        }
+    }
+    current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+}
+
+/// Deterministic cache key: architecture + runner identity.
+pub(crate) fn prefix_template_key(plan: &LaunchPlan) -> String {
+    let arch = plan
+        .env
+        .get("WINEARCH")
+        .map(String::as_str)
+        .unwrap_or("win64");
+    let runner = plan
+        .wineserver
+        .as_deref()
+        .and_then(runner_name_from_path)
+        .or_else(|| runner_name_from_path(&plan.program))
+        .unwrap_or_else(|| "default".to_string());
+    format!(
+        "{}-{}",
+        sanitize_template_component(arch),
+        sanitize_template_component(&runner)
+    )
+}
+
+pub(crate) fn prefix_template_dir(root: &Path, key: &str) -> PathBuf {
+    root.join("cache/prefix-templates").join(key)
+}
+
+/// Collect regular files under `source`, skipping symlinks and `.tdeck-*`
+/// markers. Paths are relative to `base`.
+fn collect_template_files(
+    source: &Path,
+    base: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(Error::io(format!("read {}", source.display()), err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| Error::io(format!("read {}", source.display()), err))?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tdeck-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|err| Error::io(format!("stat {}", path.display()), err))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_template_files(&path, base, out)?;
+        } else if metadata.is_file() {
+            let relative = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+            out.push((path, relative));
+        }
+    }
+    Ok(())
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path)
+            .map_err(|err| Error::io(format!("remove {}", path.display()), err)),
+        Ok(_) => std::fs::remove_file(path)
+            .map_err(|err| Error::io(format!("remove {}", path.display()), err)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::io(format!("stat {}", path.display()), err)),
+    }
+}
+
+/// Snapshot a bootstrapped prefix into a reusable template.
+///
+/// Registry files are copied normally (Wine rewrites them); `drive_c/windows`
+/// files are hard-linked when possible with a copy fallback. The snapshot is
+/// built in a sibling temp directory and renamed into place.
+pub(crate) fn save_prefix_template(prefix: &Path, template_dir: &Path) -> Result<()> {
+    if !prefix.join("system.reg").is_file() {
+        return Err(Error::Launch(format!(
+            "prefix has no system.reg: {}",
+            prefix.display()
+        )));
+    }
+    let parent = template_dir
+        .parent()
+        .ok_or_else(|| Error::Launch(format!("invalid template path {}", template_dir.display())))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|err| Error::io(format!("create {}", parent.display()), err))?;
+    let name = template_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("template");
+    let tmp_dir = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let build = (|| -> Result<()> {
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|err| Error::io(format!("create {}", tmp_dir.display()), err))?;
+        for file in PREFIX_TEMPLATE_FILES {
+            let source = prefix.join(file);
+            if source.is_file() {
+                std::fs::copy(&source, tmp_dir.join(file))
+                    .map_err(|err| Error::io(format!("copy {}", source.display()), err))?;
+            }
+        }
+        let windows = prefix.join("drive_c/windows");
+        let mut files = Vec::new();
+        collect_template_files(&windows, &windows, &mut files)?;
+        for (source, relative) in files {
+            let target = tmp_dir.join("drive_c/windows").join(&relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| Error::io(format!("create {}", parent.display()), err))?;
+            }
+            if std::fs::hard_link(&source, &target).is_err() {
+                std::fs::copy(&source, &target)
+                    .map_err(|err| Error::io(format!("copy {}", source.display()), err))?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = build {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+    remove_path_if_exists(template_dir)?;
+    std::fs::rename(&tmp_dir, template_dir).map_err(|err| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Error::io(format!("rename {}", template_dir.display()), err)
+    })?;
+    Ok(())
+}
+
+/// Restore a cached prefix template into an unbootstrapped prefix.
+///
+/// Registry files are always copied (never hard-linked) because Wine rewrites
+/// them. `drive_c/windows` files are hard-linked only when the destination
+/// does not exist, preserving DXVK/injected DLLs placed before initialization.
+/// Returns `true` when `system.reg` now exists.
+pub(crate) fn restore_prefix_template(prefix: &Path, template_dir: &Path) -> Result<bool> {
+    if !template_dir.join("system.reg").is_file() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(prefix)
+        .map_err(|err| Error::io(format!("create {}", prefix.display()), err))?;
+    for file in PREFIX_TEMPLATE_FILES {
+        let source = template_dir.join(file);
+        if source.is_file() {
+            let target = prefix.join(file);
+            crate::util::copy_file_replacing(&source, &target)?;
+        }
+    }
+    let template_windows = template_dir.join("drive_c/windows");
+    let mut files = Vec::new();
+    collect_template_files(&template_windows, &template_windows, &mut files)?;
+    for (source, relative) in files {
+        let target = prefix.join("drive_c/windows").join(&relative);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| Error::io(format!("create {}", parent.display()), err))?;
+        }
+        if std::fs::hard_link(&source, &target).is_err() {
+            std::fs::copy(&source, &target)
+                .map_err(|err| Error::io(format!("copy {}", source.display()), err))?;
+        }
+    }
+    Ok(prefix.join("system.reg").is_file())
 }
 
 /// How long [`initialize_prefix`] waits for `wineboot -u` before continuing.
@@ -355,8 +766,27 @@ pub fn initialize_prefix_with_timeout(
     let Some(prefix) = plan.env.get("WINEPREFIX") else {
         return;
     };
-    if Path::new(prefix).join("system.reg").exists() {
+    let prefix_path = Path::new(prefix);
+    if prefix_path.join("system.reg").exists() {
         return;
+    }
+
+    let template = cache_root_for_prefix(prefix_path).map(|root| {
+        let key = prefix_template_key(plan);
+        let dir = prefix_template_dir(&root, &key);
+        (key, dir)
+    });
+    if let Some((key, dir)) = &template {
+        if dir.join("system.reg").is_file() {
+            match restore_prefix_template(prefix_path, dir) {
+                Ok(true) => {
+                    log(&format!("prefix template: restored from cache ({key})"));
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => log(&format!("prefix template: restore failed: {err}")),
+            }
+        }
     }
 
     log("initializing Wine prefix (wineboot -u)");
@@ -381,16 +811,18 @@ pub fn initialize_prefix_with_timeout(
     };
 
     let started = Instant::now();
+    let mut bootstrapped = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 log(&format!("wineboot -u exited with {status}"));
-                return;
+                bootstrapped = status.success();
+                break;
             }
             Ok(None) => {}
             Err(err) => {
                 log(&format!("wineboot -u failed: {err}"));
-                return;
+                break;
             }
         }
         if started.elapsed() >= timeout {
@@ -420,9 +852,18 @@ pub fn initialize_prefix_with_timeout(
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            return;
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if bootstrapped && prefix_path.join("system.reg").is_file() {
+        if let Some((key, dir)) = &template {
+            match save_prefix_template(prefix_path, dir) {
+                Ok(()) => log(&format!("prefix template: cached ({key})")),
+                Err(err) => log(&format!("prefix template: cache failed: {err}")),
+            }
+        }
     }
 }
 
@@ -684,42 +1125,33 @@ pub fn launch_game_with_x11_backend(
     }
 
     // Wayland needs an X11 display for Wine; keep its bridge guard alive for the
-    // whole game so a server we started is stopped again afterwards.
+    // whole game so a server we started is stopped again afterwards. Xwayland
+    // without DRI3 auto-falls back to a free Termux:X11 display unless disabled.
     let x11_backend = backend.or(game.x11_backend).unwrap_or_default();
-    let mut x11 = None;
-    let display = match session.mode {
-        SessionMode::Terminal => {
-            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
-        SessionMode::X11 => Some(session.display.clone().ok_or_else(no_display_error)?),
-        SessionMode::Wayland => {
-            // Wine only speaks X11: bridge the compositor session through
-            // Xwayland or termux-x11 before building the environment.
-            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
-    };
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().or_else(|| {
-        session
-            .wayland_socket
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-    });
+    let presentation = select_presentation(
+        session,
+        x11_backend,
+        env::runner_has_winewayland(&runtime.wine),
+        log,
+    )?;
+    let native_wayland = presentation.native_wayland;
+    let wayland_display = presentation.wayland_display;
+    let display = presentation.display;
+    let mut x11 = presentation.x11;
 
     let host_prefix = prefix_dir();
+    let spec_session = if native_wayland {
+        SessionMode::Wayland
+    } else {
+        session.mode
+    };
     let mut plan = match build_plan(&LaunchSpec {
         game: &game,
         container: &container,
         driver: &driver,
         dxvk: dxvk_profile.as_ref(),
         runtime: &runtime,
-        session: session.mode,
+        session: spec_session,
         prefix: &host_prefix,
         display: display.as_deref(),
         wayland_display: wayland_display.as_deref(),
@@ -733,6 +1165,9 @@ pub fn launch_game_with_x11_backend(
             return Err(err);
         }
     };
+    if native_wayland {
+        apply_native_wayland(&mut plan, session.mode, wayland_display.as_deref());
+    }
     let _ = crate::system_deps::ensure_runtime_shims(paths);
     env::add_library_path_if_exists(
         &mut plan.env,
@@ -1424,7 +1859,7 @@ mod tests {
     }
 
     #[test]
-    fn wineboot_environment_disables_gstreamer_and_mscoree() {
+    fn wineboot_environment_disables_gstreamer_mscoree_and_mshtml() {
         let tmp = tempfile::tempdir().unwrap();
         let (game, container, driver, runtime) = fixture(tmp.path());
         let mut plan = build_plan(&spec(
@@ -1436,10 +1871,11 @@ mod tests {
             Some(":0"),
         ))
         .unwrap();
-        assert_eq!(
-            wineboot_environment(&plan)["WINEDLLOVERRIDES"],
-            "winegstreamer=disabled,mscoree=disabled"
-        );
+        let overrides = wineboot_environment(&plan)["WINEDLLOVERRIDES"].clone();
+        assert!(overrides.contains("winegstreamer=disabled"), "{overrides}");
+        assert!(overrides.contains("mscoree=d"), "{overrides}");
+        assert!(overrides.contains("mshtml=d"), "{overrides}");
+        assert_eq!(overrides, "winegstreamer=disabled,mscoree=d;mshtml=d");
 
         plan.env.insert(
             "WINEDLLOVERRIDES".into(),
@@ -1448,7 +1884,7 @@ mod tests {
         assert_eq!(
             wineboot_environment(&plan)["WINEDLLOVERRIDES"],
             format!(
-                "{};winegstreamer=disabled,mscoree=disabled",
+                "{};winegstreamer=disabled,mscoree=d;mshtml=d",
                 crate::env::DXVK_DLL_OVERRIDES
             )
         );
@@ -1738,5 +2174,157 @@ mod tests {
         assert!(!lines
             .iter()
             .any(|line| line.contains("initializing Wine prefix")));
+    }
+
+    #[test]
+    fn prefix_template_capture_and_restore_keep_registry_copied_and_windows_linked() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("deck");
+        let prefix_a = root.join("containers/a");
+        let windows_a = prefix_a.join("drive_c/windows/system32");
+        std::fs::create_dir_all(&windows_a).unwrap();
+        std::fs::write(prefix_a.join("system.reg"), b"SYSTEM-REG").unwrap();
+        std::fs::write(prefix_a.join("user.reg"), b"USER-REG").unwrap();
+        std::fs::write(prefix_a.join("userdef.reg"), b"USERDEF-REG").unwrap();
+        std::fs::write(prefix_a.join(".update-timestamp"), b"123").unwrap();
+        std::fs::write(windows_a.join("foo.dll"), b"foo-dll").unwrap();
+        std::fs::write(prefix_a.join("drive_c/windows/.tdeck-marker"), b"skip").unwrap();
+        std::fs::create_dir_all(prefix_a.join("drive_c/users")).unwrap();
+        std::fs::write(prefix_a.join("drive_c/users/skip.txt"), b"skip").unwrap();
+
+        let template = prefix_template_dir(&root, "win64-test-runner");
+        save_prefix_template(&prefix_a, &template).unwrap();
+        assert!(template.join("system.reg").is_file());
+        assert!(template.join("user.reg").is_file());
+        assert!(template.join("userdef.reg").is_file());
+        assert!(template.join(".update-timestamp").is_file());
+        assert!(template
+            .join("drive_c/windows/system32/foo.dll")
+            .is_file());
+        assert!(!template.join("drive_c/windows/.tdeck-marker").exists());
+        assert!(!template.join("drive_c/users").exists());
+
+        // Registry files must be copies, not hard links.
+        assert_ne!(
+            std::fs::metadata(prefix_a.join("system.reg")).unwrap().ino(),
+            std::fs::metadata(template.join("system.reg")).unwrap().ino()
+        );
+        // Windows files are captured (hard-linked when the filesystem allows).
+        assert_eq!(
+            std::fs::read(template.join("drive_c/windows/system32/foo.dll")).unwrap(),
+            b"foo-dll".to_vec()
+        );
+
+        // Container B already has an injected foo.dll: restore must preserve it
+        // and add only the missing files.
+        let prefix_b = root.join("containers/b");
+        let windows_b = prefix_b.join("drive_c/windows/system32");
+        std::fs::create_dir_all(&windows_b).unwrap();
+        std::fs::write(windows_b.join("foo.dll"), b"injected").unwrap();
+        assert!(restore_prefix_template(&prefix_b, &template).unwrap());
+        assert_eq!(
+            std::fs::read(prefix_b.join("system.reg")).unwrap(),
+            b"SYSTEM-REG".to_vec()
+        );
+        assert_eq!(std::fs::read(windows_b.join("foo.dll")).unwrap(), b"injected".to_vec());
+        assert!(!prefix_b.join("drive_c/users").exists());
+
+        // Container C gets foo.dll hard-linked from the template. Replacing it
+        // with unlink+copy must not corrupt the template or container A.
+        let prefix_c = root.join("containers/c");
+        std::fs::create_dir_all(&prefix_c).unwrap();
+        assert!(restore_prefix_template(&prefix_c, &template).unwrap());
+        let foo_c = prefix_c.join("drive_c/windows/system32/foo.dll");
+        let replacement = tmp.path().join("replacement.dll");
+        std::fs::write(&replacement, b"dxvk-dll").unwrap();
+        crate::util::copy_file_replacing(&replacement, &foo_c).unwrap();
+        assert_eq!(std::fs::read(&foo_c).unwrap(), b"dxvk-dll".to_vec());
+        assert_eq!(
+            std::fs::read(template.join("drive_c/windows/system32/foo.dll")).unwrap(),
+            b"foo-dll".to_vec()
+        );
+        assert_eq!(
+            std::fs::read(windows_a.join("foo.dll")).unwrap(),
+            b"foo-dll".to_vec()
+        );
+    }
+
+    #[test]
+    fn initialize_prefix_restores_a_cached_template_without_wineboot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+
+        let source = create_container(&paths, "source", WineArch::Win64).unwrap();
+        std::fs::create_dir_all(source.path.join("drive_c/windows/system32")).unwrap();
+        std::fs::write(source.path.join("system.reg"), b"cached-reg").unwrap();
+        std::fs::write(
+            source.path.join("drive_c/windows/system32/foo.dll"),
+            b"foo",
+        )
+        .unwrap();
+
+        let plan = LaunchPlan {
+            program: PathBuf::from("/nonexistent/wine"),
+            args: vec![
+                "C:/game.exe".to_string(),
+                "arg".to_string(),
+            ],
+            env: BTreeMap::from([
+                (
+                    "WINEPREFIX".to_string(),
+                    paths
+                        .containers_dir()
+                        .join("target")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ("WINEARCH".to_string(), "win64".to_string()),
+            ]),
+            cwd: tmp.path().to_path_buf(),
+            mode: SessionMode::X11,
+            display: Some(":0".to_string()),
+            virtual_desktop: false,
+            wineserver: Some(PathBuf::from("/usr/bin/wineserver")),
+            wineserver_wrapper: None,
+        };
+        let key = prefix_template_key(&plan);
+        let template = prefix_template_dir(paths.root(), &key);
+        save_prefix_template(&source.path, &template).unwrap();
+
+        let target = paths.containers_dir().join("target");
+        let mut lines = Vec::new();
+        initialize_prefix_with_timeout(&plan, &mut |line| lines.push(line.to_string()), Duration::from_millis(100));
+        assert!(target.join("system.reg").is_file());
+        assert!(target.join("drive_c/windows/system32/foo.dll").is_file());
+        assert!(lines
+            .iter()
+            .any(|line| line.contains(&format!("prefix template: restored from cache ({key})"))));
+        assert!(!lines
+            .iter()
+            .any(|line| line.contains("initializing Wine prefix")));
+    }
+
+    #[test]
+    fn apply_native_wayland_drops_display_and_keeps_wayland_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["DISPLAY"], ":0");
+        apply_native_wayland(&mut plan, SessionMode::Wayland, Some("wayland-1"));
+        assert!(!plan.env.contains_key("DISPLAY"));
+        assert_eq!(plan.env["WAYLAND_DISPLAY"], "wayland-1");
+        assert!(plan.display.is_none());
+        assert_eq!(plan.mode, SessionMode::Wayland);
     }
 }

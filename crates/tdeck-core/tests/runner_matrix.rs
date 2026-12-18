@@ -3,7 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn test_tempdir() -> tempfile::TempDir {
+    let prefix = std::env::var_os("PREFIX")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("TERMUX_PREFIX").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/data/com.termux/files/usr"));
+    let tmp = prefix.join("tmp");
+    let _ = fs::create_dir_all(&tmp);
+    tempfile::Builder::new()
+        .prefix("tdeck-test-")
+        .tempdir_in(&tmp)
+        .unwrap()
+}
 
 use tdeck_core::archive::translators_dir;
 use tdeck_core::containers::{create_container, set_container_env};
@@ -80,7 +94,7 @@ fn x11_session(tmp: &Path) -> SessionInfo {
 
 #[test]
 fn proton_files_and_dist_layouts_resolve() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = DeckPaths::new(tmp.path().join("deck"));
     paths.ensure_layout().unwrap();
 
@@ -137,7 +151,7 @@ fn proton_files_and_dist_layouts_resolve() {
 
 #[test]
 fn x86_64_runner_gets_box64_wrapper_and_aarch64_stays_direct() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = DeckPaths::new(tmp.path().join("deck"));
     paths.ensure_layout().unwrap();
 
@@ -178,7 +192,7 @@ fn x86_64_runner_gets_box64_wrapper_and_aarch64_stays_direct() {
 
 #[test]
 fn glibc_elf_runner_uses_termux_loader() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = DeckPaths::new(tmp.path().join("deck"));
     paths.ensure_layout().unwrap();
 
@@ -209,7 +223,7 @@ fn glibc_elf_runner_uses_termux_loader() {
 
 #[test]
 fn proton_container_plan_runs_proton_wine() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = DeckPaths::new(tmp.path().join("deck"));
     paths.ensure_layout().unwrap();
     let container = create_container(&paths, "probe", WineArch::Win64).unwrap();
@@ -254,7 +268,7 @@ fn proton_container_plan_runs_proton_wine() {
 
 #[test]
 fn arm64ec_wine_runner_plan_injects_translator_env() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = DeckPaths::new(tmp.path().join("deck"));
     paths.ensure_layout().unwrap();
     let container = create_container(&paths, "arm", WineArch::Win64).unwrap();
@@ -310,7 +324,7 @@ fn arm64ec_wine_runner_plan_injects_translator_env() {
 
 #[test]
 fn translator_token_prefers_component_with_unix_libraries() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = DeckPaths::new(tmp.path().join("deck"));
     paths.ensure_layout().unwrap();
     let container = create_container(&paths, "dup", WineArch::Win64).unwrap();
@@ -339,7 +353,7 @@ fn translator_token_prefers_component_with_unix_libraries() {
 
 #[test]
 fn dist_and_files_proton_runner_environment() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
 
     let dist_root = tmp.path().join("proton-dist");
     write_file(&dist_root.join("dist/bin/wine"), b"#!/bin/sh\n");

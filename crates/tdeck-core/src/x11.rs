@@ -30,6 +30,13 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for an Android `am start` / `cmd package` call.
 const ANDROID_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound for probing a display with `xdpyinfo`.
+pub const DRI3_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Environment variable that disables the automatic Xwayland -> Termux:X11
+/// fallback when set to `1`.
+pub const NO_WAYLAND_FALLBACK_ENV: &str = "TDECK_NO_WAYLAND_FALLBACK";
+
 /// Android activity that shows the X11 canvas.
 pub const X11_ACTIVITY: &str = "com.termux.x11/com.termux.x11.MainActivity";
 
@@ -438,16 +445,8 @@ fn live_display(session: &SessionInfo) -> Option<String> {
 
 /// Start Xwayland on the first free display and return an owned guard.
 fn start_xwayland(runtime_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<X11Session> {
-    let mut number = 1u32;
-    while x11_display_alive(runtime_dir, &format!(":{number}")) {
-        number += 1;
-        if number > 99 {
-            return Err(Error::Launch(
-                "no free X11 display for Xwayland".to_string(),
-            ));
-        }
-    }
-    let display = format!(":{number}");
+    let display = find_free_x11_display(runtime_dir, 1)
+        .ok_or_else(|| Error::Launch("no free X11 display for Xwayland".to_string()))?;
 
     log(&format!(
         "starting Xwayland {display} -rootless -ac -nolisten tcp"
@@ -487,16 +486,9 @@ fn start_xwayland(runtime_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<X11Se
 
 /// Is any conventional X11 socket for `display` alive?
 fn x11_display_alive(runtime_dir: &Path, display: &str) -> bool {
-    let Some(number) = parse_display_number(display.trim()) else {
-        return false;
-    };
-    let name = format!("X{number}");
-    let candidates = [
-        runtime_dir.join(".X11-unix").join(&name),
-        prefix_dir().join("tmp/.X11-unix").join(&name),
-        PathBuf::from("/tmp/.X11-unix").join(&name),
-    ];
-    candidates.iter().any(|socket| socket_is_alive(socket))
+    x11_socket_candidates(runtime_dir, display)
+        .iter()
+        .any(|socket| socket_is_alive(socket))
 }
 
 /// Poll the conventional X11 socket locations with the shared 200ms cadence.
@@ -520,6 +512,209 @@ fn remove_stale_socket(path: &Path) -> bool {
         return false;
     }
     std::fs::remove_file(path).is_ok()
+}
+
+/// Parse the extension names out of `xdpyinfo` output.
+///
+/// Header/screen lines carry a `:` (`name of display: :0`, `dimensions: ...`)
+/// and are skipped; extension names are the indented, colon-free tokens.
+pub fn parse_xdpyinfo_extensions(stdout: &str) -> Vec<String> {
+    let mut extensions = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains(':') {
+            continue;
+        }
+        let Some(name) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if !extensions.iter().any(|seen| seen == name) {
+            extensions.push(name.to_string());
+        }
+    }
+    extensions
+}
+
+/// Does `xdpyinfo` output list the `DRI3` extension?
+pub fn xdpyinfo_has_dri3(stdout: &str) -> bool {
+    parse_xdpyinfo_extensions(stdout)
+        .iter()
+        .any(|extension| extension == "DRI3")
+}
+
+fn is_xwayland_executable(arg: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(arg);
+    Path::new(text.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Xwayland"))
+}
+
+/// Does a NUL-separated `/proc/<pid>/cmdline` describe Xwayland on `display`?
+pub fn cmdline_is_xwayland(cmdline: &[u8], display: &str) -> bool {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let mentions_xwayland = args.iter().any(|arg| is_xwayland_executable(arg));
+    if !mentions_xwayland {
+        return false;
+    }
+    let wanted = format!(":{number}");
+    let screen = format!("{wanted}.");
+    args.iter()
+        .filter(|arg| !is_xwayland_executable(arg))
+        .any(|arg| {
+            let value = String::from_utf8_lossy(arg);
+            let value = value.trim();
+            value == wanted || value.starts_with(&screen)
+        })
+}
+
+/// Is an `Xwayland` process on `display` visible under `proc_root`?
+pub fn display_is_xwayland_in(proc_root: &Path, display: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let cmdline = match std::fs::read(entry.path().join("cmdline")) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        if cmdline_is_xwayland(&cmdline, display) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Is `display` served by rootless Xwayland on this host?
+pub fn display_is_xwayland(display: &str) -> bool {
+    display_is_xwayland_in(Path::new("/proc"), display)
+}
+
+/// Probe whether `display` reports the DRI3 extension.
+///
+/// Preference order:
+/// 1. `xdpyinfo -display <display>` when the binary is installed (`DRI3` line).
+/// 2. `/proc` scan for an `Xwayland` process bound to the display -> `Some(false)`.
+/// 3. `None` when the answer is unknown (callers assume usable).
+pub fn probe_display_dri3_with(
+    display: &str,
+    xdpyinfo: Option<&Path>,
+    proc_root: &Path,
+    timeout: Duration,
+) -> Option<bool> {
+    if let Some(xdpyinfo) = xdpyinfo {
+        let mut command = Command::new(xdpyinfo);
+        command.args(["-display", display]);
+        if let Some(output) = command_output_with_timeout(command, timeout) {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Some(xdpyinfo_has_dri3(&stdout));
+            }
+        }
+    }
+    if display_is_xwayland_in(proc_root, display) {
+        return Some(false);
+    }
+    None
+}
+
+/// Probe whether the live `display` has DRI3; `None` means unknown.
+pub fn probe_display_dri3(display: &str) -> Option<bool> {
+    let xdpyinfo = which("xdpyinfo");
+    probe_display_dri3_with(
+        display,
+        xdpyinfo.as_deref(),
+        Path::new("/proc"),
+        DRI3_PROBE_TIMEOUT,
+    )
+}
+
+fn dri3_warning_for(display: &str, xwayland: bool) -> String {
+    let reason = if xwayland {
+        "is Xwayland without DRI3"
+    } else {
+        "has no DRI3"
+    };
+    format!(
+        "display {display} {reason}; Vulkan/DXVK presentation may fail — launches auto-fallback \
+         to Termux:X11 on a free display (set {NO_WAYLAND_FALLBACK_ENV}=1 to disable)"
+    )
+}
+
+/// Human-readable warning when `display` is Xwayland or lacks DRI3.
+pub fn display_dri3_warning(display: &str) -> Option<String> {
+    let xwayland = display_is_xwayland(display);
+    let missing = display_needs_termux_fallback(display, xwayland, probe_display_dri3(display));
+    missing.then(|| dri3_warning_for(display, xwayland))
+}
+
+/// Should `display` be replaced by a dedicated Termux:X11 display?
+///
+/// Pure helper: true when the display is known Xwayland or the probe reported
+/// DRI3 missing, regardless of the opt-out variable.
+pub fn display_needs_termux_fallback(display: &str, xwayland: bool, dri3: Option<bool>) -> bool {
+    parse_display_number(display.trim()).is_some() && (xwayland || dri3 == Some(false))
+}
+
+/// Is the automatic Xwayland -> Termux:X11 fallback disabled by environment?
+pub fn fallback_disabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup(NO_WAYLAND_FALLBACK_ENV).is_some_and(|value| value.trim() == "1")
+}
+
+/// [`fallback_disabled_from`] using the live process environment.
+pub fn wayland_fallback_disabled() -> bool {
+    fallback_disabled_from(&|key| std::env::var(key).ok())
+}
+
+/// Pure routing decision for a selected display.
+pub fn should_fallback_to_termux_x11(
+    display: &str,
+    xwayland: bool,
+    dri3: Option<bool>,
+    fallback_disabled: bool,
+) -> bool {
+    !fallback_disabled && display_needs_termux_fallback(display, xwayland, dri3)
+}
+
+/// Conventional X11 socket paths for `display`.
+fn x11_socket_candidates(runtime_dir: &Path, display: &str) -> Vec<PathBuf> {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return Vec::new();
+    };
+    let name = format!("X{number}");
+    vec![
+        runtime_dir.join(".X11-unix").join(&name),
+        prefix_dir().join("tmp/.X11-unix").join(&name),
+        PathBuf::from("/tmp/.X11-unix").join(&name),
+    ]
+}
+
+/// Is a socket file present (live or stale) for `display`?
+pub fn x11_display_occupied(runtime_dir: &Path, display: &str) -> bool {
+    x11_socket_candidates(runtime_dir, display)
+        .iter()
+        .any(|socket| socket.symlink_metadata().is_ok() || socket_is_alive(socket))
+}
+
+/// First display (`:start`, `:start+1`, ...) with no socket file or listener.
+pub fn find_free_x11_display(runtime_dir: &Path, start: u32) -> Option<String> {
+    for number in start..=99 {
+        let display = format!(":{number}");
+        if !x11_display_occupied(runtime_dir, &display) {
+            return Some(display);
+        }
+    }
+    None
 }
 
 /// Bring the Termux:X11 activity to the foreground. Best effort: a desktop
@@ -840,5 +1035,147 @@ mod tests {
         let output = command_output_with_timeout(command, ANDROID_COMMAND_TIMEOUT).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"hello");
+    }
+
+    #[test]
+    fn xdpyinfo_extensions_detect_dri3() {
+        let with_dri3 = "\
+name of display:    :0
+number of extensions:    3
+    BIG-REQUESTS
+    DRI3
+    MIT-SHM
+default screen number:    0
+";
+        assert!(xdpyinfo_has_dri3(with_dri3));
+        let extensions = parse_xdpyinfo_extensions(with_dri3);
+        assert!(extensions.contains(&"DRI3".to_string()));
+        assert!(extensions.contains(&"MIT-SHM".to_string()));
+
+        let without = "\
+number of extensions:    2
+    BIG-REQUESTS
+    XInputExtension
+";
+        assert!(!xdpyinfo_has_dri3(without));
+        assert!(parse_xdpyinfo_extensions(without).contains(&"XInputExtension".to_string()));
+    }
+
+    #[test]
+    fn cmdline_parsing_finds_xwayland_for_the_right_display() {
+        let cmdline = b"/data/data/com.termux/files/usr/bin/Xwayland\0:0\0-rootless\0-ac\0";
+        assert!(cmdline_is_xwayland(cmdline, ":0"));
+        assert!(cmdline_is_xwayland(cmdline, ":0.0"));
+        assert!(!cmdline_is_xwayland(cmdline, ":1"));
+        assert!(!cmdline_is_xwayland(
+            b"/usr/bin/Xwayland\0-listener\0",
+            ":0"
+        ));
+        assert!(!cmdline_is_xwayland(b"/usr/bin/bash\0:0\0", ":0"));
+    }
+
+    #[test]
+    fn fake_proc_tree_reports_xwayland_for_its_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let pid_dir = proc_root.join("1234");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("cmdline"),
+            b"/usr/bin/Xwayland\0:0\0-rootless\0",
+        )
+        .unwrap();
+        let other = proc_root.join("77");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("cmdline"), b"/usr/bin/termux-x11\0:1\0-ac\0").unwrap();
+
+        assert!(display_is_xwayland_in(&proc_root, ":0"));
+        assert!(!display_is_xwayland_in(&proc_root, ":1"));
+        assert!(!display_is_xwayland_in(&proc_root, ":2"));
+    }
+
+    #[test]
+    fn probe_uses_xdpyinfo_when_available_and_proc_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let shell = Path::new("/system/bin/sh");
+        if !shell.is_file() {
+            return;
+        }
+
+        // Fake xdpyinfo reporting a DRI3-less display.
+        let script = tmp.path().join("xdpyinfo");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'number of extensions: 1\\n    BIG-REQUESTS\\n'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        assert_eq!(
+            probe_display_dri3_with(":5", Some(&script), &proc_root, DRI3_PROBE_TIMEOUT),
+            Some(false)
+        );
+
+        // Without xdpyinfo, an Xwayland cmdline marks the display DRI3-less.
+        let pid = proc_root.join("4321");
+        std::fs::create_dir_all(&pid).unwrap();
+        std::fs::write(pid.join("cmdline"), b"Xwayland\0:7\0-rootless\0").unwrap();
+        assert_eq!(
+            probe_display_dri3_with(":7", None, &proc_root, DRI3_PROBE_TIMEOUT),
+            Some(false)
+        );
+        assert_eq!(
+            probe_display_dri3_with(":8", None, &proc_root, DRI3_PROBE_TIMEOUT),
+            None
+        );
+    }
+
+    #[test]
+    fn fallback_decision_honors_opt_out_and_unknown_probe() {
+        assert!(!fallback_disabled_from(&|_| None));
+        assert!(!fallback_disabled_from(&|key| {
+            (key == NO_WAYLAND_FALLBACK_ENV).then(|| "0".to_string())
+        }));
+        assert!(fallback_disabled_from(&|key| {
+            (key == NO_WAYLAND_FALLBACK_ENV).then(|| "1".to_string())
+        }));
+
+        assert!(should_fallback_to_termux_x11(":0", true, Some(false), false));
+        assert!(!should_fallback_to_termux_x11(":0", true, Some(false), true));
+        assert!(should_fallback_to_termux_x11(":0", false, Some(false), false));
+        assert!(!should_fallback_to_termux_x11(":0", false, Some(true), false));
+        assert!(!should_fallback_to_termux_x11(":0", false, None, false));
+        assert!(!should_fallback_to_termux_x11(":0", false, None, true));
+    }
+
+    #[test]
+    fn dri3_warning_names_the_problem_and_the_opt_out() {
+        let warning = dri3_warning_for(":0", true);
+        assert!(warning.contains("display :0 is Xwayland without DRI3"));
+        assert!(warning.contains("Vulkan/DXVK presentation may fail"));
+        assert!(warning.contains("Termux:X11"));
+        assert!(warning.contains("TDECK_NO_WAYLAND_FALLBACK=1"));
+
+        let other = dri3_warning_for(":2", false);
+        assert!(other.contains("display :2 has no DRI3"));
+        assert!(!other.contains("Xwayland"));
+    }
+
+    #[test]
+    fn free_display_skips_live_and_stale_sockets() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(find_free_x11_display(tmp.path(), 1).as_deref(), Some(":1"));
+
+        let socket_dir = tmp.path().join(".X11-unix");
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let _live = UnixListener::bind(socket_dir.join("X1")).unwrap();
+        // A stale socket file also reserves the display number.
+        std::fs::write(socket_dir.join("X2"), b"").unwrap();
+        assert_eq!(find_free_x11_display(tmp.path(), 1).as_deref(), Some(":3"));
     }
 }

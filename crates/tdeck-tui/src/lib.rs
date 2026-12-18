@@ -74,7 +74,14 @@ impl TerminalSession {
             return Err(err.into());
         }
         match Terminal::new(CrosstermBackend::new(stdout())) {
-            Ok(terminal) => Ok(Self { terminal }),
+            Ok(mut terminal) => {
+                if let Err(err) = terminal.clear() {
+                    let _ = execute!(out, LeaveAlternateScreen, DisableMouseCapture);
+                    let _ = disable_raw_mode();
+                    return Err(err.into());
+                }
+                Ok(Self { terminal })
+            }
             Err(err) => {
                 let _ = execute!(out, LeaveAlternateScreen, DisableMouseCapture);
                 let _ = disable_raw_mode();
@@ -108,6 +115,8 @@ impl Drop for TerminalSession {
 }
 
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+    // Start from a clean screen so the first frame never shows stale cells.
+    terminal.clear()?;
     loop {
         app.poll_launch();
         app.poll_tasks();
@@ -122,10 +131,13 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
         if event::poll(Duration::from_millis(120))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Resize(_, _) => {
-                    // Terminal::autoresize also handles this, but drawing here
-                    // keeps the cockpit correct even when the backend does not
-                    // report the new size until the next frame.
+                Event::Resize(cols, _) => {
+                    // Terminal::autoresize also handles this, but clearing and
+                    // redrawing here keeps the cockpit correct even when the
+                    // backend does not report the new size until the next
+                    // frame, and avoids smeared cells after a resize.
+                    app.update_width(cols);
+                    terminal.clear()?;
                     terminal.draw(|frame| ui::draw(frame, app))?;
                 }
                 _ => {}

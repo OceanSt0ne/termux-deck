@@ -21,6 +21,13 @@ use crate::util::{
 };
 use crate::x11::X11Backend;
 
+/// Everything removed by [`clean_test_artifacts`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CleanReport {
+    pub containers: Vec<String>,
+    pub games: Vec<String>,
+}
+
 /// Metadata file written at the root of every container.
 pub const META_FILE: &str = ".tdeck-container.toml";
 
@@ -768,6 +775,139 @@ pub fn delete_container(
     fs::remove_dir_all(&info.path)
         .map_err(|e| Error::io(format!("remove {}", info.path.display()), e))?;
     Ok(())
+}
+
+fn is_test_game_id(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    [
+        "rt-", "rv", "wh-", "smoke-", "test-", "fresh-", "perf",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_test_game_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.starts_with("rt ")
+        || lower.starts_with("rv ")
+        || lower.starts_with("wh ")
+        || lower.starts_with("smoke")
+        || lower.starts_with("test")
+}
+
+fn is_test_game(game: &GameConfig, file_stem: &str) -> bool {
+    game.container != "default"
+        || is_test_game_id(&game.id)
+        || is_test_game_id(file_stem)
+        || is_test_game_title(&game.title)
+}
+
+fn test_game_entries(paths: &DeckPaths) -> Result<Vec<(String, PathBuf)>> {
+    let dir = paths.games_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(Error::io(format!("read {}", dir.display()), err)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| Error::io(format!("read {}", dir.display()), err))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| Error::io(format!("stat {}", path.display()), err))?;
+        if !file_type.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+            .to_string();
+        let (id, remove) = match crate::config::load_game_file(&path) {
+            Ok(game) => {
+                let id = if game.id.is_empty() {
+                    stem.clone()
+                } else {
+                    game.id.clone()
+                };
+                (id, is_test_game(&game, &stem))
+            }
+            Err(_) => (stem.clone(), is_test_game_id(&stem)),
+        };
+        if remove {
+            found.push((id, path));
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    Ok(found)
+}
+
+fn test_container_entries(paths: &DeckPaths) -> Result<Vec<(String, PathBuf)>> {
+    let dir = paths.containers_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(Error::io(format!("read {}", dir.display()), err)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| Error::io(format!("read {}", dir.display()), err))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "default" {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| Error::io(format!("stat {}", path.display()), err))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        found.push((name, path));
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(found)
+}
+
+/// List what [`clean_test_artifacts`] would remove, without deleting anything.
+pub fn preview_test_artifacts(paths: &DeckPaths) -> Result<CleanReport> {
+    Ok(CleanReport {
+        containers: test_container_entries(paths)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+        games: test_game_entries(paths)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+    })
+}
+
+/// Remove leftover test containers and test game profiles from the deck root.
+///
+/// Keeps the `default` container, real games that target `default` (for
+/// example `aio32.toml` / `aio64.toml`), and everything under `drivers/`,
+/// `dxvk/`, `runners/`, `translators/`, `vkd3d/`, `runtime/`, `cache/` and
+/// `logs/`. Games are removed before containers so `delete_container`'s
+/// re-homing to `default` never preserves a test profile. Idempotent.
+pub fn clean_test_artifacts(paths: &DeckPaths) -> Result<CleanReport> {
+    let mut report = CleanReport::default();
+
+    // Games first: deleting a container detaches games to `default`, which
+    // would keep a test profile alive if containers were removed first.
+    for (id, path) in test_game_entries(paths)? {
+        fs::remove_file(&path)
+            .map_err(|err| Error::io(format!("remove {}", path.display()), err))?;
+        report.games.push(id);
+    }
+
+    for (name, path) in test_container_entries(paths)? {
+        fs::remove_dir_all(&path)
+            .map_err(|err| Error::io(format!("remove {}", path.display()), err))?;
+        report.containers.push(name);
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1533,5 +1673,115 @@ mod tests {
         let info = load_container(&paths, "direct").unwrap();
         assert_eq!(info.default_driver, None);
         assert_eq!(info.default_runner.as_deref(), Some("proton-ge-9-20"));
+    }
+
+    #[test]
+    fn clean_removes_test_artifacts_and_keeps_default_and_real_games() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "default", WineArch::Win64).unwrap();
+        create_container(&paths, "rt-1", WineArch::Win64).unwrap();
+        create_container(&paths, "smoke", WineArch::Win64).unwrap();
+        create_container(&paths, "steam", WineArch::Win64).unwrap();
+
+        let mut aio32 = GameConfig::sample("aio32");
+        aio32.title = "AIO Graphics Test 32".into();
+        let mut aio64 = GameConfig::sample("aio64");
+        aio64.title = "AIO Graphics Test 64".into();
+        let mut rt = GameConfig::sample("rt-msg");
+        rt.title = "RT message test".into();
+        let mut rv = GameConfig::sample("rv-loop");
+        rv.title = "RV loop".into();
+        let mut smoke = GameConfig::sample("smoke-1");
+        smoke.title = "Smoke run".into();
+        let mut fresh = GameConfig::sample("fresh-cmd");
+        fresh.title = "Fresh cmd".into();
+        let mut perf = GameConfig::sample("perf1");
+        perf.title = "Perf run".into();
+        let mut steam = GameConfig::sample("steam");
+        steam.title = "Steam".into();
+        steam.container = "steam".into();
+        // Targets default but carries a test title.
+        let mut titled = GameConfig::sample("renamed");
+        titled.title = "Test Something".into();
+        for game in [
+            &aio32, &aio64, &rt, &rv, &smoke, &fresh, &perf, &steam, &titled,
+        ] {
+            save_game_profile(&paths.games_dir(), game).unwrap();
+        }
+        fs::create_dir_all(paths.drivers_dir().join("turnip/lib")).unwrap();
+        fs::write(paths.drivers_dir().join("turnip/keep"), b"driver").unwrap();
+        fs::create_dir_all(paths.runners_dir().join("wine/keep")).unwrap();
+        fs::write(paths.runners_dir().join("wine/keep/bin"), b"runner").unwrap();
+        fs::create_dir_all(paths.cache_dir().join("keep")).unwrap();
+        fs::write(paths.cache_dir().join("keep/item"), b"cache").unwrap();
+
+        let preview = preview_test_artifacts(&paths).unwrap();
+        assert_eq!(
+            preview.containers,
+            vec!["rt-1".to_string(), "smoke".to_string(), "steam".to_string()]
+        );
+        assert_eq!(
+            preview.games,
+            vec![
+                "fresh-cmd".to_string(),
+                "perf1".to_string(),
+                "renamed".to_string(),
+                "rt-msg".to_string(),
+                "rv-loop".to_string(),
+                "smoke-1".to_string(),
+                "steam".to_string(),
+            ]
+        );
+        // Preview must not delete anything.
+        assert!(paths.containers_dir().join("rt-1").is_dir());
+
+        let report = clean_test_artifacts(&paths).unwrap();
+        assert_eq!(report, preview);
+        assert!(paths.containers_dir().join("default").is_dir());
+        for gone in ["rt-1", "smoke", "steam"] {
+            assert!(!paths.containers_dir().join(gone).exists(), "{gone}");
+        }
+        assert!(paths.games_dir().join("aio32.toml").is_file());
+        assert!(paths.games_dir().join("aio64.toml").is_file());
+        for gone in [
+            "fresh-cmd.toml",
+            "perf1.toml",
+            "renamed.toml",
+            "rt-msg.toml",
+            "rv-loop.toml",
+            "smoke-1.toml",
+            "steam.toml",
+        ] {
+            assert!(!paths.games_dir().join(gone).exists(), "{gone}");
+        }
+        assert!(paths.drivers_dir().join("turnip/keep").is_file());
+        assert!(paths.runners_dir().join("wine/keep/bin").is_file());
+        assert!(paths.cache_dir().join("keep/item").is_file());
+
+        let second = clean_test_artifacts(&paths).unwrap();
+        assert!(second.containers.is_empty());
+        assert!(second.games.is_empty());
+    }
+
+    #[test]
+    fn clean_skips_symlinked_or_non_directory_container_entries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "default", WineArch::Win64).unwrap();
+        fs::write(paths.containers_dir().join("stray-file"), b"x").unwrap();
+        let target = tmp.path().join("outside");
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, paths.containers_dir().join("linked")).unwrap();
+
+        let report = clean_test_artifacts(&paths).unwrap();
+        assert!(report.containers.is_empty());
+        assert!(paths.containers_dir().join("stray-file").is_file());
+        assert!(paths.containers_dir().join("linked").symlink_metadata().is_ok());
+        assert!(target.is_dir());
     }
 }

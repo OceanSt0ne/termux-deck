@@ -72,6 +72,22 @@ pub fn remove_file_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Copy `source` over `target`, unlinking the destination first.
+///
+/// Prefix templates hard-link `drive_c/windows` files between containers; an
+/// in-place overwrite would corrupt the template and every linked copy, so
+/// replacements must unlink before writing.
+pub fn copy_file_replacing(source: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| Error::io(format!("create {}", parent.display()), e))?;
+    }
+    remove_file_if_exists(target)?;
+    fs::copy(source, target)
+        .map_err(|e| Error::io(format!("copy {} -> {}", source.display(), target.display()), e))?;
+    Ok(())
+}
+
 /// Sorted directory names, ignoring dot-directories.
 pub fn list_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -177,6 +193,32 @@ mod tests {
         atomic_write(&path, "one").unwrap();
         atomic_write(&path, "two").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+    }
+
+    #[test]
+    fn copy_file_replacing_replaces_content_without_touching_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.dll");
+        let original = tmp.path().join("original.dll");
+        let target = tmp.path().join("target.dll");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&original, b"old").unwrap();
+        // Android/Termux storage often forbids hardlinks; when they work, make
+        // sure replacing the linked path does not touch its sibling.
+        let linked = fs::hard_link(&original, &target).is_ok();
+
+        copy_file_replacing(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new".to_vec());
+        assert_eq!(fs::read(&original).unwrap(), b"old".to_vec());
+        if linked {
+            let other = tmp.path().join("other.dll");
+            let replacement = tmp.path().join("replacement.dll");
+            fs::write(&replacement, b"replaced").unwrap();
+            fs::hard_link(&original, &other).unwrap();
+            copy_file_replacing(&replacement, &other).unwrap();
+            assert_eq!(fs::read(&other).unwrap(), b"replaced".to_vec());
+            assert_eq!(fs::read(&original).unwrap(), b"old".to_vec());
+        }
     }
 
     #[test]

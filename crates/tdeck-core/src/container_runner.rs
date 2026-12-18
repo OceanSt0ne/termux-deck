@@ -19,7 +19,7 @@ use crate::paths::{prefix_dir, DeckPaths};
 use crate::runners;
 use crate::session::{SessionInfo, SessionMode};
 use crate::tweaks::{PerfPreset, ServicesMode, Tweaks};
-use crate::x11::{X11Backend, X11Session};
+use crate::x11::X11Backend;
 
 /// A Wine built-in program that can be opened in a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,38 +347,42 @@ fn launch_container(
     options: &ContainerLaunchOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
-    // Keep the guard until the launch finishes so a started server is killed on
-    // every path out of this function.
-    let mut x11 = None;
-
     let container = ensure_container(paths, name, WineArch::Win64)?;
-    record_last_runner(&container.path, &effective_runner_name(&container, options));
+    let runner_name = effective_runner_name(&container, options);
+    record_last_runner(&container.path, &runner_name);
     let x11_backend = effective_x11_backend(options.x11_backend, container.default_x11_backend);
 
     // A Wayland compositor or a plain terminal still needs an X11 display for
-    // Wine, so start or adopt the bridge before the plan embeds DISPLAY.
-    let display = match session.mode {
-        SessionMode::Terminal => {
-            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
+    // Wine, so start or adopt the bridge before the plan embeds DISPLAY. The
+    // presentation helper also handles the Xwayland -> Termux:X11 fallback and
+    // the optional native Wayland (winewayland.drv) route.
+    let native_requested = env::native_wayland_requested();
+    let runner_supports_native = native_requested
+        && launch::session_wayland_display(session).is_some()
+        && runners::resolve(paths, &runner_name)
+            .map(|runtime| env::runner_has_winewayland(&runtime.wine))
+            .unwrap_or(false);
+    let presentation =
+        launch::select_presentation(session, x11_backend, runner_supports_native, log)?;
+    let native_wayland = presentation.native_wayland;
+    let wayland_display = presentation.wayland_display;
+    let display = presentation.display;
+    let mut x11 = presentation.x11;
+    let planning_session = if native_wayland {
+        SessionInfo {
+            mode: SessionMode::Wayland,
+            ..session.clone()
         }
-        SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
-        SessionMode::Wayland => {
-            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
+    } else {
+        session.clone()
     };
 
     // Validate the runner, driver, DXVK and resolution before executing.
-    let plan = match build_container_plan_for(
+    let mut plan = match build_container_plan_for(
         paths,
         &container,
         tool,
-        session,
+        &planning_session,
         display.as_deref(),
         options,
     ) {
@@ -394,6 +398,9 @@ fn launch_container(
             return Err(err);
         }
     };
+    if native_wayland {
+        launch::apply_native_wayland(&mut plan, session.mode, wayland_display.as_deref());
+    }
 
     log(&format!("container: {name}"));
     log(&format!(
@@ -688,8 +695,6 @@ pub fn run_ad_hoc_exe_with(
     options: &ContainerLaunchOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExitStatus> {
-    let mut x11 = None;
-
     let container_info = ensure_container(paths, container, WineArch::Win64)?;
     // Reject a missing executable before starting any X11 bridge; otherwise a
     // terminal session would wait for a display it does not need.
@@ -700,32 +705,37 @@ pub fn run_ad_hoc_exe_with(
             resolved.display()
         )));
     }
+    let runner_name = effective_runner_name(&container_info, options);
     let x11_backend = effective_x11_backend(
         options.x11_backend,
         container_info.default_x11_backend,
     );
-
-    let display = match session.mode {
-        SessionMode::Terminal => {
-            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
+    let native_requested = env::native_wayland_requested();
+    let runner_supports_native = native_requested
+        && launch::session_wayland_display(session).is_some()
+        && runners::resolve(paths, &runner_name)
+            .map(|runtime| env::runner_has_winewayland(&runtime.wine))
+            .unwrap_or(false);
+    let presentation =
+        launch::select_presentation(session, x11_backend, runner_supports_native, log)?;
+    let native_wayland = presentation.native_wayland;
+    let wayland_display = presentation.wayland_display;
+    let display = presentation.display;
+    let mut x11 = presentation.x11;
+    let planning_session = if native_wayland {
+        SessionInfo {
+            mode: SessionMode::Wayland,
+            ..session.clone()
         }
-        SessionMode::X11 => Some(session.display.clone().unwrap_or_else(|| ":0".to_string())),
-        SessionMode::Wayland => {
-            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
+    } else {
+        session.clone()
     };
 
-    let plan = match build_ad_hoc_plan_for(
+    let mut plan = match build_ad_hoc_plan_for(
         paths,
         &container_info,
         exe_path,
-        session,
+        &planning_session,
         display.as_deref(),
         options,
     ) {
@@ -741,11 +751,11 @@ pub fn run_ad_hoc_exe_with(
             return Err(err);
         }
     };
+    if native_wayland {
+        launch::apply_native_wayland(&mut plan, session.mode, wayland_display.as_deref());
+    }
 
-    record_last_runner(
-        &container_info.path,
-        &effective_runner_name(&container_info, options),
-    );
+    record_last_runner(&container_info.path, &runner_name);
     log(&format!("container: {container}"));
     log(&format!("mode: {} (ad-hoc executable)", session.mode));
     log(&format!("exec: {}", plan.describe()));

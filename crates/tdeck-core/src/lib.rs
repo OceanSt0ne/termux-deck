@@ -38,9 +38,10 @@ pub use container_runner::{
     run_ad_hoc_exe_with, ContainerLaunchOptions, ContainerStatus, ContainerTool, WineKillSummary,
 };
 pub use containers::{
-    delete_container, set_container_defaults, set_container_env, set_container_runner,
-    set_container_tweaks, ContainerDefaults,
+    clean_test_artifacts, delete_container, preview_test_artifacts, set_container_defaults,
+    set_container_env, set_container_runner, set_container_tweaks, CleanReport, ContainerDefaults,
 };
+pub use env::{native_wayland_requested, runner_has_winewayland};
 pub use discover::{
     auto_discover, auto_discover_in, import_path, ComponentKind, DiscoverReport, Discovered,
 };

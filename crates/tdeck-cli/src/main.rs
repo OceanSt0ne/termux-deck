@@ -88,6 +88,12 @@ enum Command {
     List,
     /// Show detected session, components and environment
     Doctor,
+    /// Remove leftover test containers and test game profiles
+    Clean {
+        /// Only list what would be removed
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Launch the terminal cockpit directly
     Tui,
     /// Check host runtime dependencies and optionally install them
@@ -266,6 +272,7 @@ fn run() -> Result<u8> {
         }) => import(&paths, &name, &source, force),
         Some(Command::List) => list(&paths),
         Some(Command::Doctor) => doctor(&paths),
+        Some(Command::Clean { dry_run }) => clean(&paths, dry_run),
         Some(Command::Tui) => {
             tdeck_tui::run(paths)?;
             Ok(0)
@@ -843,6 +850,53 @@ fn deps(paths: &DeckPaths, repair: bool) -> Result<u8> {
     })
 }
 
+fn clean(paths: &DeckPaths, dry_run: bool) -> Result<u8> {
+    let report = if dry_run {
+        tdeck_core::preview_test_artifacts(paths)?
+    } else {
+        tdeck_core::clean_test_artifacts(paths)?
+    };
+    let action = if dry_run { "would remove" } else { "removed" };
+    let mut count = 0usize;
+    if !report.containers.is_empty() {
+        println!(
+            "{action} {} container(s): {}",
+            report.containers.len(),
+            report.containers.join(", ")
+        );
+        count += report.containers.len();
+    }
+    if !report.games.is_empty() {
+        println!(
+            "{action} {} game profile(s): {}",
+            report.games.len(),
+            report.games.join(", ")
+        );
+        count += report.games.len();
+    }
+    if count == 0 {
+        println!("nothing to clean");
+    } else if dry_run {
+        println!("dry run: no files removed");
+    }
+    Ok(0)
+}
+
+fn display_dri3_status_line(display: &str, xwayland: bool, dri3: Option<bool>) -> String {
+    if xwayland || dri3 == Some(false) {
+        let detail = if xwayland {
+            "missing (Xwayland)"
+        } else {
+            "missing"
+        };
+        format!("display DRI3: {detail} — launches will fall back to Termux:X11")
+    } else if dri3 == Some(true) {
+        format!("display DRI3: ok (display {display})")
+    } else {
+        format!("display DRI3: unknown (display {display})")
+    }
+}
+
 fn doctor(paths: &DeckPaths) -> Result<u8> {
     let session = detect();
     let (games, errors) = load_games_report(&paths.games_dir());
@@ -875,6 +929,17 @@ fn doctor(paths: &DeckPaths) -> Result<u8> {
             "{:<13} desktop/tool/game launches start Termux:X11 automatically (termux-x11-extra preferred)",
             "display"
         );
+    }
+    if let Some(display) = session
+        .display
+        .clone()
+        .or_else(|| std::env::var("DISPLAY").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let xwayland = tdeck_core::x11::display_is_xwayland(&display);
+        let dri3 = tdeck_core::x11::probe_display_dri3(&display);
+        println!("{}", display_dri3_status_line(&display, xwayland, dri3));
     }
     println!("runtime dir   {}", session.runtime_dir.display());
     println!("gui backend   {}", if tdeck_gui::BACKEND_AVAILABLE {
@@ -1426,5 +1491,56 @@ mod tests {
         assert!(paths.games_dir().join("example.toml").is_file());
         assert!(paths.containers_dir().join("default/drive_c").is_dir());
         assert!(paths.drivers_dir().is_dir());
+    }
+
+    #[test]
+    fn clean_subcommand_parses_with_dry_run() {
+        let cli = Cli::try_parse_from(["tdeck", "clean"]).unwrap();
+        match cli.command {
+            Some(Command::Clean { dry_run }) => assert!(!dry_run),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["tdeck", "clean", "--dry-run"]).unwrap();
+        match cli.command {
+            Some(Command::Clean { dry_run }) => assert!(dry_run),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clean_handler_dry_run_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        create_container(&paths, "default", WineArch::Win64).unwrap();
+        create_container(&paths, "rt-leftover", WineArch::Win64).unwrap();
+        let mut test_game = GameConfig::sample("rt-test");
+        test_game.container = "default".into();
+        save_game(&paths.games_dir(), &test_game).unwrap();
+        let mut real_game = GameConfig::sample("aio32");
+        real_game.title = "AIO Graphics Test 32".into();
+        real_game.container = "default".into();
+        save_game(&paths.games_dir(), &real_game).unwrap();
+
+        assert_eq!(clean(&paths, true).unwrap(), 0);
+        assert!(paths.containers_dir().join("rt-leftover").is_dir());
+        assert!(paths.games_dir().join("rt-test.toml").is_file());
+
+        assert_eq!(clean(&paths, false).unwrap(), 0);
+        assert!(!paths.containers_dir().join("rt-leftover").exists());
+        assert!(!paths.games_dir().join("rt-test.toml").exists());
+        assert!(paths.containers_dir().join("default").is_dir());
+        assert!(paths.games_dir().join("aio32.toml").is_file());
+    }
+
+    #[test]
+    fn doctor_display_dri3_status_reports_problem_and_ok() {
+        let xwayland = display_dri3_status_line(":0", true, Some(false));
+        assert!(xwayland.contains("missing (Xwayland)"));
+        assert!(xwayland.contains("fall back to Termux:X11"));
+        let missing = display_dri3_status_line(":2", false, Some(false));
+        assert!(missing.contains("display DRI3: missing —"));
+        assert!(display_dri3_status_line(":1", false, Some(true)).contains("ok"));
+        assert!(display_dri3_status_line(":1", false, None).contains("unknown"));
     }
 }

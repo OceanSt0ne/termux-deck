@@ -1329,6 +1329,28 @@ impl App {
         self.refresh_container_statuses();
     }
 
+    /// Remove test containers and test games, then refresh the lists.
+    pub fn clean_test_artifacts_now(&mut self) {
+        match tdeck_core::clean_test_artifacts(&self.paths) {
+            Ok(report) => {
+                let message = format!(
+                    "cleaned {} test containers, {} test games",
+                    report.containers.len(),
+                    report.games.len()
+                );
+                self.status = message.clone();
+                self.push_log(message);
+            }
+            Err(err) => {
+                let message = format!("clean failed: {err}");
+                self.status = message.clone();
+                self.push_log(message);
+            }
+        }
+        self.reload_games();
+        self.refresh_components();
+    }
+
     /// Prompt for a one-key confirmation before deleting the selected game.
     pub fn request_delete_selected_game(&mut self) {
         let Some(game) = self.selected_game() else {
@@ -3723,6 +3745,10 @@ impl App {
                 "Kill selected container",
                 "stop the highlighted container only",
             ),
+            (
+                "Clean test artifacts",
+                "remove test containers and test games",
+            ),
             ("Import component", "scan or import a driver/runner/DXVK"),
             ("Open hub", "switch to the Remote Hub tab"),
         ] {
@@ -3979,6 +4005,7 @@ impl App {
             "Run doctor" => self.run_doctor(),
             "Kill all Wine" => self.kill_all_wine_now(),
             "Kill selected container" => self.kill_selected_container(),
+            "Clean test artifacts" => self.clean_test_artifacts_now(),
             "Import component" => self.open_modal(FormKind::Import),
             "Open hub" => self.set_tab(Tab::Hub),
             _ => {
@@ -7201,6 +7228,22 @@ mod tests {
             app.status.contains("killed all Wine processes")
                 || app.status.contains("kill all failed")
         );
+    }
+
+    #[test]
+    fn clean_test_artifacts_action_reports_counts() {
+        let (_tmp, mut app) = app_with_games(&[]);
+        app.select_tab(Tab::Settings);
+        let index = app
+            .settings_rows
+            .iter()
+            .position(|row| row.label == "Clean test artifacts")
+            .expect("clean test artifacts row exists");
+        app.settings_index = index;
+
+        app.activate_setting();
+
+        assert_eq!(app.status, "cleaned 0 test containers, 0 test games");
     }
 
     #[test]

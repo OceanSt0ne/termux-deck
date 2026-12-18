@@ -539,6 +539,7 @@ WINEDEBUG = "-all"
 | `tdeck --root DIR` | use an explicit data root for this run |
 | `tdeck run <game-id> [--x11-backend <auto\|termux-x11-extra\|termux-x11>]` | launch one profile and forward its output |
 | `tdeck init [--sample]` | create the layout, `default` container and optional example |
+| `tdeck clean [--dry-run]` | remove test clutter: every container directory except `default`, and every game profile whose container is not `default` or that matches test naming (`rt-*`, `rv*`, `wh-*`, `smoke-*`, `test-*`, `fresh-*`, `perf*`); preserves `default` container, real user games targeting `default` (e.g. `aio32.toml`/`aio64.toml`), and all downloaded drivers/DXVK/VKD3D/translators/runners/cache. `--dry-run` lists without deleting. TUI: System → "Clean test artifacts" |
 | `tdeck import-driver <name> <dir> [--force]` | copy a driver, preserve its `lib/` and `lib64/` directories, and generate `icd.json` |
 | `tdeck driver list` | print every driver, including the virtual `system` driver |
 | `tdeck driver test <name>` | validate that driver's `icd.json`, resolve its `library_path`, then run `vulkaninfo --summary` with its Vulkan environment; exit `0` on success, `1` on failure |
@@ -688,6 +689,29 @@ TermuxDeck probes for a live display socket in `$XDG_RUNTIME_DIR`, then in
   activity, wait for `$PREFIX/tmp/.X11-unix/X<N>` and set `DISPLAY`. With no
   client installed the launch fails with installation guidance, and `--gui` is
   refused because it needs a live Wayland/X11 session.
+
+### Xwayland DRI3 fallback
+
+When the selected display is Xwayland without DRI3 support, `tdeck` will
+automatically fall back to starting a dedicated `termux-x11` (or
+`termux-x11-extra`) on a free display such as `:1`, set `DISPLAY=:1`,
+ensure `$PREFIX/lib/libandroid-shmem.so` is in `LD_PRELOAD`, and log
+`tdeck: DISPLAY :0 is Xwayland without DRI3 — falling back to Termux:X11 on :1`.
+Launches will show `host: D3D11` + `first frame: presented OK` without the
+`No DRI3 support detected - required for presentation` / `D3D11CreateDevice:
+Failed to create swap chain` errors. Set `TDECK_NO_WAYLAND_FALLBACK=1` to
+disable this automatic fallback. The `tdeck doctor` command will report
+`display DRI3: missing (Xwayland) — launches will fall back to Termux:X11`
+when the active display is Xwayland without DRI3.
+
+Opt-in native Wayland presentation: `TDECK_WINE_WAYLAND=native` (or
+`TDECK_WAYLAND_MODE=native`) keeps `WAYLAND_DISPLAY`, unsets `DISPLAY`, and
+runs directly on Wayland when the runner ships `winewayland.drv` (`lib/wine/aarch64-unix/` or `x86_64-unix/`); if the runner lacks it, falls back with a warning and continues with the normal routing.
+
+Live-verified: from mango headless (`Xwayland :0`) `tdeck run aio32` logged
+fallback to Termux:X11 `:1`, `session env: DISPLAY=:1`, and AIO printed
+`host: D3D11` + `first frame: presented OK`, with no `No DRI3 support detected`
+/ swap-chain errors.
 
 A terminal launch needs no manual server setup:
 
@@ -1049,6 +1073,19 @@ MESA_VK_WSI_PRESENT_MODE=mailbox
 A fresh prefix also runs `wineboot` with
 `WINEDLLOVERRIDES=winegstreamer=disabled,mscoree=disabled`.
 
+**Prefix template cache.** After a fresh successful `wineboot -u`, `tdeck`
+snapshots a bootstrapped prefix template under
+`<root>/cache/prefix-templates/<key>/` (registry files + regular files under
+`drive_c/windows`, skipping symlinks/`.tdeck-*`); new unbootstrapped prefixes
+restore from the cache (hardlink when supported, copy fallback; existing
+injected/DXVK DLLs preserved) and skip `wineboot`. `wineboot` env now disables
+`mscoree` + `mshtml` via `WINEDLLOVERRIDES` (`mscoree=d;mshtml=d`). Hardlink
+safety: injected/copied DLL replacements use unlink-before-copy
+(`copy_file_replacing`).
+
+Integration test isolation. Tests in `crates/tdeck-core/tests/` isolate tempdirs
+under `$PREFIX/tmp` with prefix `tdeck-test-`.
+
 Variable names must be ASCII letters, digits, `_` or `.`.
 
 ## Data layout
@@ -1082,6 +1119,17 @@ ever installed into `$PREFIX/lib`.
 
 ## Troubleshooting
 
+* **Wayland/Xwayland (`mangowm`) `No DRI3 support detected` / `D3D11CreateDevice:
+  Failed to create swap chain`** — now auto-falls back to Termux:X11 on a free
+  display (`:1`); check `tdeck doctor` for the `display DRI3: missing (Xwayland)`
+  line; disable with `TDECK_NO_WAYLAND_FALLBACK=1`; opt into native Wayland with
+  `TDECK_WINE_WAYLAND=native` if the runner has `winewayland.drv`.
+* **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by
+  `terminal.clear()` on the initial frame and on every `Event::Resize` before
+  `terminal.draw`.
+* **Old test containers/games cluttering the deck root** — run `tdeck clean --dry-run`
+  then `tdeck clean` to remove test containers/games while preserving `default`
+  container and real user games targeting `default`.
 * **`native GUI not compiled in`** — rebuild with the defaults
   (`cargo build --release`). If you built with `--no-default-features`, that is
   expected; use `--tui` or rebuild with SDL2.

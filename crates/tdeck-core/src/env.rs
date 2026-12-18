@@ -166,14 +166,67 @@ pub fn build_with(
     // mobox / termux-box always keep Termux's shm shim in front so Termux X11
     // and box64 can share memory without `/dev/shm`. The shim is preloaded even
     // when the file is not installed yet; the loader then reports it as missing.
+    // Also include the real `$PREFIX/lib/libandroid-shmem.so` when it exists:
+    // the prefix passed to `build_plan` is normally `$PREFIX`, but container
+    // helpers may pass a synthetic prefix.
     let shim = spec.prefix.join("lib/libandroid-shmem.so");
     let library = shim.to_string_lossy().to_string();
-    let merged = prepend_preload(env.get("LD_PRELOAD").map(String::as_str), &library);
+    let mut merged = prepend_preload(env.get("LD_PRELOAD").map(String::as_str), &library);
+    let real_shim = crate::paths::prefix_dir().join("lib/libandroid-shmem.so");
+    if real_shim.is_file() {
+        let real = real_shim.to_string_lossy().to_string();
+        if real != library {
+            merged = prepend_preload(Some(&merged), &real);
+        }
+    }
     if !merged.is_empty() {
         env.insert("LD_PRELOAD".into(), merged);
     }
 
     env
+}
+
+/// Environment variable selecting native Wayland presentation for Wine.
+pub const WINE_WAYLAND_ENV: &str = "TDECK_WINE_WAYLAND";
+/// Alternative environment variable selecting native Wayland presentation.
+pub const WAYLAND_MODE_ENV: &str = "TDECK_WAYLAND_MODE";
+
+/// Is native Wayland presentation explicitly requested?
+pub fn native_wayland_requested_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    [WINE_WAYLAND_ENV, WAYLAND_MODE_ENV].iter().any(|key| {
+        lookup(key).is_some_and(|value| value.trim().eq_ignore_ascii_case("native"))
+    })
+}
+
+/// [`native_wayland_requested_from`] using the live process environment.
+pub fn native_wayland_requested() -> bool {
+    native_wayland_requested_from(&|key| std::env::var(key).ok())
+}
+
+/// Does a runner tree install Wine's native Wayland driver (`winewayland.drv`)?
+///
+/// Looks under the runner install root (plus Proton's `files/` and `dist/`
+/// layouts) for `lib/wine/{aarch64-unix,x86_64-unix}/winewayland.drv`.
+pub fn runner_has_winewayland(wine: &Path) -> bool {
+    let Some(root) = runner_root(wine) else {
+        return false;
+    };
+    for base in [root.clone(), root.join("files"), root.join("dist")] {
+        for lib in ["lib", "lib64"] {
+            for arch in ["aarch64-unix", "x86_64-unix"] {
+                if base
+                    .join(lib)
+                    .join("wine")
+                    .join(arch)
+                    .join("winewayland.drv")
+                    .is_file()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Does a directory look like a Wine/Proton root, directly or under
@@ -948,10 +1001,17 @@ mod tests {
             .join("lib/libandroid-shmem.so")
             .to_string_lossy()
             .to_string();
+        let real = crate::paths::prefix_dir().join("lib/libandroid-shmem.so");
+        let real_string = real.to_string_lossy().to_string();
+        let mut expected_parts = vec![shim.clone()];
+        if real.is_file() && real_string != shim {
+            expected_parts.insert(0, real_string);
+        }
+        let expected = expected_parts.join(":");
 
         // The file does not exist yet, but the loader entry is still emitted.
         let without = build_basic(&prefix, &empty_tweaks, &empty_game, &env_lookup(&[]));
-        assert_eq!(without["LD_PRELOAD"], shim);
+        assert_eq!(without["LD_PRELOAD"], expected);
 
         let with = build_basic(
             &prefix,
@@ -959,7 +1019,7 @@ mod tests {
             &empty_game,
             &env_lookup(&[("LD_PRELOAD", "/host/libfoo.so")]),
         );
-        assert_eq!(with["LD_PRELOAD"], format!("{shim}:/host/libfoo.so"));
+        assert_eq!(with["LD_PRELOAD"], format!("{expected}:/host/libfoo.so"));
 
         let duplicate = build_basic(
             &prefix,
@@ -967,7 +1027,46 @@ mod tests {
             &empty_game,
             &env_lookup(&[("LD_PRELOAD", shim.as_str())]),
         );
-        assert_eq!(duplicate["LD_PRELOAD"], shim);
+        assert_eq!(duplicate["LD_PRELOAD"], expected);
+    }
+
+    #[test]
+    fn native_wayland_request_accepts_both_env_names() {
+        assert!(!native_wayland_requested_from(&|_| None));
+        assert!(!native_wayland_requested_from(&|key| {
+            (key == WINE_WAYLAND_ENV).then(|| "x11".to_string())
+        }));
+        assert!(native_wayland_requested_from(&|key| {
+            (key == WINE_WAYLAND_ENV).then(|| "native".to_string())
+        }));
+        assert!(native_wayland_requested_from(&|key| {
+            (key == WAYLAND_MODE_ENV).then(|| " Native ".to_string())
+        }));
+    }
+
+    #[test]
+    fn runner_has_winewayland_checks_runner_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("runner");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let wine = root.join("bin/wine");
+        std::fs::write(&wine, b"#!/bin/sh\n").unwrap();
+        assert!(!runner_has_winewayland(&wine));
+
+        std::fs::create_dir_all(root.join("lib/wine/aarch64-unix")).unwrap();
+        std::fs::write(root.join("lib/wine/aarch64-unix/winewayland.drv"), b"drv").unwrap();
+        assert!(runner_has_winewayland(&wine));
+
+        let x64 = tmp.path().join("runner-x64");
+        std::fs::create_dir_all(x64.join("bin")).unwrap();
+        std::fs::write(x64.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(x64.join("files/lib/wine/x86_64-unix")).unwrap();
+        std::fs::write(
+            x64.join("files/lib/wine/x86_64-unix/winewayland.drv"),
+            b"drv",
+        )
+        .unwrap();
+        assert!(runner_has_winewayland(&x64.join("files/bin/wine")));
     }
 
     #[test]

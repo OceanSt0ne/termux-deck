@@ -27,6 +27,20 @@ fn write_file(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+fn test_tempdir() -> tempfile::TempDir {
+    let prefix = std::env::var_os("PREFIX")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("TERMUX_PREFIX").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/data/com.termux/files/usr"));
+    let tmp = prefix.join("tmp");
+    let _ = fs::create_dir_all(&tmp);
+    tempfile::Builder::new()
+        .prefix("tdeck-test-")
+        .tempdir_in(&tmp)
+        .unwrap()
+}
+
 fn program_available(program: &str) -> bool {
     Command::new(program).output().is_ok()
 }
@@ -361,7 +375,7 @@ fn extracts_wcp_xz_and_zstd_and_installs() {
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = deck_paths(&tmp);
     let fixtures = tmp.path().join("fixtures");
 
@@ -499,7 +513,7 @@ fn install_driver_zip_from_archive() {
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = deck_paths(&tmp);
     let work = tmp.path().join("driver-src");
     write_file(
@@ -562,7 +576,7 @@ fn install_driver_zip_from_archive() {
 
 #[test]
 fn injects_vkd3d_d7vk_translator_dlls() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = deck_paths(&tmp);
     let container = create_container(&paths, "probe", WineArch::Win64).unwrap();
 

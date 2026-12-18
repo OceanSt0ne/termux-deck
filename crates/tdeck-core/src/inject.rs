@@ -131,9 +131,9 @@ fn copy_files(
             )));
         };
         let target = target_dir.join(name);
-        let _ = fs::remove_file(&target);
-        fs::copy(source, &target)
-            .map_err(|e| Error::io(format!("copy {} -> {}", source.display(), target.display()), e))?;
+        // Unlink before copying so a hard-linked prefix-template DLL is never
+        // overwritten in place (which would corrupt the template).
+        crate::util::copy_file_replacing(source, &target)?;
         report.injected.push(target.clone());
         log(&format!(
             "injected {} -> {}",
@@ -585,8 +585,8 @@ fn inject_translator(
                             continue;
                         };
                         let target = dest_dir.join(file_name);
-                        match fs::copy(&source, &target) {
-                            Ok(_) => {
+                        match crate::util::copy_file_replacing(&source, &target) {
+                            Ok(()) => {
                                 report.injected.push(target.clone());
                                 log(&format!(
                                     "injected {} -> {}",
