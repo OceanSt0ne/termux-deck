@@ -1,6 +1,8 @@
 //! The `tdeck` binary: environment-aware launcher frontend and commands.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -48,6 +50,10 @@ struct Cli {
     /// Force the native imgui window (requires --features sdl2)
     #[arg(long, global = true)]
     gui: bool,
+
+    /// Internal: run only the native GUI window (used by the isolated worker)
+    #[arg(long, global = true, hide = true)]
+    gui_worker: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -259,6 +265,16 @@ fn run() -> Result<u8> {
     };
     tdeck_core::auto_bootstrap(&paths)?;
 
+    if cli.gui_worker {
+        return match tdeck_gui::run(paths) {
+            Ok(()) => Ok(0),
+            Err(err) => {
+                eprintln!("tdeck: GUI worker failed: {err}");
+                Ok(1)
+            }
+        };
+    }
+
     match cli.command {
         Some(Command::Run {
             game_id,
@@ -274,6 +290,8 @@ fn run() -> Result<u8> {
         Some(Command::Doctor) => doctor(&paths),
         Some(Command::Clean { dry_run }) => clean(&paths, dry_run),
         Some(Command::Tui) => {
+            // `tdeck tui` stays attached to the current terminal: never spawn
+            // Termux:X11 or a GUI worker here.
             tdeck_tui::run(paths)?;
             Ok(0)
         }
@@ -798,6 +816,80 @@ fn run_game(paths: &DeckPaths, game_id: &str, x11_backend: Option<X11Backend>) -
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontendPlan {
+    /// Run the TUI directly on the current terminal (explicit `--tui` or no display).
+    DirectTui,
+    /// Native GUI not compiled in; report and fall back to the TUI.
+    GuiUnavailableTui,
+    /// Spawn an isolated `--gui-worker` subprocess (terminal stdout).
+    SpawnGuiWorker,
+    /// Run the GUI in-process (stdout is not a terminal).
+    InProcessGui,
+}
+
+fn frontend_plan(
+    force_tui: bool,
+    wants_gui: bool,
+    backend_available: bool,
+    stdout_is_terminal: bool,
+) -> FrontendPlan {
+    if force_tui || !wants_gui {
+        FrontendPlan::DirectTui
+    } else if !backend_available {
+        FrontendPlan::GuiUnavailableTui
+    } else if stdout_is_terminal {
+        FrontendPlan::SpawnGuiWorker
+    } else {
+        FrontendPlan::InProcessGui
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuiFailureAction {
+    FallbackToTui,
+    PropagateError,
+}
+
+fn gui_failure_action(force_gui: bool) -> GuiFailureAction {
+    if force_gui {
+        GuiFailureAction::PropagateError
+    } else {
+        GuiFailureAction::FallbackToTui
+    }
+}
+
+fn worker_command_args(root: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("--root"),
+        root.as_os_str().to_os_string(),
+        OsString::from("--gui-worker"),
+    ]
+}
+
+fn describe_exit_status(status: &std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("signal {signal}");
+        }
+    }
+    status.to_string()
+}
+
+fn spawn_gui_worker(paths: &DeckPaths) -> Result<std::process::ExitStatus> {
+    let exe = std::env::current_exe().context("resolve current executable for GUI worker")?;
+    let status = std::process::Command::new(exe)
+        .args(worker_command_args(paths.root()))
+        .status()
+        .context("spawn GUI worker")?;
+    Ok(status)
+}
+
 fn frontend(paths: DeckPaths, force_tui: bool, force_gui: bool) -> Result<u8> {
     let session = detect();
 
@@ -815,18 +907,49 @@ fn frontend(paths: DeckPaths, force_tui: bool, force_gui: bool) -> Result<u8> {
     }
 
     let wants_gui = force_gui || session.mode.is_graphical();
-    if wants_gui && tdeck_gui::BACKEND_AVAILABLE {
-        eprintln!("tdeck: GUI (session {})", session.mode.label());
-        match tdeck_gui::run(paths.clone()) {
-            Ok(()) => return Ok(0),
-            Err(err) if force_gui => return Err(err.into()),
-            Err(err) => eprintln!("tdeck: GUI failed, falling back to TUI: {err}"),
+    let stdout_is_terminal = std::io::stdout().is_terminal();
+    let plan = frontend_plan(
+        force_tui,
+        wants_gui,
+        tdeck_gui::BACKEND_AVAILABLE,
+        stdout_is_terminal,
+    );
+
+    match plan {
+        FrontendPlan::DirectTui => {}
+        FrontendPlan::GuiUnavailableTui => {
+            eprintln!(
+                "tdeck: native GUI not compiled in; rebuild with \
+                 `pkg install sdl2` and `cargo build --release --features sdl2`"
+            );
         }
-    } else if wants_gui {
-        eprintln!(
-            "tdeck: native GUI not compiled in; rebuild with \
-             `pkg install sdl2` and `cargo build --release --features sdl2`"
-        );
+        FrontendPlan::SpawnGuiWorker => {
+            eprintln!("tdeck: GUI (session {})", session.mode.label());
+            let failure = match spawn_gui_worker(&paths) {
+                Ok(status) if status.success() => return Ok(0),
+                Ok(status) => {
+                    let detail = describe_exit_status(&status);
+                    eprintln!("tdeck: GUI worker exited with {detail}");
+                    detail
+                }
+                Err(err) => {
+                    eprintln!("tdeck: GUI worker could not be started: {err:#}");
+                    format!("{err:#}")
+                }
+            };
+            if gui_failure_action(force_gui) == GuiFailureAction::PropagateError {
+                bail!("GUI worker failed ({failure})");
+            }
+            eprintln!("tdeck: GUI worker failed, falling back to TUI: {failure}");
+        }
+        FrontendPlan::InProcessGui => {
+            eprintln!("tdeck: GUI (session {})", session.mode.label());
+            match tdeck_gui::run(paths.clone()) {
+                Ok(()) => return Ok(0),
+                Err(err) if force_gui => return Err(err.into()),
+                Err(err) => eprintln!("tdeck: GUI failed, falling back to TUI: {err}"),
+            }
+        }
     }
 
     eprintln!("tdeck: TUI (session {})", session.mode.label());
@@ -1088,6 +1211,91 @@ mod tests {
     fn tui_subcommand_parses() {
         let cli = Cli::try_parse_from(["tdeck", "tui"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Tui)));
+    }
+
+    #[test]
+    fn gui_worker_flag_is_hidden_and_parses() {
+        let cli = Cli::try_parse_from(["tdeck", "--gui-worker"]).unwrap();
+        assert!(cli.gui_worker);
+        assert!(!cli.tui);
+        assert!(!cli.gui);
+
+        let command = Cli::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("gui-worker"))
+            .expect("gui-worker flag is defined");
+        assert!(arg.is_hide_set(), "--gui-worker must stay hidden");
+
+        // Global flag, so it does not conflict with frontend flags or subcommands.
+        assert!(Cli::try_parse_from(["tdeck", "--gui-worker", "--tui"]).is_ok());
+        assert!(Cli::try_parse_from(["tdeck", "--gui-worker", "--gui"]).is_ok());
+        assert!(Cli::try_parse_from(["tdeck", "tui", "--gui-worker"]).is_ok());
+    }
+
+    #[test]
+    fn worker_command_args_include_root_and_worker_flag() {
+        assert_eq!(
+            worker_command_args(Path::new("/tmp/deck root")),
+            vec![
+                OsString::from("--root"),
+                OsString::from("/tmp/deck root"),
+                OsString::from("--gui-worker"),
+            ]
+        );
+    }
+
+    #[test]
+    fn frontend_plan_covers_spawn_in_process_and_tui_paths() {
+        // Terminal stdout + graphical session: isolate the GUI in a worker.
+        assert_eq!(
+            frontend_plan(false, true, true, true),
+            FrontendPlan::SpawnGuiWorker
+        );
+        // Non-terminal stdout keeps the in-process behavior.
+        assert_eq!(
+            frontend_plan(false, true, true, false),
+            FrontendPlan::InProcessGui
+        );
+        // Explicit --tui always runs the TUI directly on the current terminal.
+        assert_eq!(
+            frontend_plan(true, true, true, true),
+            FrontendPlan::DirectTui
+        );
+        assert_eq!(
+            frontend_plan(true, false, true, true),
+            FrontendPlan::DirectTui
+        );
+        // No GUI wanted: TUI.
+        assert_eq!(
+            frontend_plan(false, false, true, true),
+            FrontendPlan::DirectTui
+        );
+        // GUI backend not compiled in.
+        assert_eq!(
+            frontend_plan(false, true, false, true),
+            FrontendPlan::GuiUnavailableTui
+        );
+    }
+
+    #[test]
+    fn gui_worker_failure_falls_back_only_for_auto_launch() {
+        assert_eq!(gui_failure_action(false), GuiFailureAction::FallbackToTui);
+        assert_eq!(gui_failure_action(true), GuiFailureAction::PropagateError);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn describe_exit_status_reports_code_and_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            describe_exit_status(&std::process::ExitStatus::from_raw(1 << 8)),
+            "exit code 1"
+        );
+        assert_eq!(
+            describe_exit_status(&std::process::ExitStatus::from_raw(11)),
+            "signal 11"
+        );
     }
 
     #[test]

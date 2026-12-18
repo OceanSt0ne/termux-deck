@@ -3,12 +3,15 @@
 //! SDL2 picks Wayland or X11 itself. We request an OpenGL ES 2.0 context so
 //! the same code works on Mesa KGSL / Turnip and through Xwayland.
 //!
-//! On Wayland compositors such as mangowm the native Wayland EGL path can
-//! fail on Adreno KGSL (`failed to get dmabuf fd` / SELinux `kcmp`), leaving
-//! SDL to exit before showing anything. We pin SDL to Xwayland when a Wayland
-//! display plus an X display are present, and retry with safer GL loader
-//! overrides (zink, then software) before giving up and letting the CLI fall
-//! back to the TUI.
+//! On Wayland compositors such as mangowm the Xwayland `libX11` path can hit
+//! `_XIOError` (`X connection to :1 broken`) inside C during GL context
+//! creation, killing the process before Rust can retry. The native Wayland
+//! EGL path can also fail on Adreno KGSL (`failed to get dmabuf fd` / SELinux
+//! `kcmp`). Under `$WAYLAND_DISPLAY` we therefore stay on native Wayland for
+//! every attempt, starting with software GL (`LIBGL_ALWAYS_SOFTWARE=1`) and
+//! retrying with zink / plain Wayland before giving up and letting the CLI
+//! fall back to the TUI. Outside Wayland we force X11 with the same GL
+//! fallbacks.
 
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -34,34 +37,38 @@ const MANAGED_ENV: [&str; 3] = [
 /// Build the ordered list of environment overrides to try.
 ///
 /// `wayland` is whether `$WAYLAND_DISPLAY` is set and non-empty. Under
-/// Wayland every attempt forces `SDL_VIDEODRIVER=x11` (even when `$DISPLAY`
-/// is absent) so SDL never enters the broken native Wayland EGL path; if no
-/// Xwayland display exists the X11 attempt fails cleanly and the CLI falls
-/// back to the TUI.
+/// Wayland every attempt sets `SDL_VIDEODRIVER=wayland` — never X11, because
+/// Xwayland's `libX11` can terminate the process with `_XIOError`. The primary
+/// attempt also sets `LIBGL_ALWAYS_SOFTWARE=1` to avoid the Adreno KGSL dmabuf
+/// path while keeping the window native. Attempts: wayland + software →
+/// wayland + zink → plain wayland.
 ///
-/// Attempt order: default → zink → software. Non-Wayland launches leave the
-/// video driver untouched and only gain the GL fallbacks.
+/// Without Wayland every attempt sets `SDL_VIDEODRIVER=x11` (even when
+/// `$DISPLAY` is absent, so SDL fails cleanly and the CLI falls back to the
+/// TUI). Attempt order: X11 default → X11 + zink → X11 + software.
 pub(crate) fn gui_env_attempts(wayland: bool, _display: bool) -> Vec<Vec<(String, String)>> {
-    let mut base: Vec<(String, String)> = Vec::new();
-    if wayland {
-        base.push(("SDL_VIDEODRIVER".to_string(), "x11".to_string()));
-    }
-
-    let with = |extra: &[(&str, &str)]| -> Vec<(String, String)> {
-        let mut vars = base.clone();
-        vars.extend(
-            extra
-                .iter()
-                .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
-        );
-        vars
+    let with = |base: &[(&str, &str)], extra: &[(&str, &str)]| -> Vec<(String, String)> {
+        base.iter()
+            .chain(extra.iter())
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
     };
 
-    vec![
-        with(&[]),
-        with(&[("MESA_LOADER_DRIVER_OVERRIDE", "zink")]),
-        with(&[("LIBGL_ALWAYS_SOFTWARE", "1")]),
-    ]
+    if wayland {
+        let base = [("SDL_VIDEODRIVER", "wayland")];
+        vec![
+            with(&base, &[("LIBGL_ALWAYS_SOFTWARE", "1")]),
+            with(&base, &[("MESA_LOADER_DRIVER_OVERRIDE", "zink")]),
+            with(&base, &[]),
+        ]
+    } else {
+        let base = [("SDL_VIDEODRIVER", "x11")];
+        vec![
+            with(&base, &[]),
+            with(&base, &[("MESA_LOADER_DRIVER_OVERRIDE", "zink")]),
+            with(&base, &[("LIBGL_ALWAYS_SOFTWARE", "1")]),
+        ]
+    }
 }
 
 fn env_nonempty(key: &str) -> bool {
@@ -304,36 +311,40 @@ mod tests {
     }
 
     #[test]
-    fn wayland_forces_x11_then_zink_then_software() {
-        let attempts = gui_env_attempts(true, true);
-        assert_eq!(attempts.len(), 3);
+    fn wayland_uses_native_wayland_with_software_gl_first() {
+        for display in [true, false] {
+            let attempts = gui_env_attempts(true, display);
+            assert_eq!(attempts.len(), 3);
 
-        for attempt in &attempts {
-            assert_eq!(value_for(attempt, "SDL_VIDEODRIVER"), Some("x11"));
+            for attempt in &attempts {
+                assert_eq!(value_for(attempt, "SDL_VIDEODRIVER"), Some("wayland"));
+                assert_ne!(value_for(attempt, "SDL_VIDEODRIVER"), Some("x11"));
+            }
+
+            assert_eq!(value_for(&attempts[0], "LIBGL_ALWAYS_SOFTWARE"), Some("1"));
+            assert_eq!(value_for(&attempts[0], "MESA_LOADER_DRIVER_OVERRIDE"), None);
+
+            assert_eq!(
+                value_for(&attempts[1], "MESA_LOADER_DRIVER_OVERRIDE"),
+                Some("zink")
+            );
+            assert_eq!(value_for(&attempts[1], "LIBGL_ALWAYS_SOFTWARE"), None);
+
+            assert_eq!(value_for(&attempts[2], "MESA_LOADER_DRIVER_OVERRIDE"), None);
+            assert_eq!(value_for(&attempts[2], "LIBGL_ALWAYS_SOFTWARE"), None);
         }
-
-        assert_eq!(value_for(&attempts[0], "MESA_LOADER_DRIVER_OVERRIDE"), None);
-        assert_eq!(value_for(&attempts[0], "LIBGL_ALWAYS_SOFTWARE"), None);
-
-        assert_eq!(
-            value_for(&attempts[1], "MESA_LOADER_DRIVER_OVERRIDE"),
-            Some("zink")
-        );
-        assert_eq!(value_for(&attempts[1], "LIBGL_ALWAYS_SOFTWARE"), None);
-
-        assert_eq!(value_for(&attempts[2], "MESA_LOADER_DRIVER_OVERRIDE"), None);
-        assert_eq!(value_for(&attempts[2], "LIBGL_ALWAYS_SOFTWARE"), Some("1"));
     }
 
     #[test]
-    fn non_wayland_does_not_override_video_driver() {
+    fn non_wayland_forces_x11_with_gl_fallbacks() {
         for display in [true, false] {
             let attempts = gui_env_attempts(false, display);
             assert_eq!(attempts.len(), 3);
             for attempt in &attempts {
-                assert_eq!(value_for(attempt, "SDL_VIDEODRIVER"), None);
+                assert_eq!(value_for(attempt, "SDL_VIDEODRIVER"), Some("x11"));
             }
-            assert!(attempts[0].is_empty());
+            assert_eq!(value_for(&attempts[0], "MESA_LOADER_DRIVER_OVERRIDE"), None);
+            assert_eq!(value_for(&attempts[0], "LIBGL_ALWAYS_SOFTWARE"), None);
             assert_eq!(
                 value_for(&attempts[1], "MESA_LOADER_DRIVER_OVERRIDE"),
                 Some("zink")
@@ -343,35 +354,45 @@ mod tests {
     }
 
     #[test]
-    fn wayland_without_xwayland_still_forces_x11_for_clean_fallback() {
+    fn wayland_never_selects_x11_even_without_xwayland() {
         let attempts = gui_env_attempts(true, false);
         assert_eq!(attempts.len(), 3);
         for attempt in &attempts {
-            assert_eq!(value_for(attempt, "SDL_VIDEODRIVER"), Some("x11"));
+            assert_eq!(value_for(attempt, "SDL_VIDEODRIVER"), Some("wayland"));
         }
+        assert_eq!(value_for(&attempts[0], "LIBGL_ALWAYS_SOFTWARE"), Some("1"));
         assert_eq!(
             value_for(&attempts[1], "MESA_LOADER_DRIVER_OVERRIDE"),
             Some("zink")
         );
-        assert_eq!(value_for(&attempts[2], "LIBGL_ALWAYS_SOFTWARE"), Some("1"));
     }
 
     #[test]
     fn attempt_labels_describe_overrides() {
         assert_eq!(attempt_label(0, &[]), "attempt 1 default");
         assert_eq!(
-            attempt_label(0, &[("SDL_VIDEODRIVER".into(), "x11".into())]),
-            "attempt 1 SDL_VIDEODRIVER=x11"
+            attempt_label(0, &[("SDL_VIDEODRIVER".into(), "wayland".into())]),
+            "attempt 1 SDL_VIDEODRIVER=wayland"
+        );
+        assert_eq!(
+            attempt_label(
+                1,
+                &[
+                    ("SDL_VIDEODRIVER".into(), "wayland".into()),
+                    ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()),
+                ]
+            ),
+            "attempt 2 SDL_VIDEODRIVER=wayland, LIBGL_ALWAYS_SOFTWARE=1"
         );
         assert_eq!(
             attempt_label(
                 1,
                 &[
                     ("SDL_VIDEODRIVER".into(), "x11".into()),
-                    ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()),
+                    ("MESA_LOADER_DRIVER_OVERRIDE".into(), "zink".into()),
                 ]
             ),
-            "attempt 2 SDL_VIDEODRIVER=x11, LIBGL_ALWAYS_SOFTWARE=1"
+            "attempt 2 SDL_VIDEODRIVER=x11, MESA_LOADER_DRIVER_OVERRIDE=zink"
         );
     }
 }

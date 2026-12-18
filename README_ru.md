@@ -653,13 +653,16 @@ TUI доступен всегда. В живой сессии Wayland или X11
 `tdeck tui`. Запуск рабочего стола, утилиты или игры из любого фронтенда сам
 запускает Termux:X11, если X-сервер не запущен.
 
-Под `mangowm`/Wayland (когда задан `WAYLAND_DISPLAY`) GUI принудительно
-выставляет `SDL_VIDEODRIVER=x11` (окно через Xwayland) и повторяет
-инициализацию GL с `MESA_LOADER_DRIVER_OVERRIDE=zink`, затем с
-`LIBGL_ALWAYS_SOFTWARE=1`; если инициализация SDL/GL всё ещё не удалась (или
-окно закрылось до первого кадра), точная ошибка пишется в лог, и происходит
-автоматический откат к TUI вместо молчаливого выхода. `--gui` по-прежнему
-возвращает ошибку. `tdeck tui` остаётся отдельной командой входа в TUI.
+Под `mangowm`/Wayland (когда задан `WAYLAND_DISPLAY`) GUI использует
+нативный Wayland (`SDL_VIDEODRIVER=wayland`) с `LIBGL_ALWAYS_SOFTWARE=1`
+первым, затем `MESA_LOADER_DRIVER_OVERRIDE=zink` и обычные fallback'ы Wayland;
+никак не открывает X11-соединение, избегая крашей Xwayland
+`X connection to :1 broken`. Когда stdout — терминал, обычная команда `tdeck`
+запускает GUI в изолированном `--gui-worker` подпроцессе, а при падении или
+ненулевом выходе рабочего процесса записывает статус и автоматически запускает
+`tdeck-tui` в том же терминале вместо возврата к оболочке. `--gui` по-прежнему
+возвращает ошибку вместо fallback'а; `tdeck tui`/`--tui` всегда рендерят
+прямо на текущем PTY терминала без GUI-воркера или активности Termux:X11.
 
 Клавиши терминала:
 
@@ -1159,16 +1162,20 @@ ASCII-буквы, цифры, `_` или `.`.
 ## Устранение неполадок
 
 * **Wayland/Xwayland (`mangowm`) `No DRI3 support detected` / `D3D11CreateDevice:
-  Failed to create swap chain`** — теперь принудительно используется Termux:X11
-  на `:0` (не свободный `:1`); GUI сначала выставляет `SDL_VIDEODRIVER=x11` и
-  повторяет GL с `MESA_LOADER_DRIVER_OVERRIDE=zink`, затем
-  `LIBGL_ALWAYS_SOFTWARE=1`; если SDL/GL init всё ещё падает или окно выходит до
-  первого кадра, точная ошибка логируется и происходит автоматический откат к
-  TUI вместо молчаливого выхода. `--gui` по-прежнему возвращает ошибку.
-  `tdeck tui` остаётся отдельной командой TUI. Проверьте `tdeck doctor` на
-  строку `display DRI3: missing (Xwayland)`; отключить fallback можно через
-  `TDECK_NO_WAYLAND_FALLBACK=1`; native Wayland включается через
-  `TDECK_WINE_WAYLAND=native`, если у раннера есть `winewayland.drv`.
+  Failed to create swap chain`** — GUI теперь использует нативный Wayland
+  (`SDL_VIDEODRIVER=wayland`) с `LIBGL_ALWAYS_SOFTWARE=1` первым, затем
+  `MESA_LOADER_DRIVER_OVERRIDE=zink` fallback; X11-соединение не открывается,
+  избегая крашей Xwayland `X connection to :1 broken`. Когда stdout — терминал,
+  обычная команда `tdeck` запускает GUI в изолированном `--gui-worker`
+  подпроцессе, а при падении или ненулевом выходе рабочего процесса (например,
+  signal 11, ошибка инициализации GL/Wayland) записывает статус и автоматически
+  запускает `tdeck-tui` в том же терминале вместо возврата к оболочке. `--gui`
+  по-прежнему возвращает ошибку вместо fallback'а; `tdeck tui`/`--tui` всегда
+  рендерят прямо на текущем PTY терминала без GUI-воркера или активности
+  Termux:X11. Проверьте `tdeck doctor` на строку `display DRI3: missing`;
+  отключить fallback можно через `TDECK_NO_WAYLAND_FALLBACK=1`; native Wayland
+  включается через `TDECK_WINE_WAYLAND=native`, если у раннера есть
+  `winewayland.drv`.
 * **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by debounced
   `terminal.clear()`: 300 ms after startup and 150 ms after the last
   `Event::Resize`, before redrawing.

@@ -610,12 +610,16 @@ terminal cockpit otherwise (with a build hint). With no live display it starts
 `tdeck tui` directly. Desktop, tool and game launches from either frontend start
 Termux:X11 automatically when no X server is running.
 
-Under `mangowm`/Wayland (`WAYLAND_DISPLAY` set), GUI forces
-`SDL_VIDEODRIVER=x11` (Xwayland window) and retries GL with
-`MESA_LOADER_DRIVER_OVERRIDE=zink` then `LIBGL_ALWAYS_SOFTWARE=1`; if SDL/GL
-init still fails (or exits before first frame) the exact error is logged and it
-automatically falls back to the TUI instead of silently exiting. `--gui` still
-errors. `tdeck tui` remains the dedicated TUI entry.
+Under `mangowm`/Wayland (`WAYLAND_DISPLAY` set), GUI uses native Wayland
+(`SDL_VIDEODRIVER=wayland`) with `LIBGL_ALWAYS_SOFTWARE=1` first, then
+`MESA_LOADER_DRIVER_OVERRIDE=zink` and plain Wayland fallbacks; it never opens
+an X11 connection, avoiding Xwayland `X connection to :1 broken` crashes. When
+stdout is a terminal, bare `tdeck` launches the GUI in an isolated
+`--gui-worker` subprocess and, if the worker crashes or exits non-zero, logs the
+status and automatically runs `tdeck-tui` in the same terminal instead of
+dropping back to the shell. `--gui` still errors instead of falling back;
+`tdeck tui`/`--tui` always render directly on the current terminal PTY with no
+GUI worker or Termux:X11 activity.
 
 Terminal keys:
 
@@ -1138,14 +1142,18 @@ ever installed into `$PREFIX/lib`.
 ## Troubleshooting
 
 * **Wayland/Xwayland (`mangowm`) `No DRI3 support detected` / `D3D11CreateDevice:
-  Failed to create swap chain`** — now forces Termux:X11 on `:0` (not free `:1`);
-  GUI first sets `SDL_VIDEODRIVER=x11` and retries GL with
-  `MESA_LOADER_DRIVER_OVERRIDE=zink` then `LIBGL_ALWAYS_SOFTWARE=1`; if SDL/GL
-  init still fails or exits before first frame the exact error is logged and it
-  automatically falls back to the TUI instead of silently exiting. `--gui` still
-  errors. `tdeck tui` remains the dedicated TUI entry. Check `tdeck doctor` for
-  the `display DRI3: missing (Xwayland)` line; disable with
-  `TDECK_NO_WAYLAND_FALLBACK=1`; opt into native Wayland with
+  Failed to create swap chain`** — GUI now uses native Wayland
+  (`SDL_VIDEODRIVER=wayland`) with `LIBGL_ALWAYS_SOFTWARE=1` first, then
+  `MESA_LOADER_DRIVER_OVERRIDE=zink` fallback; no X11 connection is opened,
+  avoiding Xwayland `X connection to :1 broken` crashes. When stdout is a
+  terminal, bare `tdeck` launches the GUI in an isolated `--gui-worker`
+  subprocess and, if the worker crashes or exits non-zero (e.g., signal 11,
+  GL/Wayland init failure), logs the status and automatically runs
+  `tdeck-tui` in the same terminal instead of dropping back to the shell. `--gui`
+  still errors instead of falling back; `tdeck tui`/`--tui` always render
+  directly on the current terminal PTY with no GUI worker or Termux:X11 activity.
+  Check `tdeck doctor` for the `display DRI3: missing` line; disable fallback
+  with `TDECK_NO_WAYLAND_FALLBACK=1`; opt into native Wayland with
   `TDECK_WINE_WAYLAND=native` if the runner has `winewayland.drv`.
 * **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by debounced
   `terminal.clear()`: 300 ms after startup and 150 ms after the last
