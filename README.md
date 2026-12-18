@@ -1239,6 +1239,10 @@ ever installed into `$PREFIX/lib`.
 * **TDECK_TRANSLATOR=wowbox64|fexcore** is the translator selector (already documented in prior commit — extend with `.so` preference note).
 * **Wine/Proton `.wcp` runner `could not load kernel32.dll` or hangs on first launch** — let the fresh prefix finish `wineboot -u` (slow under Box64) and avoid sharing a prefix bootstrapped by a different Wine build; for 32-bit titles/DXVK ensure `BOX64_DYNAREC_WAIT` is not `0` and `services_mode = "full"`.
 
+## Roadmap
+
+Backlog covers Winlator/ExaGear/DroidDeck/GameHub parity features: profiles & config sharing, graphics/frame pacing/legacy compatibility, dependency automation, diagnostics & ergonomics — excluding storefront/account logins. See [TODO.md](TODO.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

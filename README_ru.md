@@ -1262,6 +1262,10 @@ ASCII-буквы, цифры, `_` или `.`.
 * **TDECK_TRANSLATOR=wowbox64|fexcore** is the translator selector (already documented in prior commit — extend with `.so` preference note).
 * **Wine/Proton `.wcp` runner `could not load kernel32.dll` или виснет при первом запуске** — дайте свежему префиксу завершиться `wineboot -u` (slow under Box64) and avoid sharing a prefix bootstrapped by a different Wine build; for 32-bit titles/DXVK ensure `BOX64_DYNAREC_WAIT` is not `0` and `services_mode = "full"`.
 
+## Планы и TODO
+
+Обзор бэклога охватывает функции парности Winlator/ExaGear/DroidDeck/GameHub: профили и обмен конфигами, графика, пейсинг и обратная совместимость, автоматизация зависимостей, диагностика и эргономика — без учётных данных магазина. Смотрите [TODO.md](TODO.md).
+
 ## Лицензия
 
 MIT. См. [LICENSE](LICENSE).
