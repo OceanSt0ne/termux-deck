@@ -38,7 +38,7 @@ pub const DRI3_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const NO_WAYLAND_FALLBACK_ENV: &str = "TDECK_NO_WAYLAND_FALLBACK";
 
 /// Android activity that shows the X11 canvas.
-pub const X11_ACTIVITY: &str = "com.termux.x11/com.termux.x11.MainActivity";
+pub const X11_ACTIVITY: &str = "com.termux.x11/.MainActivity";
 
 /// Android package of the `termux-x11-extra` client.
 pub const X11_EXTRA_PACKAGE: &str = "com.termux.x11.extra";
@@ -420,7 +420,7 @@ impl Drop for X11Session {
 ///
 /// A blank value is treated as absent so a stale but empty `$DISPLAY` still
 /// falls back to the conventional Termux:X11 display.
-fn terminal_display(session: &SessionInfo) -> &str {
+pub(crate) fn terminal_display(session: &SessionInfo) -> &str {
     session
         .display
         .as_deref()
@@ -430,7 +430,7 @@ fn terminal_display(session: &SessionInfo) -> &str {
 }
 
 /// Adopt a live X11 socket named by the session or the live environment.
-fn live_display(session: &SessionInfo) -> Option<String> {
+pub(crate) fn live_display(session: &SessionInfo) -> Option<String> {
     let candidates = [session.display.clone(), std::env::var("DISPLAY").ok()];
     for display in candidates.into_iter().flatten() {
         if display.trim().is_empty() {
@@ -666,6 +666,53 @@ pub fn display_needs_termux_fallback(display: &str, xwayland: bool, dri3: Option
     parse_display_number(display.trim()).is_some() && (xwayland || dri3 == Some(false))
 }
 
+/// Does `display` name Termux:X11's conventional local display `:0`?
+fn is_termux_x11_default_display(display: &str) -> bool {
+    parse_display_number(display.trim()) == Some(0)
+}
+
+/// Should Wine bypass `display` and use Termux:X11 instead?
+///
+/// Pure routing predicate shared by game, container and ad-hoc launches:
+/// * a Wayland compositor/session is active (Wine's X11 route goes to
+///   Termux:X11, not rootless Xwayland),
+/// * `display` is served by Xwayland,
+/// * the DRI3 probe reported DRI3 missing,
+/// * or `display` is not Termux:X11's `:0` and a Termux:X11 client is
+///   installed.
+pub fn needs_termux_x11_routing(
+    display: &str,
+    wayland_active: bool,
+    xwayland: bool,
+    dri3: Option<bool>,
+    termux_x11_installed: bool,
+) -> bool {
+    wayland_active
+        || xwayland
+        || dri3 == Some(false)
+        || (termux_x11_installed && !is_termux_x11_default_display(display))
+}
+
+/// [`needs_termux_x11_routing`] honoring the explicit
+/// `TDECK_NO_WAYLAND_FALLBACK=1` debug opt-out.
+pub fn should_route_to_termux_x11(
+    display: &str,
+    wayland_active: bool,
+    xwayland: bool,
+    dri3: Option<bool>,
+    termux_x11_installed: bool,
+    fallback_disabled: bool,
+) -> bool {
+    !fallback_disabled
+        && needs_termux_x11_routing(
+            display,
+            wayland_active,
+            xwayland,
+            dri3,
+            termux_x11_installed,
+        )
+}
+
 /// Is the automatic Xwayland -> Termux:X11 fallback disabled by environment?
 pub fn fallback_disabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     lookup(NO_WAYLAND_FALLBACK_ENV).is_some_and(|value| value.trim() == "1")
@@ -717,6 +764,42 @@ pub fn find_free_x11_display(runtime_dir: &Path, start: u32) -> Option<String> {
     None
 }
 
+/// Pure preferred-display choice for a Termux:X11 launch.
+///
+/// `:0` wins when it is free or occupied by a usable non-Xwayland DRI3
+/// display. When `:0` exists but cannot serve Wine (Xwayland / no DRI3), use the
+/// caller-supplied next free display (starting at `:1`).
+pub fn preferred_termux_x11_display_from(
+    display_zero_occupied: bool,
+    display_zero_usable: bool,
+    next_free: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !display_zero_occupied || display_zero_usable {
+        Some(":0".to_string())
+    } else {
+        next_free()
+    }
+}
+
+/// [`preferred_termux_x11_display`] with injectable display probes.
+pub fn preferred_termux_x11_display_with(
+    runtime_dir: &Path,
+    xwayland: &dyn Fn(&str) -> bool,
+    probe_dri3: &dyn Fn(&str) -> Option<bool>,
+) -> Option<String> {
+    let occupied = x11_display_occupied(runtime_dir, ":0");
+    let usable = occupied && !xwayland(":0") && probe_dri3(":0") != Some(false);
+    preferred_termux_x11_display_from(occupied, usable, || {
+        find_free_x11_display(runtime_dir, 1)
+    })
+}
+
+/// Choose the Termux:X11 display (`:0`, or the next free `:1+` when `:0` is
+/// Xwayland / lacks DRI3).
+pub fn preferred_termux_x11_display(runtime_dir: &Path) -> Option<String> {
+    preferred_termux_x11_display_with(runtime_dir, &display_is_xwayland, &probe_display_dri3)
+}
+
 /// Bring the Termux:X11 activity to the foreground. Best effort: a desktop
 /// session has no Android `am`, and that is fine.
 pub fn focus_android_activity(log: &mut dyn FnMut(&str)) {
@@ -747,9 +830,14 @@ fn focus_android_activity_for(backend: X11Backend, log: &mut dyn FnMut(&str)) {
     let _ = start_android_activity(&am, X11_ACTIVITY, log);
 }
 
+/// Exact `am` arguments used to bring an Android activity forward.
+fn android_activity_start_args(component: &str) -> [&str; 5] {
+    ["start", "--user", "0", "-n", component]
+}
+
 fn start_android_activity(am: &Path, component: &str, log: &mut dyn FnMut(&str)) -> bool {
     let mut child = match Command::new(am)
-        .args(["start", "-n", component])
+        .args(android_activity_start_args(component))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -908,11 +996,29 @@ mod tests {
 
     #[test]
     fn activity_name_is_the_documented_one() {
-        assert_eq!(X11_ACTIVITY, "com.termux.x11/com.termux.x11.MainActivity");
+        assert_eq!(X11_ACTIVITY, "com.termux.x11/.MainActivity");
         assert_eq!(X11_EXTRA_PACKAGE, "com.termux.x11.extra");
         assert_eq!(
             X11_EXTRA_ACTIVITY,
             "com.termux.x11.extra/com.termux.x11.MainActivity"
+        );
+    }
+
+    #[test]
+    fn android_activity_start_uses_user_zero_and_component() {
+        assert_eq!(
+            android_activity_start_args(X11_ACTIVITY),
+            ["start", "--user", "0", "-n", "com.termux.x11/.MainActivity"]
+        );
+        assert_eq!(
+            android_activity_start_args(X11_EXTRA_ACTIVITY),
+            [
+                "start",
+                "--user",
+                "0",
+                "-n",
+                "com.termux.x11.extra/com.termux.x11.MainActivity"
+            ]
         );
     }
 
@@ -1151,6 +1257,103 @@ number of extensions:    2
         assert!(!should_fallback_to_termux_x11(":0", false, Some(true), false));
         assert!(!should_fallback_to_termux_x11(":0", false, None, false));
         assert!(!should_fallback_to_termux_x11(":0", false, None, true));
+    }
+
+    #[test]
+    fn routing_predicate_covers_wayland_xwayland_dri3_and_nonzero_display() {
+        // Wayland session/env: always route to Termux:X11.
+        assert!(needs_termux_x11_routing(":2", true, false, Some(true), true));
+        assert!(needs_termux_x11_routing(":0", true, false, None, true));
+        // Xwayland or missing DRI3: route even on `:0`.
+        assert!(needs_termux_x11_routing(":2", false, true, Some(false), true));
+        assert!(needs_termux_x11_routing(":0", false, false, Some(false), true));
+        // Non-`:0` display with a Termux:X11 client installed routes to `:0`.
+        assert!(needs_termux_x11_routing(":2", false, false, Some(true), true));
+        // `:0` that is not Xwayland and has no bad probe stays put.
+        assert!(!needs_termux_x11_routing(":0", false, false, Some(true), true));
+        assert!(!needs_termux_x11_routing(":0", false, false, None, true));
+        // Without a client, a healthy-looking non-`:0` display is not forced.
+        assert!(!needs_termux_x11_routing(":2", false, false, Some(true), false));
+
+        // Opt-out is only honored when fallback is disabled.
+        assert!(should_route_to_termux_x11(
+            ":2",
+            false,
+            true,
+            Some(false),
+            true,
+            false
+        ));
+        assert!(!should_route_to_termux_x11(
+            ":2",
+            false,
+            true,
+            Some(false),
+            true,
+            true
+        ));
+        assert!(!should_route_to_termux_x11(
+            ":0",
+            false,
+            false,
+            Some(true),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn preferred_termux_x11_display_prefers_zero_then_free_alternate() {
+        // `:0` free -> start there.
+        assert_eq!(
+            preferred_termux_x11_display_from(false, false, || Some(":1".to_string())),
+            Some(":0".to_string())
+        );
+        // `:0` live and usable (non-Xwayland, DRI3) -> adopt it.
+        assert_eq!(
+            preferred_termux_x11_display_from(true, true, || Some(":1".to_string())),
+            Some(":0".to_string())
+        );
+        // `:0` Xwayland/no-DRI3 -> next free display starting at `:1`.
+        assert_eq!(
+            preferred_termux_x11_display_from(true, false, || Some(":1".to_string())),
+            Some(":1".to_string())
+        );
+        assert_eq!(
+            preferred_termux_x11_display_from(true, false, || None),
+            None
+        );
+    }
+
+    #[test]
+    fn preferred_display_with_probes_handles_xwayland_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_dir = tmp.path().join(".X11-unix");
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let _zero = UnixListener::bind(socket_dir.join("X0")).unwrap();
+
+        // Live non-Xwayland `:0` is adopted.
+        assert_eq!(
+            preferred_termux_x11_display_with(tmp.path(), &|_| false, &|_| Some(true)),
+            Some(":0".to_string())
+        );
+        // `:0` is Xwayland -> next free `:1`.
+        assert_eq!(
+            preferred_termux_x11_display_with(tmp.path(), &|_| true, &|_| Some(false)),
+            Some(":1".to_string())
+        );
+        // `:0` lacks DRI3 -> next free `:1`.
+        assert_eq!(
+            preferred_termux_x11_display_with(tmp.path(), &|_| false, &|_| Some(false)),
+            Some(":1".to_string())
+        );
+
+        // With `:1` also occupied, the next free display is `:2`.
+        let _one = UnixListener::bind(socket_dir.join("X1")).unwrap();
+        assert_eq!(
+            preferred_termux_x11_display_with(tmp.path(), &|_| true, &|_| None),
+            Some(":2".to_string())
+        );
     }
 
     #[test]

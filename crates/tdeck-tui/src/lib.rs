@@ -13,7 +13,7 @@ pub use app::{
 };
 
 use std::io::{self, stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
@@ -114,9 +114,66 @@ impl Drop for TerminalSession {
     }
 }
 
+const POLL_MAX: Duration = Duration::from_millis(120);
+const STARTUP_CLEAR_DELAY: Duration = Duration::from_millis(300);
+const RESIZE_CLEAR_DELAY: Duration = Duration::from_millis(150);
+
+/// Debounces screen clears across startup and resize bursts.
+///
+/// Compositors such as mangowm emit a burst of intermediate dimensions while
+/// a window is mapped. Clearing on every resize leaves stale column stripes
+/// until another event arrives, so a clear is scheduled after the dimensions
+/// settle and the startup clear at +300ms is preserved even if an early
+/// resize arrives first.
+#[derive(Debug, Clone)]
+struct ClearDebouncer {
+    pending_until: Option<Instant>,
+}
+
+impl ClearDebouncer {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending_until: Some(now + STARTUP_CLEAR_DELAY),
+        }
+    }
+
+    fn on_resize(&mut self, now: Instant) {
+        let deadline = now + RESIZE_CLEAR_DELAY;
+        self.pending_until = Some(match self.pending_until {
+            Some(existing) => existing.max(deadline),
+            None => deadline,
+        });
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending_until
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        match self.pending_until {
+            Some(deadline) if now >= deadline => {
+                self.pending_until = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn poll_timeout(debouncer: &ClearDebouncer, now: Instant) -> Duration {
+    let timeout = match debouncer.next_deadline() {
+        Some(deadline) => POLL_MAX.min(deadline.saturating_duration_since(now)),
+        None => POLL_MAX,
+    };
+    if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout
+    }
+}
+
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
-    // Start from a clean screen so the first frame never shows stale cells.
-    terminal.clear()?;
+    let mut clear_debouncer = ClearDebouncer::new(Instant::now());
     loop {
         app.poll_launch();
         app.poll_tasks();
@@ -124,24 +181,132 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
         if let Ok(size) = terminal.size() {
             app.update_width(size.width);
         }
+        if clear_debouncer.take_due(Instant::now()) {
+            terminal.clear()?;
+        }
         terminal.draw(|frame| ui::draw(frame, app))?;
         if app.should_quit {
             return Ok(());
         }
-        if event::poll(Duration::from_millis(120))? {
+        let timeout = poll_timeout(&clear_debouncer, Instant::now());
+        if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Resize(cols, _) => {
-                    // Terminal::autoresize also handles this, but clearing and
-                    // redrawing here keeps the cockpit correct even when the
-                    // backend does not report the new size until the next
-                    // frame, and avoids smeared cells after a resize.
+                    // Terminal::autoresize also handles this, but recording the
+                    // new width here keeps the cockpit correct immediately.
+                    // Clearing is debounced until the resize burst settles so
+                    // intermediate compositor sizes do not smear cells.
                     app.update_width(cols);
-                    terminal.clear()?;
-                    terminal.draw(|frame| ui::draw(frame, app))?;
+                    clear_debouncer.on_resize(Instant::now());
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_clears_after_three_hundred_ms_once() {
+        let base = Instant::now();
+        let mut debouncer = ClearDebouncer::new(base);
+        assert_eq!(
+            debouncer.next_deadline(),
+            Some(base + Duration::from_millis(300))
+        );
+        assert!(!debouncer.take_due(base + Duration::from_millis(299)));
+        assert!(debouncer.take_due(base + Duration::from_millis(300)));
+        assert!(!debouncer.take_due(base + Duration::from_millis(301)));
+        assert_eq!(debouncer.next_deadline(), None);
+    }
+
+    #[test]
+    fn resize_clears_one_hundred_fifty_ms_after_last_resize() {
+        let base = Instant::now();
+        let mut debouncer = ClearDebouncer::new(base);
+        assert!(debouncer.take_due(base + Duration::from_millis(300)));
+
+        debouncer.on_resize(base + Duration::from_millis(400));
+        assert_eq!(
+            debouncer.next_deadline(),
+            Some(base + Duration::from_millis(550))
+        );
+        assert!(!debouncer.take_due(base + Duration::from_millis(549)));
+        assert!(debouncer.take_due(base + Duration::from_millis(550)));
+        assert!(!debouncer.take_due(base + Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn rapid_resizes_extend_the_deadline() {
+        let base = Instant::now();
+        let mut debouncer = ClearDebouncer::new(base);
+        assert!(debouncer.take_due(base + Duration::from_millis(300)));
+
+        debouncer.on_resize(base + Duration::from_millis(400));
+        debouncer.on_resize(base + Duration::from_millis(450));
+        debouncer.on_resize(base + Duration::from_millis(510));
+        assert_eq!(
+            debouncer.next_deadline(),
+            Some(base + Duration::from_millis(660))
+        );
+        assert!(!debouncer.take_due(base + Duration::from_millis(659)));
+        assert!(debouncer.take_due(base + Duration::from_millis(660)));
+        assert!(!debouncer.take_due(base + Duration::from_millis(700)));
+    }
+
+    #[test]
+    fn early_resize_keeps_startup_deadline() {
+        let base = Instant::now();
+        let mut debouncer = ClearDebouncer::new(base);
+        debouncer.on_resize(base + Duration::from_millis(20));
+        assert_eq!(
+            debouncer.next_deadline(),
+            Some(base + Duration::from_millis(300))
+        );
+        assert!(!debouncer.take_due(base + Duration::from_millis(299)));
+        assert!(debouncer.take_due(base + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn resize_during_startup_window_debounces_past_it() {
+        let base = Instant::now();
+        let mut debouncer = ClearDebouncer::new(base);
+        assert!(debouncer.take_due(base + Duration::from_millis(300)));
+        debouncer.on_resize(base + Duration::from_millis(590));
+        assert_eq!(
+            debouncer.next_deadline(),
+            Some(base + Duration::from_millis(740))
+        );
+        assert!(!debouncer.take_due(base + Duration::from_millis(739)));
+        assert!(debouncer.take_due(base + Duration::from_millis(740)));
+    }
+
+    #[test]
+    fn poll_timeout_tracks_nearest_deadline() {
+        let base = Instant::now();
+        let mut debouncer = ClearDebouncer::new(base);
+        assert_eq!(poll_timeout(&debouncer, base), POLL_MAX);
+        assert_eq!(
+            poll_timeout(&debouncer, base + Duration::from_millis(250)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_timeout(&debouncer, base + Duration::from_millis(300)),
+            Duration::from_millis(1)
+        );
+        assert!(debouncer.take_due(base + Duration::from_millis(300)));
+        assert_eq!(
+            poll_timeout(&debouncer, base + Duration::from_millis(300)),
+            POLL_MAX
+        );
+        debouncer.on_resize(base + Duration::from_millis(1000));
+        assert_eq!(
+            poll_timeout(&debouncer, base + Duration::from_millis(1100)),
+            Duration::from_millis(50)
+        );
     }
 }

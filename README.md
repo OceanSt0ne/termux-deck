@@ -563,7 +563,10 @@ conflict on purpose. The data root can also be set with `TERMUX_DECK_HOME`.
 ## Cockpit TUI
 
 `tdeck tui` (and `tdeck` in a terminal session) opens a dark, bordered
-multi-pane cockpit built on `ratatui`:
+multi-pane cockpit built on `ratatui`. A `ClearDebouncer` clears the terminal
+at startup (~300 ms) and 150 ms after the last `Event::Resize` so rapid
+mangowm/Ghostty resize sequences `52x774 → 1742x51 → final` reset the 150 ms
+timer; startup 300 ms deadline preserved, before redrawing at stabilized size.
 
 * **Left** — a navigation tree for the six views with live counts and running
   dots, plus a summary card: active driver verdict, containers running, RAM use,
@@ -606,6 +609,13 @@ The TUI is always available. In a live Wayland or X11 session `tdeck` opens the
 terminal cockpit otherwise (with a build hint). With no live display it starts
 `tdeck tui` directly. Desktop, tool and game launches from either frontend start
 Termux:X11 automatically when no X server is running.
+
+Under `mangowm`/Wayland (`WAYLAND_DISPLAY` set), GUI forces
+`SDL_VIDEODRIVER=x11` (Xwayland window) and retries GL with
+`MESA_LOADER_DRIVER_OVERRIDE=zink` then `LIBGL_ALWAYS_SOFTWARE=1`; if SDL/GL
+init still fails (or exits before first frame) the exact error is logged and it
+automatically falls back to the TUI instead of silently exiting. `--gui` still
+errors. `tdeck tui` remains the dedicated TUI entry.
 
 Terminal keys:
 
@@ -692,26 +702,34 @@ TermuxDeck probes for a live display socket in `$XDG_RUNTIME_DIR`, then in
 
 ### Xwayland DRI3 fallback
 
-When the selected display is Xwayland without DRI3 support, `tdeck` will
-automatically fall back to starting a dedicated `termux-x11` (or
-`termux-x11-extra`) on a free display such as `:1`, set `DISPLAY=:1`,
-ensure `$PREFIX/lib/libandroid-shmem.so` is in `LD_PRELOAD`, and log
-`tdeck: DISPLAY :0 is Xwayland without DRI3 — falling back to Termux:X11 on :1`.
-Launches will show `host: D3D11` + `first frame: presented OK` without the
-`No DRI3 support detected - required for presentation` / `D3D11CreateDevice:
-Failed to create swap chain` errors. Set `TDECK_NO_WAYLAND_FALLBACK=1` to
-disable this automatic fallback. The `tdeck doctor` command will report
-`display DRI3: missing (Xwayland) — launches will fall back to Termux:X11`
-when the active display is Xwayland without DRI3.
+When the selected display is Xwayland without DRI3 support, or under a Wayland
+session (`mangowm`), `tdeck` now **forces Termux:X11 on `:0`** instead of
+starting on a free display such as `:1`. It auto-starts `termux-x11-extra :0`
+(preferred) or `termux-x11 :0` if `$PREFIX/tmp/.X11-unix/X0` is not listening,
+adopts/focuses an existing Termux:X11 `:0`, and only uses the next free display
+if `:0` itself is an Xwayland/no-DRI3 server.
+
+Log messages include `tdeck: DISPLAY :2 is Xwayland/no DRI3 — forcing
+Termux:X11 on :0` / `tdeck: DISPLAY :2 is under a Wayland session — forcing
+Termux:X11 on :0`. The Android activity is foregrounded with
+`am start --user 0 -n com.termux.x11/.MainActivity`. `DISPLAY` is set to `:0`.
+
+Forced environment variables: `LD_PRELOAD` starts with
+`$PREFIX/lib/libandroid-shmem.so`, `LIBGL_DRI3_DISABLE=1` stays forced. Set
+`TDECK_NO_WAYLAND_FALLBACK=1` as a debug opt-out to disable this automatic
+fallback. The `tdeck doctor` command will report `display DRI3: missing (Xwayland)
+— launches will fall back to Termux:X11` when the active display is Xwayland
+without DRI3.
 
 Opt-in native Wayland presentation: `TDECK_WINE_WAYLAND=native` (or
 `TDECK_WAYLAND_MODE=native`) keeps `WAYLAND_DISPLAY`, unsets `DISPLAY`, and
 runs directly on Wayland when the runner ships `winewayland.drv` (`lib/wine/aarch64-unix/` or `x86_64-unix/`); if the runner lacks it, falls back with a warning and continues with the normal routing.
 
-Live-verified: from mango headless (`Xwayland :0`) `tdeck run aio32` logged
-fallback to Termux:X11 `:1`, `session env: DISPLAY=:1`, and AIO printed
-`host: D3D11` + `first frame: presented OK`, with no `No DRI3 support detected`
-/ swap-chain errors.
+Live-verified: from mangowm/Xwayland `:2` → Termux:X11 `:0`, `tdeck run aio32`
+logged `DISPLAY :0 ... forcing Termux:X11 on :0`, started
+`termux-x11-extra :0 -ac`, `session env: DISPLAY=:0`, AIO printed
+`host: D3D11` + `first frame: presented OK`, no `No DRI3 support detected` /
+swap-chain errors.
 
 A terminal launch needs no manual server setup:
 
@@ -1120,13 +1138,18 @@ ever installed into `$PREFIX/lib`.
 ## Troubleshooting
 
 * **Wayland/Xwayland (`mangowm`) `No DRI3 support detected` / `D3D11CreateDevice:
-  Failed to create swap chain`** — now auto-falls back to Termux:X11 on a free
-  display (`:1`); check `tdeck doctor` for the `display DRI3: missing (Xwayland)`
-  line; disable with `TDECK_NO_WAYLAND_FALLBACK=1`; opt into native Wayland with
+  Failed to create swap chain`** — now forces Termux:X11 on `:0` (not free `:1`);
+  GUI first sets `SDL_VIDEODRIVER=x11` and retries GL with
+  `MESA_LOADER_DRIVER_OVERRIDE=zink` then `LIBGL_ALWAYS_SOFTWARE=1`; if SDL/GL
+  init still fails or exits before first frame the exact error is logged and it
+  automatically falls back to the TUI instead of silently exiting. `--gui` still
+  errors. `tdeck tui` remains the dedicated TUI entry. Check `tdeck doctor` for
+  the `display DRI3: missing (Xwayland)` line; disable with
+  `TDECK_NO_WAYLAND_FALLBACK=1`; opt into native Wayland with
   `TDECK_WINE_WAYLAND=native` if the runner has `winewayland.drv`.
-* **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by
-  `terminal.clear()` on the initial frame and on every `Event::Resize` before
-  `terminal.draw`.
+* **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by debounced
+  `terminal.clear()`: 300 ms after startup and 150 ms after the last
+  `Event::Resize`, before redrawing.
 * **Old test containers/games cluttering the deck root** — run `tdeck clean --dry-run`
   then `tdeck clean` to remove test containers/games while preserving `default`
   container and real user games targeting `default`.

@@ -123,9 +123,9 @@ pub(crate) struct Presentation {
 /// Select the presentation route shared by games, containers and ad-hoc exes.
 ///
 /// * Native Wayland (`winewayland.drv`) when explicitly requested and available.
-/// * Otherwise the existing terminal / X11 / Wayland bridge, with an automatic
-///   switch to a free Termux:X11 display when the selected display is Xwayland
-///   without DRI3.
+/// * Otherwise Wine/DXVK/Turnip X11 launches are forced onto Termux:X11 (`:0`
+///   when free or live and usable, else the next free display from `:1`) instead
+///   of a Wayland session's Xwayland/no-DRI3 display.
 pub(crate) fn select_presentation(
     session: &SessionInfo,
     x11_backend: X11Backend,
@@ -133,16 +133,22 @@ pub(crate) fn select_presentation(
     log: &mut dyn FnMut(&str),
 ) -> Result<Presentation> {
     let wayland_display = session_wayland_display(session);
-    if env::native_wayland_requested() {
-        if wayland_display.is_some() && runner_supports_winewayland {
-            log("native Wayland presentation (winewayland.drv)");
-            return Ok(Presentation {
-                display: None,
-                x11: None,
-                native_wayland: true,
-                wayland_display,
-            });
-        }
+    let wayland_active = session.mode == SessionMode::Wayland || wayland_display.is_some();
+    let native_requested = env::native_wayland_requested();
+    if should_use_native_wayland(
+        native_requested,
+        wayland_display.as_deref(),
+        runner_supports_winewayland,
+    ) {
+        log("native Wayland presentation (winewayland.drv)");
+        return Ok(Presentation {
+            display: None,
+            x11: None,
+            native_wayland: true,
+            wayland_display,
+        });
+    }
+    if native_requested {
         if wayland_display.is_none() {
             log("warning: native Wayland presentation requested but WAYLAND_DISPLAY is not set; using the default X11 route");
         } else {
@@ -150,14 +156,13 @@ pub(crate) fn select_presentation(
         }
     }
 
-    let mut x11 = None;
-    let display = match session.mode {
-        SessionMode::Terminal => {
-            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
+    let termux_x11_installed = x11_backend.installed();
+    let fallback_disabled = x11::wayland_fallback_disabled();
+
+    // Check the currently selected display before starting any server so a
+    // doomed Xwayland/`DISPLAY=:2` route never gets launched first.
+    let existing_display = match session.mode {
+        SessionMode::Terminal => Some(x11::terminal_display(session).to_string()),
         SessionMode::X11 => Some(
             session
                 .display
@@ -165,17 +170,36 @@ pub(crate) fn select_presentation(
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| ":0".to_string()),
         ),
-        SessionMode::Wayland => {
-            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
-            let display = guard.display().to_string();
-            x11 = Some(guard);
-            Some(display)
-        }
+        SessionMode::Wayland => x11::live_display(session),
     };
-    let Some(display) = display else {
+
+    let Some(display) = existing_display else {
+        // Wayland session with no live X11 socket: skip Xwayland entirely when
+        // a Termux:X11 client can serve Wine directly.
+        if !fallback_disabled && termux_x11_installed {
+            if let Some(preferred) = x11::preferred_termux_x11_display(&session.runtime_dir) {
+                log(&format!(
+                    "tdeck: Wayland session has no live X11 display — forcing Termux:X11 on {preferred}"
+                ));
+                let guard = X11Session::ensure_with(
+                    &session.runtime_dir,
+                    &preferred,
+                    x11_backend,
+                    log,
+                )?;
+                return Ok(Presentation {
+                    display: Some(preferred),
+                    x11: Some(guard),
+                    native_wayland: false,
+                    wayland_display,
+                });
+            }
+        }
+        let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
+        let display = guard.display().to_string();
         return Ok(Presentation {
-            display: None,
-            x11,
+            display: Some(display),
+            x11: Some(guard),
             native_wayland: false,
             wayland_display,
         });
@@ -183,77 +207,103 @@ pub(crate) fn select_presentation(
 
     let xwayland = x11::display_is_xwayland(&display);
     let dri3 = x11::probe_display_dri3(&display);
-    let fallback_disabled = x11::wayland_fallback_disabled();
-    if !x11::display_needs_termux_fallback(&display, xwayland, dri3) {
-        return Ok(Presentation {
-            display: Some(display),
-            x11,
-            native_wayland: false,
-            wayland_display,
-        });
-    }
-    if fallback_disabled {
-        let detail = if xwayland {
-            "is Xwayland without DRI3"
+    let needs_route = x11::needs_termux_x11_routing(
+        &display,
+        wayland_active,
+        xwayland,
+        dri3,
+        termux_x11_installed,
+    );
+    let detail = routing_detail(xwayland, dri3, wayland_active);
+
+    if needs_route {
+        if fallback_disabled {
+            log(&format!(
+                "warning: DISPLAY {display} {detail}; {}=1 keeps it",
+                x11::NO_WAYLAND_FALLBACK_ENV
+            ));
+        } else if !termux_x11_installed {
+            log(&format!(
+                "warning: DISPLAY {display} {detail}; no termux-x11 client found in \
+                 $PREFIX/bin — keeping it"
+            ));
         } else {
-            "has no DRI3"
-        };
-        log(&format!(
-            "warning: DISPLAY {display} {detail}; {}=1 keeps it",
-            x11::NO_WAYLAND_FALLBACK_ENV
-        ));
-        return Ok(Presentation {
-            display: Some(display),
-            x11,
-            native_wayland: false,
-            wayland_display,
-        });
+            let Some(preferred) = x11::preferred_termux_x11_display(&session.runtime_dir) else {
+                return Err(Error::Launch(format!(
+                    "cannot route DISPLAY {display} ({detail}) to Termux:X11: \
+                     no free X11 display"
+                )));
+            };
+            if preferred == ":0" {
+                log(&format!(
+                    "tdeck: DISPLAY {display} {detail} — forcing Termux:X11 on :0"
+                ));
+            } else {
+                log(&format!(
+                    "tdeck: DISPLAY {display} {detail} — display :0 cannot serve Wine; \
+                     forcing Termux:X11 on free display {preferred}"
+                ));
+            }
+            let guard =
+                X11Session::ensure_with(&session.runtime_dir, &preferred, x11_backend, log)?;
+            return Ok(Presentation {
+                display: Some(preferred),
+                x11: Some(guard),
+                native_wayland: false,
+                wayland_display,
+            });
+        }
     }
 
-    let Some(free) = x11::find_free_x11_display(&session.runtime_dir, 1) else {
-        log(&format!(
-            "warning: no free display for Termux:X11 fallback; keeping {display}"
-        ));
-        return Ok(Presentation {
-            display: Some(display),
-            x11,
-            native_wayland: false,
-            wayland_display,
-        });
-    };
-    let detail = if xwayland {
-        "is Xwayland without DRI3"
-    } else {
-        "has no DRI3"
-    };
-    log(&format!(
-        "tdeck: DISPLAY {display} {detail} — falling back to Termux:X11 on {free} (Wayland/Wayland-native: set {}={})",
-        env::WINE_WAYLAND_ENV,
-        "native"
-    ));
-    match X11Session::ensure_with(&session.runtime_dir, &free, x11_backend, log) {
-        Ok(guard) => {
-            if let Some(previous) = x11.take() {
-                previous.stop(log);
-            }
+    match session.mode {
+        SessionMode::Terminal => {
+            let guard = X11Session::ensure_terminal_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
             Ok(Presentation {
-                display: Some(free),
+                display: Some(display),
                 x11: Some(guard),
                 native_wayland: false,
                 wayland_display,
             })
         }
-        Err(err) => {
-            log(&format!(
-                "warning: Termux:X11 fallback on {free} failed: {err}; keeping {display}"
-            ));
+        SessionMode::X11 => Ok(Presentation {
+            display: Some(display),
+            x11: None,
+            native_wayland: false,
+            wayland_display,
+        }),
+        SessionMode::Wayland => {
+            let guard = X11Session::ensure_wayland_with(session, x11_backend, log)?;
+            let display = guard.display().to_string();
             Ok(Presentation {
                 display: Some(display),
-                x11,
+                x11: Some(guard),
                 native_wayland: false,
                 wayland_display,
             })
         }
+    }
+}
+
+/// Native Wayland is only selected when requested, a Wayland display exists,
+/// and the runner ships `winewayland.drv`.
+pub(crate) fn should_use_native_wayland(
+    native_requested: bool,
+    wayland_display: Option<&str>,
+    runner_supports_winewayland: bool,
+) -> bool {
+    native_requested && wayland_display.is_some() && runner_supports_winewayland
+}
+
+fn routing_detail(xwayland: bool, dri3: Option<bool>, wayland_active: bool) -> &'static str {
+    if xwayland {
+        "is Xwayland/no DRI3"
+    } else if dri3 == Some(false) {
+        "has no DRI3"
+    } else if wayland_active {
+        "is under a Wayland session"
+    } else {
+        "is not Termux:X11 :0"
     }
 }
 
@@ -2326,5 +2376,97 @@ mod tests {
         assert_eq!(plan.env["WAYLAND_DISPLAY"], "wayland-1");
         assert!(plan.display.is_none());
         assert_eq!(plan.mode, SessionMode::Wayland);
+    }
+
+    #[test]
+    fn routing_decision_selects_termux_x11_display_zero() {
+        let target = |display: &str,
+                      wayland_active: bool,
+                      xwayland: bool,
+                      dri3: Option<bool>,
+                      installed: bool,
+                      fallback_disabled: bool| {
+            if x11::should_route_to_termux_x11(
+                display,
+                wayland_active,
+                xwayland,
+                dri3,
+                installed,
+                fallback_disabled,
+            ) {
+                x11::preferred_termux_x11_display_from(false, false, || {
+                    Some(":1".to_string())
+                })
+            } else {
+                Some(display.to_string())
+            }
+        };
+
+        // Wayland env/session active -> forced onto Termux:X11 `:0`.
+        assert_eq!(
+            target(":2", true, false, Some(false), true, false).as_deref(),
+            Some(":0")
+        );
+        // DISPLAY=:2 Xwayland (or non-`:0`) with termux-x11 installed -> `:0`.
+        assert_eq!(
+            target(":2", false, true, Some(false), true, false).as_deref(),
+            Some(":0")
+        );
+        assert_eq!(
+            target(":2", false, false, Some(true), true, false).as_deref(),
+            Some(":0")
+        );
+        // Healthy Termux:X11 `:0` stays `:0`.
+        assert_eq!(
+            target(":0", false, false, Some(true), true, false).as_deref(),
+            Some(":0")
+        );
+        // Explicit debug opt-out keeps the original display.
+        assert_eq!(
+            target(":2", false, true, Some(false), true, true).as_deref(),
+            Some(":2")
+        );
+    }
+
+    #[test]
+    fn native_wayland_opt_in_needs_wayland_display_and_runner_driver() {
+        let requested = env::native_wayland_requested_from(&|key| {
+            (key == env::WINE_WAYLAND_ENV).then(|| "native".to_string())
+        });
+        assert!(requested);
+        assert!(should_use_native_wayland(
+            requested,
+            Some("wayland-1"),
+            true
+        ));
+        assert!(!should_use_native_wayland(requested, None, true));
+        assert!(!should_use_native_wayland(
+            requested,
+            Some("wayland-1"),
+            false
+        ));
+        assert!(!should_use_native_wayland(
+            false,
+            Some("wayland-1"),
+            true
+        ));
+    }
+
+    #[test]
+    fn routed_display_plan_keeps_shmem_preload_and_dri3_disable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::X11,
+            Some(":0"),
+        ))
+        .unwrap();
+        assert_eq!(plan.env["DISPLAY"], ":0");
+        assert!(plan.env["LD_PRELOAD"].contains("libandroid-shmem.so"));
+        assert_eq!(plan.env["LIBGL_DRI3_DISABLE"], "1");
     }
 }

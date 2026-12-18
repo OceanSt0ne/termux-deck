@@ -603,7 +603,11 @@ WINEDEBUG = "-all"
 ## Cockpit TUI
 
 `tdeck tui` (и `tdeck` в терминальной сессии) открывает тёмный кокпит из
-нескольких панелей с рамками, построенный на `ratatui`:
+нескольких панелей с рамками, построенный на `ratatui`. `ClearDebouncer`
+очищает терминал при старте (~300 мс) и через 150 мс после последнего
+`Event::Resize`, поэтому быстрые resize-последовательности mangowm/Ghostty
+(`52x774 → 1742x51 → final`) сбрасывают таймер 150 мс, а дедлайн старта 300 мс
+сохраняется; перерисовка идёт на стабилизированном размере:
 
 * **Слева** — дерево навигации по шести представлениям с живыми счётчиками и
   индикаторами выполнения, плюс карточка сводки: вердикт активного драйвера,
@@ -648,6 +652,14 @@ TUI доступен всегда. В живой сессии Wayland или X11
 кокпиту (с подсказкой о сборке). Без живого дисплея он сразу запускает
 `tdeck tui`. Запуск рабочего стола, утилиты или игры из любого фронтенда сам
 запускает Termux:X11, если X-сервер не запущен.
+
+Под `mangowm`/Wayland (когда задан `WAYLAND_DISPLAY`) GUI принудительно
+выставляет `SDL_VIDEODRIVER=x11` (окно через Xwayland) и повторяет
+инициализацию GL с `MESA_LOADER_DRIVER_OVERRIDE=zink`, затем с
+`LIBGL_ALWAYS_SOFTWARE=1`; если инициализация SDL/GL всё ещё не удалась (или
+окно закрылось до первого кадра), точная ошибка пишется в лог, и происходит
+автоматический откат к TUI вместо молчаливого выхода. `--gui` по-прежнему
+возвращает ошибку. `tdeck tui` остаётся отдельной командой входа в TUI.
 
 Клавиши терминала:
 
@@ -737,26 +749,33 @@ TermuxDeck ищет живой сокет дисплея в `$XDG_RUNTIME_DIR`, 
 
 ### Xwayland DRI3 fallback
 
-Когда выбранный дисплей — Xwayland без поддержки DRI3, `tdeck` автоматически
-переключается на запуск отдельного `termux-x11` (или `termux-x11-extra`) на
-свободном дисплее, например `:1`, задаёт `DISPLAY=:1`, обеспечивает наличие
-`$PREFIX/lib/libandroid-shmem.so` в `LD_PRELOAD` и логирует
-`tdeck: DISPLAY :0 is Xwayland without DRI3 — falling back to Termux:X11 on :1`.
-Запуски показывают `host: D3D11` + `first frame: presented OK` без ошибок
-`No DRI3 support detected - required for presentation` / `D3D11CreateDevice:
-Failed to create swap chain`. Задайте `TDECK_NO_WAYLAND_FALLBACK=1`, чтобы
-отключить автоматический fallback. Команда `tdeck doctor` будет сообщать
+Когда выбранный дисплей — Xwayland без поддержки DRI3 или активна
+Wayland-сессия (`mangowm`), `tdeck` теперь **принудительно направляет запуск в
+Termux:X11 на `:0`**, а не на свободный дисплей вроде `:1`. Если сокет
+`$PREFIX/tmp/.X11-unix/X0` не слушается, `termux-x11-extra :0` (предпочтительно)
+или `termux-x11 :0` запускается автоматически; существующий Termux:X11 на `:0`
+переиспользуется и выводится на передний план, а следующий свободный дисплей
+берётся только если сам `:0` занят Xwayland/сервером без DRI3.
+
+В логах: `tdeck: DISPLAY :2 is Xwayland/no DRI3 — forcing Termux:X11 on :0` /
+`tdeck: DISPLAY :2 is under a Wayland session — forcing Termux:X11 on :0`.
+Android-активность выводится на передний план командой
+`am start --user 0 -n com.termux.x11/.MainActivity`. `DISPLAY` выставляется в
+`:0`, `LD_PRELOAD` начинается с `$PREFIX/lib/libandroid-shmem.so`,
+`LIBGL_DRI3_DISABLE=1` остаётся принудительным. `TDECK_NO_WAYLAND_FALLBACK=1`
+оставлен только как отладочный opt-out. Команда `tdeck doctor` сообщает
 `display DRI3: missing (Xwayland) — launches will fall back to Termux:X11`,
 если активный дисплей — Xwayland без DRI3.
 
 Опт-ин native Wayland: `TDECK_WINE_WAYLAND=native` (или
 `TDECK_WAYLAND_MODE=native`) сохраняет `WAYLAND_DISPLAY`, убирает `DISPLAY` и
-выполняет прямо на Wayland, когда раннер поставляет `winewayland.drv`
-(`lib/wine/aarch64-unix/` или `x86_64-unix/`); если раннера нет, падает с
-предупреждением и продолжает normal routing.
+работает напрямую на Wayland, когда раннер поставляет `winewayland.drv`
+(`lib/wine/aarch64-unix/` или `x86_64-unix/`); если раннер его не содержит,
+выводится предупреждение и используется обычная маршрутизация.
 
-Проверили живо: от mango headless (`Xwayland :0`) `tdeck run aio32` залогировал
-fallback к Termux:X11 `:1`, `session env: DISPLAY=:1`, и AIO вывело
+Проверено вживую: из mangowm/Xwayland `:2` → Termux:X11 `:0`, `tdeck run aio32`
+залогировал `DISPLAY :0 ... forcing Termux:X11 on :0`, запустил
+`termux-x11-extra :0 -ac`, `session env: DISPLAY=:0`, AIO вывел
 `host: D3D11` + `first frame: presented OK`, без `No DRI3 support detected` /
 swap-chain ошибок.
 
@@ -1140,13 +1159,19 @@ ASCII-буквы, цифры, `_` или `.`.
 ## Устранение неполадок
 
 * **Wayland/Xwayland (`mangowm`) `No DRI3 support detected` / `D3D11CreateDevice:
-  Failed to create swap chain`** — теперьauto-falls back to Termux:X11 on a free
-  display (`:1`); check `tdeck doctor` for the `display DRI3: missing (Xwayland)`
-  line; disable with `TDECK_NO_WAYLAND_FALLBACK=1`; opt into native Wayland with
-  `TDECK_WINE_WAYLAND=native` if the runner has `winewayland.drv`.
-* **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by
-  `terminal.clear()` on the initial frame and on every `Event::Resize` before
-  `terminal.draw`.
+  Failed to create swap chain`** — теперь принудительно используется Termux:X11
+  на `:0` (не свободный `:1`); GUI сначала выставляет `SDL_VIDEODRIVER=x11` и
+  повторяет GL с `MESA_LOADER_DRIVER_OVERRIDE=zink`, затем
+  `LIBGL_ALWAYS_SOFTWARE=1`; если SDL/GL init всё ещё падает или окно выходит до
+  первого кадра, точная ошибка логируется и происходит автоматический откат к
+  TUI вместо молчаливого выхода. `--gui` по-прежнему возвращает ошибку.
+  `tdeck tui` остаётся отдельной командой TUI. Проверьте `tdeck doctor` на
+  строку `display DRI3: missing (Xwayland)`; отключить fallback можно через
+  `TDECK_NO_WAYLAND_FALLBACK=1`; native Wayland включается через
+  `TDECK_WINE_WAYLAND=native`, если у раннера есть `winewayland.drv`.
+* **TUI smearing in Ghostty/Wayland after startup/resize** — fixed by debounced
+  `terminal.clear()`: 300 ms after startup and 150 ms after the last
+  `Event::Resize`, before redrawing.
 * **Old test containers/games cluttering the deck root** — run `tdeck clean --dry-run`
   then `tdeck clean` to remove test containers/games while preserving `default`
   container and real user games targeting `default`.
