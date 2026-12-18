@@ -100,6 +100,10 @@ const BIONIC_ALIASES: &[(&str, &str)] = &[
     ("libgcc_s.so.1", "libgcc_s.so"),
     ("libz.so.1", "libz.so"),
     ("libzstd.so.1", "libzstd.so"),
+    ("libfreetype.so.6", "libfreetype.so"),
+    ("libandroid-sysvshm.so", "libandroid-shmem.so"),
+    ("libX11.so.6", "libX11.so"),
+    ("libXext.so.6", "libXext.so"),
 ];
 
 fn push_missing(missing: &mut Vec<String>, packages: &[&str]) {
@@ -192,6 +196,32 @@ pub fn ensure_runtime_shims(paths: &DeckPaths) -> Vec<PathBuf> {
     ensure_runtime_shims_in(&prefix_dir().join("lib"), &runtime_lib_dir(paths))
 }
 
+/// Resolve the host library `base` for a soname alias.
+///
+/// Prefers the unversioned name Termux ships; if it is absent (or not an ELF
+/// file), falls back to the latest matching `base.*` ELF library in the same
+/// directory so distros that only ship a versioned file still get an alias.
+fn resolve_alias_target(prefix_lib: &Path, base: &str) -> Option<PathBuf> {
+    let direct = prefix_lib.join(base);
+    if is_elf_file(&direct) {
+        return Some(direct);
+    }
+    let prefix = format!("{base}.");
+    let mut matches: Vec<PathBuf> = fs::read_dir(prefix_lib)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+                && is_elf_file(path)
+        })
+        .collect();
+    matches.sort();
+    matches.pop()
+}
+
 /// [`ensure_runtime_shims`] with explicit source and destination directories.
 fn ensure_runtime_shims_in(prefix_lib: &Path, runtime_lib: &Path) -> Vec<PathBuf> {
     let _ = fs::create_dir_all(runtime_lib);
@@ -201,10 +231,9 @@ fn ensure_runtime_shims_in(prefix_lib: &Path, runtime_lib: &Path) -> Vec<PathBuf
         if link.symlink_metadata().is_ok() {
             continue;
         }
-        let host = prefix_lib.join(base);
-        if !is_elf_file(&host) {
+        let Some(host) = resolve_alias_target(prefix_lib, base) else {
             continue;
-        }
+        };
         if crate::util::ensure_symlink(&host, &link).is_ok() {
             created.push(link);
         }
@@ -422,6 +451,77 @@ mod tests {
         assert_eq!(
             fs::read_link(runtime_lib.join("libxcb.so.1")).unwrap(),
             existing
+        );
+    }
+
+    #[test]
+    fn runtime_shims_alias_freetype_for_wine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix_lib = tmp.path().join("prefix/lib");
+        let runtime_lib = tmp.path().join("runtime/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        fs::write(prefix_lib.join("libfreetype.so"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        let created = ensure_runtime_shims_in(&prefix_lib, &runtime_lib);
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            fs::read_link(runtime_lib.join("libfreetype.so.6")).unwrap(),
+            prefix_lib.join("libfreetype.so")
+        );
+    }
+
+    #[test]
+    fn runtime_shims_alias_x11_and_sysvshm_for_winex11() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix_lib = tmp.path().join("prefix/lib");
+        let runtime_lib = tmp.path().join("runtime/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        for name in ["libX11.so", "libXext.so", "libandroid-shmem.so", "libfreetype.so"] {
+            fs::write(prefix_lib.join(name), b"\x7fELF\x02\x01\x01").unwrap();
+        }
+
+        let created = ensure_runtime_shims_in(&prefix_lib, &runtime_lib);
+        assert_eq!(created.len(), 4);
+        assert_eq!(
+            fs::read_link(runtime_lib.join("libandroid-sysvshm.so")).unwrap(),
+            prefix_lib.join("libandroid-shmem.so")
+        );
+        assert_eq!(
+            fs::read_link(runtime_lib.join("libX11.so.6")).unwrap(),
+            prefix_lib.join("libX11.so")
+        );
+        assert_eq!(
+            fs::read_link(runtime_lib.join("libXext.so.6")).unwrap(),
+            prefix_lib.join("libXext.so")
+        );
+        assert_eq!(
+            fs::read_link(runtime_lib.join("libfreetype.so.6")).unwrap(),
+            prefix_lib.join("libfreetype.so")
+        );
+    }
+
+    #[test]
+    fn runtime_shims_fall_back_to_a_versioned_library_for_missing_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix_lib = tmp.path().join("prefix/lib");
+        let runtime_lib = tmp.path().join("runtime/lib");
+        fs::create_dir_all(&prefix_lib).unwrap();
+        fs::write(
+            prefix_lib.join("libfreetype.so.6.20.1"),
+            b"\x7fELF\x02\x01\x01",
+        )
+        .unwrap();
+        fs::write(
+            prefix_lib.join("libfreetype.so.6.19.0"),
+            b"\x7fELF\x02\x01\x01",
+        )
+        .unwrap();
+
+        let created = ensure_runtime_shims_in(&prefix_lib, &runtime_lib);
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            fs::read_link(runtime_lib.join("libfreetype.so.6")).unwrap(),
+            prefix_lib.join("libfreetype.so.6.20.1")
         );
     }
 

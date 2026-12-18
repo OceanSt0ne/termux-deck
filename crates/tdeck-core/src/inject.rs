@@ -419,6 +419,29 @@ fn profile_type_matches(profile_type: &str, token: &str) -> bool {
     compact.contains(token) || (token == "fexcore" && compact.contains("fex"))
 }
 
+/// FEXCore UNIX-side libraries under `dir`, preferring files whose name or
+/// directory marks them as FEX libraries.
+fn fex_so_files(dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for (path, relative) in recursive_files(dir, 4) {
+        if !extension_is(&path, "so") {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let name_matches = file_name.contains("arm64fex")
+            || file_name.contains("wow64fex")
+            || file_name.contains("fex");
+        let path_has_unix = relative.contains("unix");
+        if name_matches || path_has_unix {
+            candidates.push(path);
+        }
+    }
+    dedup_by_file_name(candidates)
+}
+
 fn inject_translator(
     paths: &DeckPaths,
     container: &ContainerInfo,
@@ -431,13 +454,14 @@ fn inject_translator(
     };
     let root = translators_dir(paths);
     let is_token = raw.eq_ignore_ascii_case("wowbox64") || raw.eq_ignore_ascii_case("fexcore");
+    let mut matching_dirs: Vec<PathBuf> = Vec::new();
     let (name, dir, profile_type) = if is_token {
         let token = if raw.eq_ignore_ascii_case("wowbox64") {
             "wowbox64"
         } else {
             "fexcore"
         };
-        let mut found = None;
+        let mut matches: Vec<(String, PathBuf, Option<String>)> = Vec::new();
         for dir in child_dirs(&root) {
             let name = dir
                 .file_name()
@@ -449,16 +473,28 @@ fn inject_translator(
                 .as_deref()
                 .is_some_and(|value| profile_type_matches(value, token));
             if name_matches || type_matches {
-                found = Some((name, dir, profile_type));
-                break;
+                matches.push((name, dir, profile_type));
             }
         }
-        found.ok_or_else(|| {
-            Error::Driver(format!(
+        if matches.is_empty() {
+            return Err(Error::Driver(format!(
                 "translator '{raw}' is not installed (expected a component under {} whose name or profile type matches)",
                 root.display()
-            ))
-        })?
+            )));
+        }
+        // Several components can claim the same translator type (for example a
+        // DLL-only build and a build with the UNIX-side `.so` libraries). Pick
+        // the one that actually carries the FEX UNIX libraries when possible.
+        let chosen = if token == "fexcore" {
+            matches
+                .iter()
+                .position(|(_, dir, _)| !fex_so_files(dir).is_empty())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        matching_dirs = matches.iter().map(|(_, dir, _)| dir.clone()).collect();
+        matches.remove(chosen)
     } else {
         let dir = root.join(raw);
         if !dir.is_dir() {
@@ -523,24 +559,18 @@ fn inject_translator(
             .as_deref()
             .is_some_and(|value| compact_alnum(value).contains("fex"));
     if is_fex {
-        let mut so_candidates = Vec::new();
-        for (path, relative) in recursive_files(&dir, 4) {
-            if !extension_is(&path, "so") {
-                continue;
+        let mut libs = fex_so_files(&dir);
+        if libs.is_empty() {
+            // The chosen component may be a DLL-only variant; borrow the UNIX
+            // libraries from another component that matched the same token.
+            let mut borrowed = Vec::new();
+            for other in &matching_dirs {
+                if other != &dir {
+                    borrowed.extend(fex_so_files(other));
+                }
             }
-            let file_name = path
-                .file_name()
-                .map(|value| value.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            let name_matches = file_name.contains("arm64fex")
-                || file_name.contains("wow64fex")
-                || file_name.contains("fex");
-            let path_has_unix = relative.contains("unix");
-            if name_matches || path_has_unix {
-                so_candidates.push(path);
-            }
+            libs = dedup_by_file_name(borrowed);
         }
-        let libs = dedup_by_file_name(so_candidates);
         if libs.is_empty() {
             log(&format!(
                 "warning: no FEXCore libraries (.so) found under {}",
@@ -731,6 +761,28 @@ mod tests {
         assert!(!dest.join("unrelated.txt").exists());
         assert_eq!(fs::read(dest.join("libfexcore.so")).unwrap(), b"fex-so".to_vec());
         assert!(report.injected.len() >= 5);
+    }
+
+    #[test]
+    fn fexcore_token_uses_unix_libraries_when_preferred_dir_is_missing_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, container) = fixture(tmp.path());
+        let first = translators_dir(&paths).join("a-fexcore-dllonly");
+        write(&first.join("profile.json"), br#"{"type":"FEXCore"}"#);
+        write(&first.join("system32/libwow64fex.dll"), b"dll-only");
+        let second = translators_dir(&paths).join("z-fexcore-unix");
+        write(&second.join("profile.json"), br#"{"type":"FEXCore"}"#);
+        write(&second.join("system32/libwow64fex.dll"), b"dll");
+        write(&second.join("aarch64-unix/libwow64fex.so"), b"so");
+
+        let env = BTreeMap::from([(ENV_TRANSLATOR.to_string(), "fexcore".to_string())]);
+        inject_container_components(&paths, &container, &env, &mut |_| {}).unwrap();
+
+        assert!(container.system32().join("libwow64fex.dll").is_file());
+        assert!(container
+            .path
+            .join(".tdeck-translator/libwow64fex.so")
+            .is_file());
     }
 
     #[test]

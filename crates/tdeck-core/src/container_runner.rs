@@ -215,6 +215,8 @@ fn build_container_plan_for(
         None => None,
     };
 
+    let _ = crate::system_deps::ensure_runtime_shims(paths);
+    let _ = crate::system_deps::ensure_runtime_shims(paths);
     let mut effective_env = container.default_env.clone();
     for (key, value) in &options.extra_env {
         effective_env.insert(key.clone(), value.clone());
@@ -286,6 +288,16 @@ fn build_container_plan_for(
     }
     // Per-launch overrides must not drop the driver/runtime library dirs.
     env::normalize_library_path(&mut child_env, &prefix);
+    env::add_library_path_if_exists(
+        &mut child_env,
+        &prefix,
+        &crate::system_deps::runtime_lib_dir(paths),
+    );
+    env::add_library_path_if_exists(
+        &mut child_env,
+        &prefix,
+        &container.path.join(".tdeck-translator"),
+    );
 
     Ok(LaunchPlan {
         program,
@@ -397,6 +409,14 @@ fn launch_container(
     launch::log_session_env(&plan, log);
 
     launch::initialize_prefix(&plan, log);
+    if let Ok(runtime) = runners::resolve(paths, &effective_runner_name(&container, options)) {
+        let linked = runners::ensure_syswow64_builtins(&runtime, &container.path);
+        if linked > 0 {
+            log(&format!(
+                "wow64: linked {linked} 32-bit Wine libraries into syswow64"
+            ));
+        }
+    }
     let result = launch::execute(&plan, log);
     let result = match result {
         Ok(status) if tool == Some(ContainerTool::FileManager) && !status.success() => {
@@ -605,6 +625,16 @@ fn build_ad_hoc_plan_for(
     }
     // Per-launch overrides must not drop the driver/runtime library dirs.
     env::normalize_library_path(&mut child_env, &prefix);
+    env::add_library_path_if_exists(
+        &mut child_env,
+        &prefix,
+        &crate::system_deps::runtime_lib_dir(paths),
+    );
+    env::add_library_path_if_exists(
+        &mut child_env,
+        &prefix,
+        &container.path.join(".tdeck-translator"),
+    );
 
     Ok(LaunchPlan {
         program,
@@ -722,6 +752,14 @@ pub fn run_ad_hoc_exe_with(
     launch::log_session_env(&plan, log);
 
     launch::initialize_prefix(&plan, log);
+    if let Ok(runtime) = runners::resolve(paths, &effective_runner_name(&container_info, options)) {
+        let linked = runners::ensure_syswow64_builtins(&runtime, &container_info.path);
+        if linked > 0 {
+            log(&format!(
+                "wow64: linked {linked} 32-bit Wine libraries into syswow64"
+            ));
+        }
+    }
     let result = launch::execute(&plan, log);
     launch::wait_for_wineserver(&plan, log);
     launch::shutdown_wineserver(&plan, log);

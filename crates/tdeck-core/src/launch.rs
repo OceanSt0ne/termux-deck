@@ -162,6 +162,11 @@ pub fn build_plan(spec: &LaunchSpec<'_>) -> Result<LaunchPlan> {
         spec.runtime.wrapper.as_deref(),
     );
     env::normalize_library_path(&mut child_env, spec.prefix);
+    env::add_library_path_if_exists(
+        &mut child_env,
+        spec.prefix,
+        &spec.container.path.join(".tdeck-translator"),
+    );
 
     Ok(LaunchPlan {
         program,
@@ -261,37 +266,49 @@ fn is_wrapper(program: &Path) -> bool {
         })
 }
 
+/// Whether a file name is a Wine launcher (`wine`, `wine64`, `hangover-wine`,
+/// `wine64-preloader`, ...) rather than a Windows executable.
+fn is_wine_launcher_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        return false;
+    }
+    lower == "wine" || lower == "wine64" || lower.contains("wine")
+}
+
 /// Whether a plan argument points at a Wine launcher.
 fn is_wine_binary(arg: &str) -> bool {
     Path::new(arg)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "wine" || name == "wine64")
+        .is_some_and(is_wine_launcher_name)
 }
 
 /// Build the full `wineboot -u` command for a plan.
 ///
-/// A Box64/FEX wrapper stays in front (`wrapper wine wineboot -u`); a direct
-/// Wine program yields `wine wineboot -u`. Any other launcher keeps its own
-/// arguments, which are its command rather than a game executable.
+/// Keeps the exact invocation chain that launches Wine (Box64/FEX wrapper,
+/// glibc loader flags, and the Wine launcher itself, including non-`wine`
+/// names such as `hangover-wine`) and appends `wineboot -u`. Game arguments
+/// after the Wine launcher are dropped.
 fn wineboot_arguments(plan: &LaunchPlan) -> Vec<String> {
     let mut parts = vec![plan.program.to_string_lossy().to_string()];
-    if is_wrapper(&plan.program) && plan.args.first().is_some_and(|arg| is_wine_binary(arg)) {
-        parts.push(plan.args[0].clone());
-    } else if is_elf_loader(&plan.program) {
-        // Keep the loader flags and the launcher chain up to Wine; game
-        // arguments after Wine belong to the game, not to `wineboot`.
-        if let Some(index) = plan.args.iter().position(|arg| is_wine_binary(arg)) {
-            parts.extend(plan.args[..=index].iter().cloned());
-        } else {
-            parts.extend(plan.args.iter().cloned());
-        }
-    } else if !is_wrapper(&plan.program) {
-        let program_name = plan.program.to_string_lossy();
-        if !is_wine_binary(program_name.as_ref()) {
-            parts.extend(plan.args.iter().cloned());
-        }
+    let program_is_wine = plan
+        .program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_wine_launcher_name);
+    if let Some(index) = plan.args.iter().position(|arg| is_wine_binary(arg)) {
+        // Loader/wrapper chain up to and including the Wine launcher.
+        parts.extend(plan.args[..=index].iter().cloned());
+    } else if is_elf_loader(&plan.program)
+        || (!program_is_wine && !is_wrapper(&plan.program))
+    {
+        // Loader/custom launcher with an unrecognised Wine name: keep its own
+        // arguments, which are its command rather than a game executable.
+        parts.extend(plan.args.iter().cloned());
     }
+    // Direct Wine launchers (wine, wine64, hangover-wine, ...) keep just the
+    // program in front; game arguments after the launcher are dropped.
     parts.push("wineboot".to_string());
     parts.push("-u".to_string());
     parts
@@ -315,7 +332,7 @@ fn wineboot_environment(plan: &LaunchPlan) -> BTreeMap<String, String> {
 }
 
 /// How long [`initialize_prefix`] waits for `wineboot -u` before continuing.
-pub const WINEBOOT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const WINEBOOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Initialize a fresh Wine prefix with `wineboot -u` before the real launch.
 ///
@@ -383,6 +400,26 @@ pub fn initialize_prefix_with_timeout(
                 "wineboot -u timed out after {}s; continuing",
                 timeout.as_secs()
             ));
+            // wineboot may leave services/explorer children holding the
+            // prefix's wineserver. Stop them so the real launch can connect.
+            if let Some(prefix) = plan.env.get("WINEPREFIX") {
+                let pids = crate::telemetry::prefix_process_ids(Path::new(prefix));
+                for pid in &pids {
+                    let _ = Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                if !pids.is_empty() {
+                    log(&format!(
+                        "stopped {} leftover Wine process(es) after wineboot timeout",
+                        pids.len()
+                    ));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -396,23 +433,26 @@ pub const WINESERVER_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wine process when polling the prefix.
 const WINESERVER_WAIT_MARKER: &str = "TERMUXDECK_WINESERVER_WAIT";
 
-/// Build the `wineserver -w` argument list for a plan.
-///
-/// Mirrors [`shutdown_wineserver`]: a Box64/FEX wrapper stays in front
-/// (`wrapper wineserver -w`); a direct wineserver yields `wineserver -w`.
-fn wineserver_wait_arguments(plan: &LaunchPlan) -> Vec<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(wrapper) = &plan.wineserver_wrapper {
-        parts.push(wrapper.to_string_lossy().to_string());
-    }
+/// Full command for a plan's `wineserver` with the given flag, including any
+/// Box64/FEX wrapper and Termux glibc loader chain.
+fn wineserver_command_arguments(plan: &LaunchPlan, flag: &str) -> Vec<String> {
     let wineserver = plan
         .wineserver
         .clone()
         .or_else(|| runners::which("wineserver"))
         .unwrap_or_else(|| PathBuf::from("wineserver"));
-    parts.push(wineserver.to_string_lossy().to_string());
-    parts.push("-w".to_string());
+    let mut parts = runners::wrapped_command(plan.wineserver_wrapper.as_deref(), &wineserver);
+    parts.push(flag.to_string());
     parts
+}
+
+/// Build the `wineserver -w` argument list for a plan.
+///
+/// Mirrors [`shutdown_wineserver`]: a Box64/FEX wrapper and the glibc loader
+/// stay in front (`wrapper loader wineserver -w`); a direct wineserver yields
+/// `wineserver -w`.
+fn wineserver_wait_arguments(plan: &LaunchPlan) -> Vec<String> {
+    wineserver_command_arguments(plan, "-w")
 }
 
 /// Wait for the prefix's Wine session to close before killing the wineserver.
@@ -521,17 +561,7 @@ pub(crate) fn log_session_env(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
 
 /// Kill the wineserver of this prefix after the game exits. Best effort.
 pub fn shutdown_wineserver(plan: &LaunchPlan, log: &mut dyn FnMut(&str)) {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(wrapper) = &plan.wineserver_wrapper {
-        parts.push(wrapper.to_string_lossy().to_string());
-    }
-    let wineserver = plan
-        .wineserver
-        .clone()
-        .or_else(|| runners::which("wineserver"))
-        .unwrap_or_else(|| PathBuf::from("wineserver"));
-    parts.push(wineserver.to_string_lossy().to_string());
-    parts.push("-k".to_string());
+    let mut parts = wineserver_command_arguments(plan, "-k");
 
     log(&format!("wineserver -k ({})", parts.join(" ")));
     let program = parts.remove(0);
@@ -645,7 +675,8 @@ pub fn launch_game_with_x11_backend(
     log(&format!("runner: {}", runtime.label));
 
     let executable = game.executable_path(&container.path);
-    if !executable.is_file() {
+    let prefix_bootstrapped = container.path.join("system.reg").is_file();
+    if prefix_bootstrapped && !executable.is_file() {
         return Err(Error::Launch(format!(
             "game executable not found: {}",
             executable.display()
@@ -681,14 +712,15 @@ pub fn launch_game_with_x11_backend(
             .map(|n| n.to_string_lossy().to_string())
     });
 
-    let plan = match build_plan(&LaunchSpec {
+    let host_prefix = prefix_dir();
+    let mut plan = match build_plan(&LaunchSpec {
         game: &game,
         container: &container,
         driver: &driver,
         dxvk: dxvk_profile.as_ref(),
         runtime: &runtime,
         session: session.mode,
-        prefix: &prefix_dir(),
+        prefix: &host_prefix,
         display: display.as_deref(),
         wayland_display: wayland_display.as_deref(),
     }) {
@@ -701,6 +733,17 @@ pub fn launch_game_with_x11_backend(
             return Err(err);
         }
     };
+    let _ = crate::system_deps::ensure_runtime_shims(paths);
+    env::add_library_path_if_exists(
+        &mut plan.env,
+        &host_prefix,
+        &crate::system_deps::runtime_lib_dir(paths),
+    );
+    env::add_library_path_if_exists(
+        &mut plan.env,
+        &host_prefix,
+        &container.path.join(".tdeck-translator"),
+    );
 
     log(&format!(
         "mode: {} ({})",
@@ -715,6 +758,27 @@ pub fn launch_game_with_x11_backend(
     log_session_env(&plan, log);
 
     initialize_prefix(&plan, log);
+    let linked = runners::ensure_syswow64_builtins(&runtime, &container.path);
+    if linked > 0 {
+        log(&format!(
+            "wow64: linked {linked} 32-bit Wine libraries into syswow64"
+        ));
+    }
+    if !executable.is_file() {
+        log(&format!(
+            "game executable not found after prefix initialization: {}",
+            executable.display()
+        ));
+        shutdown_wineserver(&plan, log);
+        if let Some(guard) = x11.take() {
+            log("stopping the X11 session");
+            guard.stop(log);
+        }
+        return Err(Error::Launch(format!(
+            "game executable not found: {}",
+            executable.display()
+        )));
+    }
     let result = execute(&plan, log);
     wait_for_wineserver(&plan, log);
     shutdown_wineserver(&plan, log);
@@ -1420,7 +1484,7 @@ mod tests {
 
     #[test]
     fn initialize_prefix_times_out_instead_of_hanging() {
-        assert_eq!(WINEBOOT_TIMEOUT.as_secs(), 60);
+        assert_eq!(WINEBOOT_TIMEOUT.as_secs(), 300);
         let shell = Path::new("/system/bin/sh");
         if !shell.is_file() {
             return;
@@ -1465,5 +1529,214 @@ mod tests {
             lines.iter().any(|line| line.contains("timed out")),
             "missing timeout log: {lines:?}"
         );
+    }
+
+    #[test]
+    fn wineboot_arguments_keep_wrapper_and_glibc_loader_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        // box64 -> ld-linux -> wine (non-glibc wrapper around glibc Wine).
+        plan.program = PathBuf::from("/runners/box64/bin/box64");
+        plan.args = vec![
+            "/prefix/glibc/lib/ld-linux-aarch64.so.1".into(),
+            "--inhibit-cache".into(),
+            "--library-path".into(),
+            "/runners/proton/lib".into(),
+            "/runners/proton/bin/wine".into(),
+            "C:/game.exe".into(),
+            "-flag".into(),
+        ];
+        assert_eq!(
+            wineboot_arguments(&plan),
+            vec![
+                "/runners/box64/bin/box64",
+                "/prefix/glibc/lib/ld-linux-aarch64.so.1",
+                "--inhibit-cache",
+                "--library-path",
+                "/runners/proton/lib",
+                "/runners/proton/bin/wine",
+                "wineboot",
+                "-u",
+            ]
+        );
+    }
+
+    #[test]
+    fn wineboot_arguments_accept_non_wine_launcher_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        plan.program = PathBuf::from("/prefix/opt/hangover-wine/bin/hangover-wine");
+        plan.args = vec!["C:/game.exe".into(), "-flag".into()];
+        assert_eq!(
+            wineboot_arguments(&plan),
+            vec![
+                "/prefix/opt/hangover-wine/bin/hangover-wine",
+                "wineboot",
+                "-u",
+            ]
+        );
+    }
+
+    #[test]
+    fn wineserver_commands_include_the_glibc_loader_for_glibc_binaries() {
+        let loader = prefix_dir().join("glibc/lib/ld-linux-aarch64.so.1");
+        if !loader.is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, container, driver, runtime) = fixture(tmp.path());
+        let mut plan = build_plan(&spec(
+            &game,
+            &container,
+            &driver,
+            &runtime,
+            SessionMode::Wayland,
+            Some(":0"),
+        ))
+        .unwrap();
+        let wineserver = tmp.path().join("runner/bin/wineserver");
+        std::fs::create_dir_all(wineserver.parent().unwrap()).unwrap();
+        let interp = b"/lib/ld-linux-aarch64.so.1";
+        let mut bytes = vec![0u8; 64 + 56];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&0xB7u16.to_le_bytes());
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let p = 64;
+        bytes[p..p + 4].copy_from_slice(&3u32.to_le_bytes());
+        bytes[p + 4..p + 8].copy_from_slice(&4u32.to_le_bytes());
+        let data_offset = 64 + 56;
+        bytes[p + 8..p + 16].copy_from_slice(&(data_offset as u64).to_le_bytes());
+        let filesz = (interp.len() + 1) as u64;
+        bytes[p + 32..p + 40].copy_from_slice(&filesz.to_le_bytes());
+        bytes[p + 40..p + 48].copy_from_slice(&filesz.to_le_bytes());
+        bytes[p + 48..p + 56].copy_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(interp);
+        bytes.push(0);
+        std::fs::write(&wineserver, bytes).unwrap();
+
+        plan.wineserver = Some(wineserver.clone());
+        plan.wineserver_wrapper = None;
+        let parts = wineserver_wait_arguments(&plan);
+        assert_eq!(parts[0], loader.to_string_lossy());
+        assert!(parts.iter().any(|arg| arg == "--inhibit-cache"));
+        assert!(parts.iter().any(|arg| arg == "--library-path"));
+        assert_eq!(parts[parts.len() - 2], wineserver.to_string_lossy());
+        assert_eq!(parts.last().map(String::as_str), Some("-w"));
+    }
+
+    #[test]
+    fn fresh_prefix_bootstraps_before_checking_system32_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let runner_dir = paths.runners_dir().join("wine-fake");
+        std::fs::create_dir_all(runner_dir.join("bin")).unwrap();
+        let wine = runner_dir.join("bin/wine");
+        std::fs::write(
+            &wine,
+            "#!/bin/sh\nif [ \"$1\" = \"wineboot\" ]; then\n  mkdir -p \"$WINEPREFIX/drive_c/windows/system32\"\n  : > \"$WINEPREFIX/system.reg\"\n  : > \"$WINEPREFIX/drive_c/windows/system32/cmd.exe\"\n  exit 0\nfi\necho \"fake wine $*\"\nexit 0\n",
+        )
+        .unwrap();
+        let wineserver = runner_dir.join("bin/wineserver");
+        std::fs::write(&wineserver, "#!/bin/sh\nexit 0\n").unwrap();
+        for file in [&wine, &wineserver] {
+            let mut permissions = std::fs::metadata(file).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(file, permissions).unwrap();
+        }
+
+        let container = create_container(&paths, "fresh", WineArch::Win64).unwrap();
+        assert!(!container.path.join("system.reg").exists());
+        let executable = container.path.join("drive_c/windows/system32/cmd.exe");
+        assert!(!executable.exists());
+
+        let mut game = GameConfig::sample("fresh-cmd");
+        game.executable = "C:/windows/system32/cmd.exe".into();
+        game.args = vec!["/c".into(), "ver".into()];
+        game.container = "fresh".into();
+        game.runner = "wine-fake".into();
+        crate::config::save_game(&paths.games_dir(), &game).unwrap();
+
+        let session = SessionInfo {
+            mode: SessionMode::X11,
+            runtime_dir: tmp.path().join("run"),
+            wayland_socket: None,
+            x11_socket: None,
+            display: Some(":0".into()),
+        };
+        let mut lines = Vec::new();
+        let status = launch_game_with_x11_backend(&paths, "fresh-cmd", &session, None, &mut |line| {
+            lines.push(line.to_string())
+        })
+        .unwrap();
+        assert!(status.success(), "status: {status}, log: {lines:?}");
+        assert!(container.path.join("system.reg").is_file());
+        assert!(executable.is_file());
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("initializing Wine prefix")));
+    }
+
+    #[test]
+    fn bootstrapped_prefix_rejects_a_missing_executable_before_x11() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let runner_dir = paths.runners_dir().join("wine-fake");
+        std::fs::create_dir_all(runner_dir.join("bin")).unwrap();
+        std::fs::write(runner_dir.join("bin/wine"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(runner_dir.join("bin/wineserver"), "#!/bin/sh\nexit 0\n").unwrap();
+        let container = create_container(&paths, "ready", WineArch::Win64).unwrap();
+        std::fs::write(container.path.join("system.reg"), b"registry").unwrap();
+
+        let mut game = GameConfig::sample("missing-exe");
+        game.executable = "C:/windows/system32/cmd.exe".into();
+        game.container = "ready".into();
+        game.runner = "wine-fake".into();
+        crate::config::save_game(&paths.games_dir(), &game).unwrap();
+
+        let session = SessionInfo {
+            mode: SessionMode::X11,
+            runtime_dir: tmp.path().join("run"),
+            wayland_socket: None,
+            x11_socket: None,
+            display: Some(":0".into()),
+        };
+        let mut lines = Vec::new();
+        let err = launch_game_with_x11_backend(&paths, "missing-exe", &session, None, &mut |line| {
+            lines.push(line.to_string())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("game executable not found"));
+        assert!(!lines
+            .iter()
+            .any(|line| line.contains("initializing Wine prefix")));
     }
 }

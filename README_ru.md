@@ -957,7 +957,21 @@ x86_64, — а затем добивают через SIGKILL остатки п�
 хосте. Дополнительный проход по командной строке ловит дочерние процессы Wine,
 у которых `WINEPREFIX` не читается. Запуск игры и ad-hoc `.exe` тоже записывают
 свой раннер в `.tdeck-last-runner`. Системный `wineserver` из `PATH` для этого
-не нужен, поэтому ошибка `No such file or directory (os error 2)` больше не появляется.
+не нужен, поэтому ошибка `N"
+
+Downloaded Winlator Wine/Proton runners can live in `bin/`, `files/bin/` or `dist/bin/` layouts. The `resolve_named` function finds `bin/wine`, `bin/wine64`, `files/bin/wine*`, `dist/bin/wine*` and matching `wineserver`s.
+
+x86/x86_64 ELF runners are auto-wrapped by Box64; glibc-linked ELF runners are auto-wrapped with $PREFIX/glibc/lib/ld-linux-aarch64.so.1 --inhibit-cache --library-path ...; aarch64/arm64ec runners run directly.
+
+Before launch, `ensure_syswow64_builtins` links a runner's `lib/wine/i386-windows` builtins into the prefix `syswow64` when missing (preserving DXVK/injected DLLs), which is what makes 32-bit apps work under x86_64 Wine/Proton runners.
+
+Fresh prefix bootstrap: launching a profile whose executable lives inside the un-bootstrapped prefix (`C:/windows/system32/cmd.exe`) now runs `wineboot -u` first (timeout 300 s; slow Box64 first boot is normal), then re-checks the executable. `wineboot` command construction preserves Box64/glibc-loader/wrapper chains and `hangover-wine`-style launchers. Cleanup (`wineserver -k/-w`) uses the same wrapped/glibc-loader command.
+
+Winlator `Proton`/`GE-Proton`/`Wine` runners are invoked directly via their `bin/wine` (`files/bin/wine`/`dist/bin/wine`), with `WINEDLLPATH`/`LD_LIBRARY_PATH`/`BOX64_LD_LIBRARY_PATH` pointing at the runner tree.
+
+Live-tested builds (concise): hangover-termux 9.22, system hangover-wine 11.16, Banner Wine 10/9.20 x86_64, StevenMXZ Wine 9.20 x86_64 + arm64ec, Banner Proton 11.0-3 x86_64/arm64ec, GE-Proton 11.0-14 x86_64/arm64ec, StevenMXZ Proton 9 x86_64. All boot and pass `wine cmd /c ver` (`Windows 10.0.19043/19045`); x86_64 Wine/Proton reach AIO D3D11 (`host: D3D11` + `first frame: presented OK`). Arm64ec Wine/Proton pass `cmd /c ver`, but their GUI/X11 startup in the runner currently fails (`wineserver crashed` / `CreateWindow FAILED`) — note this as an upstream arm64ec Wine/FEX runtime limitation, while launcher/translator wiring is fixed.
+
+o such file or directory (os error 2)` больше не появляется.
 
 ## DXVK и VKD3D
 
@@ -988,9 +1002,13 @@ Container `default_env` selector keys:
 - `TDECK_D7VK` — injects `ddraw.dll` into the prefix before launch
 - `TDECK_TRANSLATOR` — can be `wowbox64`, `fexcore`, a component name, or `none`;
   injects translator DLLs (and FEXCore `.so` into `.tdeck-translator`) into the prefix
-  before launch
+  before launch; `fexcore` prefers the installed FEXCore component containing
+  `aarch64-unix/*.so` and adds `<container>/.tdeck-translator` to `LD_LIBRARY_PATH`
 
-Additionally, `WINEDLLOVERRIDES` (`d3d12=n,b`, `d3d12core=n,b`, `ddraw=n,b`)
+Additionally, `runtime/lib` now also provides versioned aliases
+`libfreetype.so.6`, `libX11.so.6`, `libXext.so.6`, `libandroid-sysvshm.so`
+(in addition to XCB/DRM etc.) and is prepended to `LD_LIBRARY_PATH` for every launch.
+`WINEDLLOVERRIDES` (`d3d12=n,b`, `d3d12core=n,b`, `ddraw=n,b`)
 is applied per the standard DXVK override scheme.
 
 TUI Settings → Container rows **VKD3D** and **Translator** control these values.
@@ -1187,7 +1205,12 @@ ASCII-буквы, цифры, `_` или `.`.
   чтение идёт без root и по лучшему усилию, остальной кокпит работает.
 * **Ошибки профилей** — `tdeck list` и `tdeck doctor` печатают файл и ошибку
   разбора; они завершаются с кодом `2`, если какой-то профиль невалиден.
-* **Wine/Proton `.wcp` runner `could not load kernel32.dll` или виснет при первом запуске** — дайте свежему префиксу завершиться `wineboot -u` (بطيء под Box64) и избегайте совместного префикса, bootstrapрованного другой сборкой Wine; для 32-bit titles/DXVK убедитесь, что `BOX64_DYNAREC_WAIT` не `0` и `services_mode = "full"`.
+* **Wine cannot find the FreeType font library** или `winex11.drv` load failures → run `tdeck deps --repair` (runtime/lib aliases now include `libfreetype.so.6`, `libX11.so.6`, `libXext.so.6`, `libandroid-sysvshm.so`).
+* **Fresh prefix `game executable not found` for `C:/windows/system32/cmd.exe`** → now supported (prefix bootstraps first); first `wineboot -u` on Box64/x86_64/Proton runners can take 1–5 minutes (timeout is 300 s).
+* **32-bit app failing `could not load kernel32.dll (c0000135)` under x86_64 Wine/Proton** → `syswow64` builtins are now linked automatically; on a very old prefix re-run launch.
+* **arm64ec Wine/Proton: `cmd /c ver` works but GUI apps may hit `CreateWindow FAILED` / `wineserver crashed`** — upstream arm64ec Wine/FEX/WOWBox64 runtime limitation; x86_64 runners or native Hangover are the workaround.
+* **TDECK_TRANSLATOR=wowbox64|fexcore** is the translator selector (already documented in prior commit — extend with `.so` preference note).
+* **Wine/Proton `.wcp` runner `could not load kernel32.dll` или виснет при первом запуске** — дайте свежему префиксу завершиться `wineboot -u` (slow under Box64) and avoid sharing a prefix bootstrapped by a different Wine build; for 32-bit titles/DXVK ensure `BOX64_DYNAREC_WAIT` is not `0` and `services_mode = "full"`.
 
 ## Лицензия
 

@@ -230,49 +230,41 @@ pub struct WineRuntime {
     pub label: String,
 }
 
+/// Build the invocation prefix for `binary`, optionally wrapped by a CPU
+/// translator (Box64/FEXInterpreter), inserting Termux's glibc loader in front
+/// of whichever binary is glibc-linked.
+pub fn wrapped_command(wrapper: Option<&Path>, binary: &Path) -> Vec<String> {
+    let binary_string = binary.to_string_lossy().to_string();
+    if let Some(wrapper) = wrapper {
+        if let Some(mut parts) = glibc_prefix(wrapper) {
+            parts.push(binary_string);
+            return parts;
+        }
+        let mut parts = vec![wrapper.to_string_lossy().to_string()];
+        if let Some(prefix) = glibc_prefix(binary) {
+            parts.extend(prefix);
+        } else {
+            parts.push(binary_string);
+        }
+        return parts;
+    }
+    glibc_prefix(binary).unwrap_or_else(|| vec![binary_string])
+}
+
 impl WineRuntime {
     /// Command line prefix: `[wrapper] wine`, with Termux's glibc loader in
     /// front of whichever binary is glibc-linked.
     pub fn command_prefix(&self) -> Vec<String> {
-        let wine = self.wine.to_string_lossy().to_string();
-        if let Some(wrapper) = &self.wrapper {
-            if let Some(mut parts) = glibc_prefix(wrapper) {
-                parts.push(wine);
-                parts
-            } else {
-                let mut parts = vec![wrapper.to_string_lossy().to_string()];
-                if let Some(prefix) = glibc_prefix(&self.wine) {
-                    parts.extend(prefix);
-                } else {
-                    parts.push(wine);
-                }
-                parts
-            }
-        } else {
-            glibc_prefix(&self.wine).unwrap_or_else(|| vec![wine])
-        }
+        wrapped_command(self.wrapper.as_deref(), &self.wine)
     }
 
     /// Full `wineserver` command, wrapped when the binary needs Box64.
     pub fn wineserver_command(&self) -> Option<Vec<String>> {
         let wineserver = self.wineserver.as_ref()?;
-        let server = wineserver.to_string_lossy().to_string();
-        if let Some(wrapper) = &self.wineserver_wrapper {
-            if let Some(mut parts) = glibc_prefix(wrapper) {
-                parts.push(server);
-                Some(parts)
-            } else {
-                let mut parts = vec![wrapper.to_string_lossy().to_string()];
-                if let Some(prefix) = glibc_prefix(wineserver) {
-                    parts.extend(prefix);
-                } else {
-                    parts.push(server);
-                }
-                Some(parts)
-            }
-        } else {
-            Some(glibc_prefix(wineserver).unwrap_or_else(|| vec![server]))
-        }
+        Some(wrapped_command(
+            self.wineserver_wrapper.as_deref(),
+            wineserver,
+        ))
     }
 }
 
@@ -562,6 +554,8 @@ fn resolve_named(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
         dir.join("bin/wine64"),
         dir.join("files/bin/wine"),
         dir.join("files/bin/wine64"),
+        dir.join("dist/bin/wine"),
+        dir.join("dist/bin/wine64"),
         dir.join("wine"),
         dir.join("wine64"),
     ])
@@ -575,6 +569,7 @@ fn resolve_named(paths: &DeckPaths, name: &str) -> Result<WineRuntime> {
     let wineserver = first_file(&[
         dir.join("bin/wineserver"),
         dir.join("files/bin/wineserver"),
+        dir.join("dist/bin/wineserver"),
         dir.join("wineserver"),
     ]);
 
@@ -754,6 +749,73 @@ pub fn scan_all_runners(paths: &DeckPaths) -> Vec<(String, RunnerKind, Option<Pa
         .into_iter()
         .map(|info| (info.name, info.kind, info.wineserver))
         .collect()
+}
+
+/// Locate a runner's 32-bit Windows builtin DLL directory (`i386-windows`).
+pub fn i386_windows_builtin_dir(wine: &Path) -> Option<PathBuf> {
+    wine.ancestors().skip(1).find_map(|ancestor| {
+        [
+            ancestor.join("lib/wine/i386-windows"),
+            ancestor.join("files/lib/wine/i386-windows"),
+            ancestor.join("dist/lib/wine/i386-windows"),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_dir())
+    })
+}
+
+/// Ensure an x86_64 Wine prefix's `syswow64` has the runner's 32-bit builtin
+/// libraries linked in.
+///
+/// Box64/Android x86_64 Wine builds copy their 64-bit builtins into
+/// `system32` but not the 32-bit ones into `syswow64`, which makes 32-bit PE
+/// programs fail with `could not load kernel32.dll`. Existing files (for
+/// example DXVK symlinks) are preserved; a marker skips repeat work.
+pub fn ensure_syswow64_builtins(runtime: &WineRuntime, prefix: &Path) -> usize {
+    if runtime.arch != Some(BinaryArch::X86_64) {
+        return 0;
+    }
+    let Some(source_dir) = i386_windows_builtin_dir(&runtime.wine) else {
+        return 0;
+    };
+    let syswow64 = prefix.join("drive_c/windows/syswow64");
+    if !syswow64.is_dir() {
+        return 0;
+    }
+    let marker = prefix.join(".tdeck-wow64");
+    let marker_value = format!("{}\n", source_dir.display());
+    if fs::read_to_string(&marker).ok().as_deref() == Some(marker_value.as_str()) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&source_dir) else {
+        return 0;
+    };
+    let mut linked = 0;
+    for entry in entries.flatten() {
+        let source = entry.path();
+        if !source.is_file() {
+            continue;
+        }
+        if source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("a"))
+        {
+            continue;
+        }
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        let target = syswow64.join(name);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        if ensure_symlink(&source, &target).is_ok() {
+            linked += 1;
+        }
+    }
+    let _ = fs::write(&marker, marker_value);
+    linked
 }
 
 /// Build the `wineserver` environment from a prepared game environment.
@@ -1265,6 +1327,60 @@ mod tests {
 
         assert!(import_runner(&paths, "broken", &source, false).is_err());
         assert!(!paths.runners_dir().join("broken").exists());
+    }
+
+    #[test]
+    fn resolves_dist_proton_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let dir = paths.runners_dir().join("proton-dist");
+        fs::create_dir_all(dir.join("dist/bin")).unwrap();
+        fs::write(dir.join("dist/bin/wine"), b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("dist/bin/wineserver"), b"#!/bin/sh\n").unwrap();
+
+        let runtime = resolve(&paths, "proton-dist").unwrap();
+        assert_eq!(runtime.wine, dir.join("dist/bin/wine"));
+        assert_eq!(
+            runtime.wineserver.as_deref(),
+            Some(dir.join("dist/bin/wineserver").as_path())
+        );
+    }
+
+    #[test]
+    fn syswow64_builtins_are_linked_for_x86_64_runners_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = tmp.path().join("wine-x64");
+        let builtins = runner.join("lib/wine/i386-windows");
+        fs::create_dir_all(&builtins).unwrap();
+        fs::write(builtins.join("kernel32.dll"), b"pe32").unwrap();
+        fs::write(builtins.join("libkernel32.a"), b"archive").unwrap();
+        fs::create_dir_all(runner.join("bin")).unwrap();
+        fs::write(runner.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+
+        let prefix = tmp.path().join("prefix");
+        let syswow64 = prefix.join("drive_c/windows/syswow64");
+        fs::create_dir_all(&syswow64).unwrap();
+        fs::write(syswow64.join("d3d11.dll"), b"dxvk").unwrap();
+
+        let runtime = WineRuntime {
+            wine: runner.join("bin/wine"),
+            wineserver: None,
+            wrapper: None,
+            arch: Some(BinaryArch::X86_64),
+            wineserver_wrapper: None,
+            label: "x64".into(),
+        };
+        assert_eq!(ensure_syswow64_builtins(&runtime, &prefix), 1);
+        assert!(syswow64.join("kernel32.dll").symlink_metadata().is_ok());
+        assert_eq!(fs::read(syswow64.join("d3d11.dll")).unwrap(), b"dxvk");
+        assert!(syswow64.join("libkernel32.a").symlink_metadata().is_err());
+        assert_eq!(ensure_syswow64_builtins(&runtime, &prefix), 0);
+
+        let mut arm = runtime.clone();
+        arm.arch = Some(BinaryArch::Aarch64);
+        assert_eq!(ensure_syswow64_builtins(&arm, &prefix), 0);
+        assert!(i386_windows_builtin_dir(&runner.join("bin/wine")).is_some());
     }
 
     #[test]

@@ -277,6 +277,20 @@ pub fn normalize_library_path(env: &mut BTreeMap<String, String>, prefix: &Path)
     env.insert("LD_LIBRARY_PATH".into(), parts.join(":"));
 }
 
+/// Prepend `dir` to `LD_LIBRARY_PATH` when it exists, keeping `$PREFIX/lib`
+/// last and dropping empty/duplicate entries.
+pub fn add_library_path_if_exists(
+    env: &mut BTreeMap<String, String>,
+    prefix: &Path,
+    dir: &Path,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+    prepend_library_path(env, dir);
+    normalize_library_path(env, prefix);
+}
+
 /// Put `library` first in `LD_PRELOAD`, keeping inherited entries and removing
 /// empty or duplicate parts. `LD_PRELOAD` accepts `:` and whitespace separators.
 fn prepend_preload(existing: Option<&str>, library: &str) -> String {
@@ -361,6 +375,7 @@ pub fn runner_environment(wine: &Path) -> BTreeMap<String, String> {
             let wine_dir = base.join(libname).join("wine");
             unix_dirs.push(wine_dir.join("x86_64-unix"));
             unix_dirs.push(wine_dir.join("i386-unix"));
+            unix_dirs.push(wine_dir.join("aarch64-unix"));
         }
     }
     let unix_paths = existing_dirs(unix_dirs);
@@ -872,6 +887,28 @@ mod tests {
     }
 
     #[test]
+    fn runner_environment_includes_the_arm64ec_unix_libraries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proton-arm64ec");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("lib/wine/aarch64-unix")).unwrap();
+        std::fs::create_dir_all(root.join("lib/wine/aarch64-windows")).unwrap();
+        std::fs::write(root.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+
+        let env_map = runner_environment(&root.join("bin/wine"));
+        let unix = root
+            .join("lib/wine/aarch64-unix")
+            .to_string_lossy()
+            .to_string();
+        assert!(env_map["LD_LIBRARY_PATH"]
+            .split(':')
+            .any(|part| part == unix));
+        assert!(env_map["BOX64_LD_LIBRARY_PATH"]
+            .split(':')
+            .any(|part| part == unix));
+    }
+
+    #[test]
     fn runner_environment_finds_the_proton_files_libraries() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("proton");
@@ -1052,6 +1089,32 @@ mod tests {
             assert!(parts.iter().all(|part| !part.is_empty()));
             assert_eq!(parts.last().copied(), Some("/prefix/lib"));
         }
+    }
+
+    #[test]
+    fn add_library_path_if_exists_skips_missing_dirs_and_keeps_prefix_lib_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("runtime/lib");
+        let prefix = Path::new("/prefix");
+        let mut env = BTreeMap::from([(
+            "LD_LIBRARY_PATH".to_string(),
+            "/driver/lib:/prefix/lib".to_string(),
+        )]);
+
+        add_library_path_if_exists(&mut env, prefix, &dir);
+        assert_eq!(env["LD_LIBRARY_PATH"], "/driver/lib:/prefix/lib");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        add_library_path_if_exists(&mut env, prefix, &dir);
+        assert_eq!(
+            env["LD_LIBRARY_PATH"],
+            format!("{}:/driver/lib:/prefix/lib", dir.display())
+        );
+        add_library_path_if_exists(&mut env, prefix, &dir);
+        assert_eq!(
+            env["LD_LIBRARY_PATH"],
+            format!("{}:/driver/lib:/prefix/lib", dir.display())
+        );
     }
 
     #[test]
