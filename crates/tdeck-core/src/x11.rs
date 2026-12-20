@@ -20,12 +20,15 @@ use crate::error::{Error, Result};
 use crate::paths::prefix_dir;
 use crate::runners::which;
 use crate::session::{
-    parse_display_number, socket_is_alive, termux_x11_alive, wait_for_socket, x11_socket_path,
-    SessionInfo,
+    parse_display_number, socket_is_alive, x11_socket_path, SessionInfo,
 };
 
 /// How long to wait for a freshly spawned X11 server socket.
 pub const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long to wait for an already-running termux-x11 process to publish its
+/// socket before treating it as stale.
+const EXISTING_SERVER_WAIT: Duration = Duration::from_secs(3);
 
 /// Upper bound for an Android `am start` / `cmd package` call.
 const ANDROID_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -233,25 +236,70 @@ impl X11Session {
         log: &mut dyn FnMut(&str),
     ) -> Result<Self> {
         let selected = selected_backend(backend);
-        if termux_x11_alive(runtime_dir, display) {
-            let command = selected.command().unwrap_or("termux-x11");
-            log(&format!("{command} {display} already running"));
-            // Make sure the canvas is in front even when we adopted it.
-            focus_android_activity_for(selected, log);
-            return Ok(Self {
-                child: None,
-                display: display.to_string(),
-                label: command,
-            });
-        }
-
+        let command = selected.command().unwrap_or("termux-x11");
         let socket = x11_socket_path(runtime_dir, display)
             .ok_or_else(|| Error::Launch(format!("invalid X11 display '{display}'")))?;
-        // A killed server can leave its socket file behind. Remove it so the
-        // fresh client is not blocked by a path nobody is listening on.
-        if remove_stale_socket(&socket) {
-            log(&format!("removing stale X11 socket {}", socket.display()));
+        let prefix_tmp = prefix_dir().join("tmp");
+        let roots = x11_roots(runtime_dir, &prefix_tmp);
+
+        match display_availability(
+            x11_display_alive(runtime_dir, display),
+            termux_x11_process_for_display(display),
+        ) {
+            DisplayAvailability::Live => {
+                log(&format!("{command} {display} already running"));
+                // Make sure the canvas is in front even when we adopted it.
+                focus_android_activity_for(selected, log);
+                return Ok(Self {
+                    child: None,
+                    display: display.to_string(),
+                    label: command,
+                });
+            }
+            DisplayAvailability::Starting => {
+                // A termux-x11 process for this display exists but its socket
+                // has not appeared yet. Give it a short grace period instead
+                // of spawning a duplicate that exits with status 1.
+                if wait_for_x11_display_for_roots(&roots, display, EXISTING_SERVER_WAIT)
+                    .is_some()
+                {
+                    log(&format!("{command} {display} already running"));
+                    focus_android_activity_for(selected, log);
+                    return Ok(Self {
+                        child: None,
+                        display: display.to_string(),
+                        label: command,
+                    });
+                }
+                let pids = termux_x11_process_ids(display);
+                if !pids.is_empty() {
+                    log(&format!(
+                        "{command} process for {display} has no live socket; stopping stale process"
+                    ));
+                    let stopped = kill_stale_x11_processes(&pids);
+                    if stopped > 0 {
+                        log(&format!(
+                            "stopped {stopped} stale termux-x11 process(es) for {display}"
+                        ));
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if termux_x11_process_for_display(display) {
+                        return Err(Error::Launch(format!(
+                            "{command} process for {display} has no live socket and could not be \
+                             stopped; stop it manually (pkill -9 -f termux-x11) and retry"
+                        )));
+                    }
+                }
+            }
+            DisplayAvailability::Absent => {}
         }
+
+        // A killed server can leave its socket and lock files behind. Remove
+        // every stale candidate so the fresh client is not blocked by a path
+        // nobody is listening on. Live sockets are never touched.
+        let _ = std::fs::create_dir_all(&prefix_tmp);
+        remove_stale_x11_artifacts_for_roots(&roots, display, log);
+
         let (resolved, binary) = resolve_binary(backend)?;
         let command = resolved.command().unwrap_or("termux-x11");
         // The activity must be in front before the server draws its first
@@ -269,9 +317,7 @@ impl X11Session {
         // termux-x11 needs the Termux prefix and runtime dir; inherit the host
         // environment here (the clean environment is only for Wine), but force
         // the temp variables so server and Wine share `$PREFIX/tmp`.
-        let tmp_dir = prefix_dir().join("tmp");
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        for (key, value) in x11_temp_env(&tmp_dir) {
+        for (key, value) in x11_temp_env(&prefix_tmp) {
             child_command.env(key, value);
         }
         let mut child = child_command.spawn().map_err(|e| {
@@ -287,24 +333,30 @@ impl X11Session {
             }
         })?;
 
-        // A wrapper exiting early is not proof of failure: keep waiting for
-        // the socket until the timeout, then report the child's status.
-        if !wait_for_socket(&socket, START_TIMEOUT) {
-            let status = child.try_wait().ok().flatten();
-            let _ = child.kill();
-            let _ = child.wait();
-            let hint = match status {
-                Some(status) => format!(", process exited with {status}"),
-                None => String::new(),
-            };
-            return Err(Error::Launch(format!(
-                "{command} did not create {} within {}s{hint}",
-                socket.display(),
-                START_TIMEOUT.as_secs()
-            )));
-        }
+        // A wrapper exiting early is not proof of failure: keep waiting across
+        // every socket candidate until the timeout, then report the status.
+        let live_socket = match wait_for_x11_display_for_roots(&roots, display, START_TIMEOUT) {
+            Some(socket) => socket,
+            None => {
+                let status = child.try_wait().ok().flatten();
+                let _ = child.kill();
+                let _ = child.wait();
+                let hint = match status {
+                    Some(status) => format!(", process exited with {status}"),
+                    None => String::new(),
+                };
+                return Err(Error::Launch(format!(
+                    "{command} did not create {} within {}s{hint}",
+                    socket.display(),
+                    START_TIMEOUT.as_secs()
+                )));
+            }
+        };
 
-        log(&format!("{command} socket ready: {}", socket.display()));
+        log(&format!(
+            "{command} socket ready: {}",
+            live_socket.display()
+        ));
 
         Ok(Self {
             child: Some(child),
@@ -399,7 +451,21 @@ impl X11Session {
     }
 
     fn terminate(&mut self, log: &mut dyn FnMut(&str)) {
+        self.terminate_in(Path::new("/proc"), log);
+    }
+
+    fn terminate_in(&mut self, proc_root: &Path, log: &mut dyn FnMut(&str)) {
         if let Some(mut child) = self.child.take() {
+            // Another overlapping launch (or any other client) may still use
+            // this display. Never tear the server down underneath it: drop
+            // the handle without killing and leave the child detached.
+            if !should_stop_owned_server(&self.display, proc_root, std::process::id()) {
+                log(&format!(
+                    "keeping {} on {} alive: other clients are still using it",
+                    self.label, self.display
+                ));
+                return;
+            }
             log(&format!("stopping {} on {}", self.label, self.display));
             let _ = child.kill();
             let _ = child.wait();
@@ -409,9 +475,8 @@ impl X11Session {
 
 impl Drop for X11Session {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if self.child.is_some() {
+            self.terminate_in(Path::new("/proc"), &mut |_| {});
         }
     }
 }
@@ -484,23 +549,125 @@ fn start_xwayland(runtime_dir: &Path, log: &mut dyn FnMut(&str)) -> Result<X11Se
     )))
 }
 
-/// Is any conventional X11 socket for `display` alive?
-fn x11_display_alive(runtime_dir: &Path, display: &str) -> bool {
-    x11_socket_candidates(runtime_dir, display)
+/// Availability of an X11 display before deciding whether to spawn a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayAvailability {
+    Live,
+    Starting,
+    Absent,
+}
+
+fn display_availability(any_live_socket: bool, termux_process: bool) -> DisplayAvailability {
+    if any_live_socket {
+        DisplayAvailability::Live
+    } else if termux_process {
+        DisplayAvailability::Starting
+    } else {
+        DisplayAvailability::Absent
+    }
+}
+
+/// Every root that can hold `.X11-unix/XN` and `.XN-lock` files.
+fn x11_roots(runtime_dir: &Path, prefix_tmp: &Path) -> Vec<PathBuf> {
+    vec![
+        runtime_dir.to_path_buf(),
+        prefix_tmp.to_path_buf(),
+        PathBuf::from("/tmp"),
+    ]
+}
+
+fn x11_socket_candidates_for_roots(roots: &[PathBuf], display: &str) -> Vec<PathBuf> {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return Vec::new();
+    };
+    let name = format!("X{number}");
+    roots
+        .iter()
+        .map(|root| root.join(".X11-unix").join(&name))
+        .collect()
+}
+
+fn x11_lock_candidates_for_roots(roots: &[PathBuf], display: &str) -> Vec<PathBuf> {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return Vec::new();
+    };
+    let name = format!(".X{number}-lock");
+    roots.iter().map(|root| root.join(&name)).collect()
+}
+
+/// Is any conventional X11 socket for `display` alive under `roots`?
+fn x11_display_alive_for_roots(roots: &[PathBuf], display: &str) -> bool {
+    x11_socket_candidates_for_roots(roots, display)
         .iter()
         .any(|socket| socket_is_alive(socket))
 }
 
-/// Poll the conventional X11 socket locations with the shared 200ms cadence.
-fn wait_for_x11_display(runtime_dir: &Path, display: &str, timeout: Duration) -> bool {
+fn live_x11_socket_for_roots(roots: &[PathBuf], display: &str) -> Option<PathBuf> {
+    x11_socket_candidates_for_roots(roots, display)
+        .into_iter()
+        .find(|socket| socket_is_alive(socket))
+}
+
+/// Is any conventional X11 socket for `display` alive?
+fn x11_display_alive(runtime_dir: &Path, display: &str) -> bool {
+    let prefix_tmp = prefix_dir().join("tmp");
+    x11_display_alive_for_roots(&x11_roots(runtime_dir, &prefix_tmp), display)
+}
+
+/// Poll every socket candidate for `display` until one accepts connections.
+fn wait_for_x11_display_for_roots(
+    roots: &[PathBuf],
+    display: &str,
+    timeout: Duration,
+) -> Option<PathBuf> {
     let start = Instant::now();
-    while start.elapsed() < timeout {
-        if x11_display_alive(runtime_dir, display) {
-            return true;
+    loop {
+        if let Some(socket) = live_x11_socket_for_roots(roots, display) {
+            return Some(socket);
+        }
+        if start.elapsed() >= timeout {
+            return None;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    x11_display_alive(runtime_dir, display)
+}
+
+/// Poll the conventional X11 socket locations with the shared 200ms cadence.
+fn wait_for_x11_display(runtime_dir: &Path, display: &str, timeout: Duration) -> bool {
+    let prefix_tmp = prefix_dir().join("tmp");
+    wait_for_x11_display_for_roots(&x11_roots(runtime_dir, &prefix_tmp), display, timeout)
+        .is_some()
+}
+
+/// Remove every stale X11 socket and lock artifact for `display` under `roots`.
+///
+/// Nothing is removed while any socket candidate is alive, so an adopted
+/// server is never disturbed. Returns `true` when at least one stale file was
+/// removed. Each removal is logged as `removing stale X11 socket <path>` or
+/// `removing stale X11 lock <path>`.
+pub(crate) fn remove_stale_x11_artifacts_for_roots(
+    roots: &[PathBuf],
+    display: &str,
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let sockets = x11_socket_candidates_for_roots(roots, display);
+    if sockets.iter().any(|socket| socket_is_alive(socket)) {
+        return false;
+    }
+    let mut removed = false;
+    for socket in &sockets {
+        if remove_stale_socket(socket) {
+            log(&format!("removing stale X11 socket {}", socket.display()));
+            removed = true;
+        }
+    }
+    for lock in x11_lock_candidates_for_roots(roots, display) {
+        if lock.symlink_metadata().is_ok() && std::fs::remove_file(&lock).is_ok() {
+            log(&format!("removing stale X11 lock {}", lock.display()));
+            removed = true;
+        }
+    }
+    removed
 }
 
 /// Remove a socket file that exists but has no listener behind it.
@@ -598,6 +765,250 @@ pub fn display_is_xwayland_in(proc_root: &Path, display: &str) -> bool {
 /// Is `display` served by rootless Xwayland on this host?
 pub fn display_is_xwayland(display: &str) -> bool {
     display_is_xwayland_in(Path::new("/proc"), display)
+}
+
+fn is_termux_x11_executable(arg: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(arg);
+    let trimmed = text.trim();
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "termux-x11" || name == "termux-x11-extra")
+}
+
+/// Does a NUL-separated `/proc/<pid>/cmdline` describe `termux-x11` or
+/// `termux-x11-extra` serving `display`?
+pub fn cmdline_is_termux_x11(cmdline: &[u8], display: &str) -> bool {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let Some(executable) = args.iter().position(|arg| is_termux_x11_executable(arg)) else {
+        return false;
+    };
+    let wanted = format!(":{number}");
+    let screen = format!("{wanted}.");
+    args.iter()
+        .enumerate()
+        .filter(|(index, _)| *index != executable)
+        .any(|(_, arg)| {
+            let value = String::from_utf8_lossy(arg);
+            let value = value.trim();
+            value == wanted || value.starts_with(&screen)
+        })
+}
+
+/// PIDs under `proc_root` whose command line is termux-x11 on `display`.
+pub(crate) fn termux_x11_process_ids_in(proc_root: &Path, display: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline_is_termux_x11(&cmdline, display) {
+            ids.push(pid);
+        }
+    }
+    ids
+}
+
+/// Is a termux-x11 / termux-x11-extra process on `display` visible under
+/// `proc_root`?
+pub(crate) fn termux_x11_process_for_display_in(proc_root: &Path, display: &str) -> bool {
+    !termux_x11_process_ids_in(proc_root, display).is_empty()
+}
+
+/// Is a termux-x11 / termux-x11-extra process on `display` running?
+pub(crate) fn termux_x11_process_for_display(display: &str) -> bool {
+    termux_x11_process_for_display_in(Path::new("/proc"), display)
+}
+
+fn termux_x11_process_ids(display: &str) -> Vec<u32> {
+    termux_x11_process_ids_in(Path::new("/proc"), display)
+}
+
+fn kill_stale_x11_processes(pids: &[u32]) -> usize {
+    let mut stopped = 0;
+    for pid in pids {
+        let ok = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if ok {
+            stopped += 1;
+        }
+    }
+    stopped
+}
+
+/// Does a NUL-separated `/proc/<pid>/environ` set `DISPLAY` to `display`?
+///
+/// Matches exact `:N` and screen-suffixed `:N.S` values; unrelated variables
+/// such as `FOO_DISPLAY` are ignored.
+pub fn environ_uses_display(environ: &[u8], display: &str) -> bool {
+    let Some(number) = parse_display_number(display.trim()) else {
+        return false;
+    };
+    let wanted = format!(":{number}");
+    let screen = format!("{wanted}.");
+    environ.split(|byte| *byte == 0).any(|entry| {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            return false;
+        };
+        let Some(value) = entry.strip_prefix("DISPLAY=") else {
+            return false;
+        };
+        let value = value.trim();
+        value == wanted || value.starts_with(&screen)
+    })
+}
+
+/// Is `/proc/<pid>` a zombie (or dead) process?
+fn process_is_zombie(proc_pid_dir: &Path) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(proc_pid_dir.join("stat")) {
+        if let Some((_, rest)) = stat.rsplit_once(')') {
+            if let Some(state) = rest.trim_start().chars().next() {
+                return state == 'Z' || state == 'X';
+            }
+        }
+    }
+    if let Ok(status) = std::fs::read_to_string(proc_pid_dir.join("status")) {
+        for line in status.lines() {
+            if let Some(value) = line.strip_prefix("State:") {
+                return value
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|state| state == 'Z' || state == 'X');
+            }
+        }
+    }
+    false
+}
+
+/// Does a NUL-separated `/proc/<pid>/cmdline` describe TermuxDeck's
+/// launcher/CLI or TUI (`tdeck` / `tdeck-tui`)?
+pub fn cmdline_is_tdeck(cmdline: &[u8]) -> bool {
+    let Some(first) = cmdline.split(|byte| *byte == 0).find(|arg| !arg.is_empty()) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(first);
+    Path::new(text.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "tdeck" || name == "tdeck-tui")
+}
+
+/// Is another live TermuxDeck process (`tdeck` / `tdeck-tui`) running under
+/// `proc_root`, excluding `exclude_pid` and zombies?
+pub(crate) fn other_tdeck_processes_in(proc_root: &Path, exclude_pid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        let dir = entry.path();
+        if process_is_zombie(&dir) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(dir.join("cmdline")) else {
+            continue;
+        };
+        if cmdline_is_tdeck(&cmdline) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Is `display` still in use by any live process under `proc_root` other than
+/// `exclude_pid`?
+///
+/// Counts processes with `DISPLAY=<display>` in their environment and any
+/// other live `tdeck` / `tdeck-tui` process (an overlapping launch waiting to
+/// take over the desktop may not have exported `DISPLAY` yet). Unreadable
+/// environments (other users, races) are ignored, and zombies are skipped.
+pub(crate) fn display_in_use_by_other_processes_in(
+    proc_root: &Path,
+    display: &str,
+    exclude_pid: u32,
+) -> bool {
+    if parse_display_number(display.trim()).is_none() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        let dir = entry.path();
+        if process_is_zombie(&dir) {
+            continue;
+        }
+        let Ok(environ) = std::fs::read(dir.join("environ")) else {
+            continue;
+        };
+        if environ_uses_display(&environ, display) {
+            return true;
+        }
+    }
+    other_tdeck_processes_in(proc_root, exclude_pid)
+}
+
+/// [`display_in_use_by_other_processes_in`] using the live `/proc` and the
+/// current process as the excluded pid.
+pub fn display_in_use_by_other_processes(display: &str) -> bool {
+    display_in_use_by_other_processes_in(Path::new("/proc"), display, std::process::id())
+}
+
+/// Should an owned server for `display` be stopped? False while another live
+/// process still uses the display.
+pub(crate) fn should_stop_owned_server(display: &str, proc_root: &Path, pid: u32) -> bool {
+    !display_in_use_by_other_processes_in(proc_root, display, pid)
 }
 
 /// Probe whether `display` reports the DRI3 extension.
@@ -735,15 +1146,8 @@ pub fn should_fallback_to_termux_x11(
 
 /// Conventional X11 socket paths for `display`.
 fn x11_socket_candidates(runtime_dir: &Path, display: &str) -> Vec<PathBuf> {
-    let Some(number) = parse_display_number(display.trim()) else {
-        return Vec::new();
-    };
-    let name = format!("X{number}");
-    vec![
-        runtime_dir.join(".X11-unix").join(&name),
-        prefix_dir().join("tmp/.X11-unix").join(&name),
-        PathBuf::from("/tmp/.X11-unix").join(&name),
-    ]
+    let prefix_tmp = prefix_dir().join("tmp");
+    x11_socket_candidates_for_roots(&x11_roots(runtime_dir, &prefix_tmp), display)
 }
 
 /// Is a socket file present (live or stale) for `display`?
@@ -1198,6 +1602,295 @@ number of extensions:    2
         assert!(display_is_xwayland_in(&proc_root, ":0"));
         assert!(!display_is_xwayland_in(&proc_root, ":1"));
         assert!(!display_is_xwayland_in(&proc_root, ":2"));
+    }
+
+    #[test]
+    fn cmdline_termux_x11_matches_display_and_ignores_others() {
+        let extra = b"/data/data/com.termux/files/usr/bin/termux-x11-extra\0:0\0-ac\0";
+        assert!(cmdline_is_termux_x11(extra, ":0"));
+        assert!(cmdline_is_termux_x11(extra, ":0.0"));
+        assert!(!cmdline_is_termux_x11(extra, ":1"));
+        let plain = b"/usr/bin/termux-x11\0:3\0-ac\0";
+        assert!(cmdline_is_termux_x11(plain, ":3"));
+        assert!(!cmdline_is_termux_x11(plain, ":0"));
+        assert!(!cmdline_is_termux_x11(b"/usr/bin/wine\0:0\0", ":0"));
+        assert!(!cmdline_is_termux_x11(
+            b"/usr/bin/termux-x11\0-listener\0",
+            ":0"
+        ));
+    }
+
+    #[test]
+    fn fake_proc_tree_reports_termux_x11_for_its_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let pid_dir = proc_root.join("2210");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("cmdline"),
+            b"/usr/bin/termux-x11-extra\0:0\0-ac\0",
+        )
+        .unwrap();
+        let other = proc_root.join("99");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("cmdline"), b"/usr/bin/termux-x11\0:1\0-ac\0").unwrap();
+        let wine = proc_root.join("100");
+        std::fs::create_dir_all(&wine).unwrap();
+        std::fs::write(wine.join("cmdline"), b"/usr/bin/wine\0:0\0").unwrap();
+
+        assert!(termux_x11_process_for_display_in(&proc_root, ":0"));
+        assert!(termux_x11_process_for_display_in(&proc_root, ":1"));
+        assert!(!termux_x11_process_for_display_in(&proc_root, ":2"));
+        assert_eq!(termux_x11_process_ids_in(&proc_root, ":0"), vec![2210]);
+    }
+
+    #[test]
+    fn display_alive_sees_live_socket_behind_stale_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("run");
+        let prefix_tmp = tmp.path().join("prefix-tmp");
+        let roots = vec![runtime.clone(), prefix_tmp.clone()];
+
+        let runtime_socket = runtime.join(".X11-unix/X0");
+        std::fs::create_dir_all(runtime_socket.parent().unwrap()).unwrap();
+        let stale = UnixListener::bind(&runtime_socket).unwrap();
+        drop(stale);
+        let live_socket = prefix_tmp.join(".X11-unix/X0");
+        std::fs::create_dir_all(live_socket.parent().unwrap()).unwrap();
+        let _live = UnixListener::bind(&live_socket).unwrap();
+
+        assert!(x11_display_alive_for_roots(&roots, ":0"));
+        assert_eq!(
+            live_x11_socket_for_roots(&roots, ":0"),
+            Some(live_socket.clone())
+        );
+
+        // A live display keeps every socket and lock untouched.
+        let runtime_lock = runtime.join(".X0-lock");
+        let prefix_lock = prefix_tmp.join(".X0-lock");
+        std::fs::write(&runtime_lock, b"1234").unwrap();
+        std::fs::write(&prefix_lock, b"1234").unwrap();
+        let mut logs = Vec::new();
+        assert!(!remove_stale_x11_artifacts_for_roots(
+            &roots,
+            ":0",
+            &mut |line| logs.push(line.to_string())
+        ));
+        assert!(runtime_socket.exists());
+        assert!(live_socket.exists());
+        assert!(runtime_lock.exists());
+        assert!(prefix_lock.exists());
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn stale_sockets_and_locks_are_removed_when_display_is_dead() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("run");
+        let prefix_tmp = tmp.path().join("prefix-tmp");
+        let roots = vec![runtime.clone(), prefix_tmp.clone()];
+
+        let runtime_socket = runtime.join(".X11-unix/X2");
+        let prefix_socket = prefix_tmp.join(".X11-unix/X2");
+        for socket in [&runtime_socket, &prefix_socket] {
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let listener = UnixListener::bind(socket).unwrap();
+            drop(listener);
+        }
+        let runtime_lock = runtime.join(".X2-lock");
+        let prefix_lock = prefix_tmp.join(".X2-lock");
+        std::fs::write(&runtime_lock, b"4321").unwrap();
+        std::fs::write(&prefix_lock, b"4321").unwrap();
+
+        assert!(!x11_display_alive_for_roots(&roots, ":2"));
+        let mut logs = Vec::new();
+        assert!(remove_stale_x11_artifacts_for_roots(
+            &roots,
+            ":2",
+            &mut |line| logs.push(line.to_string())
+        ));
+        assert!(!runtime_socket.exists());
+        assert!(!prefix_socket.exists());
+        assert!(!runtime_lock.exists());
+        assert!(!prefix_lock.exists());
+        assert!(logs
+            .iter()
+            .any(|line| line.starts_with("removing stale X11 socket")));
+        assert!(logs
+            .iter()
+            .any(|line| line.starts_with("removing stale X11 lock")));
+    }
+
+    #[test]
+    fn display_availability_prefers_live_socket_over_spawn() {
+        assert_eq!(display_availability(true, false), DisplayAvailability::Live);
+        assert_eq!(display_availability(true, true), DisplayAvailability::Live);
+        assert_eq!(
+            display_availability(false, true),
+            DisplayAvailability::Starting
+        );
+        assert_eq!(
+            display_availability(false, false),
+            DisplayAvailability::Absent
+        );
+    }
+
+    #[test]
+    fn environ_display_matching_handles_exact_and_screen_values() {
+        assert!(environ_uses_display(b"PATH=/bin\0DISPLAY=:0\0", ":0"));
+        assert!(environ_uses_display(b"DISPLAY=:0.0\0", ":0"));
+        assert!(environ_uses_display(b"DISPLAY=:0.0\0", ":0.0"));
+        assert!(!environ_uses_display(b"DISPLAY=:1\0", ":0"));
+        assert!(!environ_uses_display(b"DISPLAY=:10\0", ":0"));
+        assert!(!environ_uses_display(b"FOO_DISPLAY=:0\0", ":0"));
+        assert!(!environ_uses_display(b"PATH=/bin\0", ":0"));
+        assert!(!environ_uses_display(b"DISPLAY=\xff\xfe\0", ":0"));
+    }
+
+    #[test]
+    fn fake_proc_environ_detects_display_use_and_skips_zombies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+
+        let make = |pid: &str, environ: Option<&[u8]>, stat: Option<&str>| {
+            let dir = proc_root.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(environ) = environ {
+                std::fs::write(dir.join("environ"), environ).unwrap();
+            }
+            if let Some(stat) = stat {
+                std::fs::write(dir.join("stat"), stat).unwrap();
+            }
+        };
+
+        // Excluded pid alone does not count.
+        make("100", Some(b"DISPLAY=:0\0"), Some("100 (tdeck) S 1"));
+        assert!(!display_in_use_by_other_processes_in(&proc_root, ":0", 100));
+        assert!(should_stop_owned_server(":0", &proc_root, 100));
+
+        // A screen-qualified display on another pid counts.
+        make("200", Some(b"DISPLAY=:0.0\0"), Some("200 (explorer.exe) S 1"));
+        assert!(display_in_use_by_other_processes_in(&proc_root, ":0", 100));
+        assert!(!should_stop_owned_server(":0", &proc_root, 100));
+
+        // Wrong display and unreadable environ are ignored.
+        make("300", Some(b"DISPLAY=:1\0"), Some("300 (wine) S 1"));
+        make("400", None, Some("400 (wine) S 1"));
+        assert!(!display_in_use_by_other_processes_in(&proc_root, ":5", 100));
+
+        // Zombies hold stale environ values but do not count.
+        let zombie_root = tmp.path().join("zombie-proc");
+        let zombie = zombie_root.join("500");
+        std::fs::create_dir_all(&zombie).unwrap();
+        std::fs::write(zombie.join("environ"), b"DISPLAY=:0\0").unwrap();
+        std::fs::write(zombie.join("stat"), b"500 (explorer.exe) Z 1 1").unwrap();
+        assert!(!display_in_use_by_other_processes_in(
+            &zombie_root,
+            ":0",
+            100
+        ));
+        assert!(should_stop_owned_server(":0", &zombie_root, 100));
+    }
+
+    #[test]
+    fn cmdline_is_tdeck_recognizes_launcher_and_tui() {
+        assert!(cmdline_is_tdeck(b"/data/bin/tdeck\0--gui-worker\0"));
+        assert!(cmdline_is_tdeck(b"/usr/bin/tdeck-tui\0"));
+        assert!(!cmdline_is_tdeck(b"/usr/bin/tdeck_core-abc\0"));
+        assert!(!cmdline_is_tdeck(b"/usr/bin/cargo\0tdeck\0"));
+        assert!(!cmdline_is_tdeck(b""));
+    }
+
+    #[test]
+    fn fake_proc_tdeck_process_keeps_display_alive_without_display_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let make = |root: &Path, pid: &str, cmdline: Option<&[u8]>, stat: Option<&str>| {
+            let dir = root.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(cmdline) = cmdline {
+                std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+            }
+            if let Some(stat) = stat {
+                std::fs::write(dir.join("stat"), stat).unwrap();
+            }
+        };
+
+        // Only the current pid: the owned server may be stopped.
+        make(&proc_root, "100", Some(b"/usr/bin/tdeck\0"), None);
+        assert!(!other_tdeck_processes_in(&proc_root, 100));
+        assert!(!display_in_use_by_other_processes_in(&proc_root, ":0", 100));
+        assert!(should_stop_owned_server(":0", &proc_root, 100));
+
+        // Another tdeck process waiting to take over keeps the server alive
+        // even though it has no DISPLAY in its environment yet.
+        make(&proc_root, "200", Some(b"/usr/bin/tdeck\0"), Some("200 (tdeck) S 1"));
+        assert!(other_tdeck_processes_in(&proc_root, 100));
+        assert!(display_in_use_by_other_processes_in(&proc_root, ":0", 100));
+        assert!(!should_stop_owned_server(":0", &proc_root, 100));
+
+        // TUI process also counts; a zombie does not.
+        let tui_root = tmp.path().join("tui-proc");
+        make(&tui_root, "300", Some(b"/usr/bin/tdeck-tui\0"), None);
+        assert!(other_tdeck_processes_in(&tui_root, 100));
+        let zombie_root = tmp.path().join("zombie-tdeck-proc");
+        make(
+            &zombie_root,
+            "400",
+            Some(b"/usr/bin/tdeck\0"),
+            Some("400 (tdeck) Z 1 1"),
+        );
+        assert!(!other_tdeck_processes_in(&zombie_root, 100));
+        assert!(should_stop_owned_server(":0", &zombie_root, 100));
+    }
+
+    #[test]
+    fn stop_keeps_owned_server_alive_while_other_clients_use_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let other = proc_root.join("4242");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("environ"), b"FOO=1\0DISPLAY=:0\0").unwrap();
+
+        let sh = Path::new("/system/bin/sh");
+        if !sh.is_file() {
+            return;
+        }
+        let child = Command::new(sh)
+            .args(["-c", "exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut session = X11Session {
+            child: Some(child),
+            display: ":0".to_string(),
+            label: "termux-x11-extra",
+        };
+        let mut logs = Vec::new();
+        session.terminate_in(&proc_root, &mut |line| logs.push(line.to_string()));
+        assert_eq!(
+            logs,
+            vec!["keeping termux-x11-extra on :0 alive: other clients are still using it"]
+        );
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(alive, "owned server child must not be killed");
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        drop(session);
     }
 
     #[test]

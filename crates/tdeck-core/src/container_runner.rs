@@ -248,13 +248,11 @@ fn build_container_plan_for(
     let virtual_desktop = tool.is_none();
     match tool {
         None => {
+            // Launch only the virtual desktop. Trailing `explorer.exe` spawned
+            // extra overlapping legacy winefile windows; the desktop shell
+            // itself now provides the taskbar and file manager.
             args.push("explorer".to_string());
             args.push(format!("/desktop=TermuxDeck,{resolution}"));
-            // Without a shell command Wine's explorer exits immediately with
-            // status 0, which used to tear down wineserver/X11. Opening
-            // explorer.exe keeps the virtual desktop alive until the user
-            // closes it.
-            args.push("explorer.exe".to_string());
         }
         Some(tool) => {
             args.push(tool.command().to_string());
@@ -415,6 +413,10 @@ fn launch_container(
     log(&format!("exec: {}", plan.describe()));
     launch::log_session_env(&plan, log);
 
+    if tool.is_none() {
+        stop_previous_desktop_session(paths, &container, &runner_name, log);
+    }
+
     launch::initialize_prefix(&plan, log);
     if let Ok(runtime) = runners::resolve(paths, &effective_runner_name(&container, options)) {
         let linked = runners::ensure_syswow64_builtins(&runtime, &container.path);
@@ -423,6 +425,9 @@ fn launch_container(
                 "wow64: linked {linked} 32-bit Wine libraries into syswow64"
             ));
         }
+    }
+    if tool.is_none() {
+        populate_desktop_shortcuts(paths, &container, log);
     }
     let result = launch::execute(&plan, log);
     let result = match result {
@@ -449,6 +454,528 @@ fn file_manager_fallback(plan: &LaunchPlan) -> LaunchPlan {
         None => fallback.args.push("explorer.exe".to_string()),
     }
     fallback
+}
+
+/// Bound for `wineserver -k` during Desktop cleanup.
+const WINESERVER_KILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Bound for `wineserver -w` so a wedged server cannot hang a Desktop launch.
+const WINESERVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bound for waiting for another Desktop `tdeck` process to finish cleanup.
+const DESKTOP_HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Poll cadence while waiting for a previous Desktop `tdeck` to exit.
+const DESKTOP_HANDOFF_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+enum WineserverOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    Missing,
+    Failed(String),
+}
+
+fn run_wineserver_bounded(
+    program: &str,
+    base_args: &[String],
+    flag: &str,
+    prefix: &Path,
+    timeout: std::time::Duration,
+) -> WineserverOutcome {
+    let mut command = Command::new(program);
+    command
+        .args(base_args)
+        .arg(flag)
+        .env_clear()
+        .env("WINEPREFIX", prefix)
+        .env("WINEDEBUG", "-all")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return WineserverOutcome::Missing;
+        }
+        Err(err) => return WineserverOutcome::Failed(err.to_string()),
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return WineserverOutcome::Exited(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return WineserverOutcome::TimedOut;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return WineserverOutcome::Failed(err.to_string());
+            }
+        }
+    }
+}
+
+/// Stop any previous Wine session for `container` before opening its virtual
+/// desktop so Desktop launches never stack duplicate windows.
+///
+/// Runs the runner's own wrapped `wineserver -k` then `-w` (both bounded),
+/// falling back to prefix process cleanup when the command is unavailable,
+/// fails, times out, or leaves processes behind. Best effort: never fails.
+pub(crate) fn stop_previous_desktop_session(
+    paths: &DeckPaths,
+    container: &ContainerInfo,
+    runner_name: &str,
+    log: &mut dyn FnMut(&str),
+) {
+    stop_previous_desktop_session_with_timeouts(
+        paths,
+        container,
+        runner_name,
+        WINESERVER_KILL_TIMEOUT,
+        WINESERVER_WAIT_TIMEOUT,
+        DESKTOP_HANDOFF_TIMEOUT,
+        log,
+    );
+}
+
+fn stop_previous_desktop_session_with_timeouts(
+    paths: &DeckPaths,
+    container: &ContainerInfo,
+    runner_name: &str,
+    kill_timeout: std::time::Duration,
+    wait_timeout: std::time::Duration,
+    handoff_timeout: std::time::Duration,
+    log: &mut dyn FnMut(&str),
+) {
+    let mut needs_fallback = false;
+    match runners::resolve(paths, runner_name) {
+        Ok(runtime) => match runtime.wineserver_command() {
+            Some(parts) if !parts.is_empty() => {
+                let program = &parts[0];
+                let base_args = &parts[1..];
+                for (flag, timeout) in [("-k", kill_timeout), ("-w", wait_timeout)] {
+                    match run_wineserver_bounded(program, base_args, flag, &container.path, timeout)
+                    {
+                        WineserverOutcome::Exited(status) if status.success() => {}
+                        WineserverOutcome::Exited(status) => {
+                            log(&format!(
+                                "desktop cleanup: wineserver {flag} for '{}' exited with {status}",
+                                container.name
+                            ));
+                        }
+                        WineserverOutcome::TimedOut => {
+                            log(&format!(
+                                "desktop cleanup: wineserver {flag} for '{}' timed out after {}ms",
+                                container.name,
+                                timeout.as_millis()
+                            ));
+                            needs_fallback = true;
+                        }
+                        WineserverOutcome::Missing => {
+                            log("desktop cleanup: wineserver not found; killing prefix processes directly");
+                            needs_fallback = true;
+                        }
+                        WineserverOutcome::Failed(err) => {
+                            log(&format!(
+                                "desktop cleanup: wineserver {flag} failed for '{}': {err}",
+                                container.name
+                            ));
+                            needs_fallback = true;
+                        }
+                    }
+                }
+            }
+            _ => {
+                log("desktop cleanup: runner has no wineserver; killing prefix processes directly");
+                needs_fallback = true;
+            }
+        },
+        Err(err) => {
+            log(&format!(
+                "desktop cleanup: runner '{runner_name}' unavailable ({err}); killing prefix processes directly"
+            ));
+            needs_fallback = true;
+        }
+    }
+    if !needs_fallback {
+        let remaining = crate::telemetry::prefix_process_ids(&container.path);
+        if !remaining.is_empty() {
+            log(&format!(
+                "desktop cleanup: {} Wine process(es) still running; killing them",
+                remaining.len()
+            ));
+            needs_fallback = true;
+        }
+    }
+    if needs_fallback {
+        kill_prefix_processes(&container.path);
+        kill_cmdline_prefix_processes(&container.path);
+    }
+    wait_for_previous_desktop_processes_for(
+        &container.name,
+        Path::new("/proc"),
+        std::process::id(),
+        handoff_timeout,
+        log,
+    );
+}
+
+fn is_tdeck_executable_arg(arg: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(arg);
+    Path::new(text.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "tdeck")
+}
+
+/// Does a process argv describe `tdeck container desktop <container_name>`?
+///
+/// `args` includes argv0. Flags before the subcommand are allowed; a plain
+/// `tdeck tui` or `tdeck --gui-worker` does not match.
+pub(crate) fn cmdline_is_container_desktop_for(args: &[&[u8]], container_name: &str) -> bool {
+    let Some((argv0, rest)) = args.split_first() else {
+        return false;
+    };
+    if !is_tdeck_executable_arg(argv0) {
+        return false;
+    }
+    let name = container_name.as_bytes();
+    rest.windows(3)
+        .any(|window| window[0] == b"container" && window[1] == b"desktop" && window[2] == name)
+}
+
+/// Other live `tdeck` processes running `container desktop <container_name>`.
+pub(crate) fn other_desktop_tdeck_processes_in(
+    proc_root: &Path,
+    container_name: &str,
+    exclude_pid: u32,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        let dir = entry.path();
+        if process_dir_is_zombie(&dir) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(dir.join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<&[u8]> = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .collect();
+        if cmdline_is_container_desktop_for(&args, container_name) {
+            ids.push(pid);
+        }
+    }
+    ids.sort_unstable();
+    ids
+}
+
+fn process_dir_is_zombie(proc_pid_dir: &Path) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(proc_pid_dir.join("stat")) {
+        if let Some((_, rest)) = stat.rsplit_once(')') {
+            if let Some(state) = rest.trim_start().chars().next() {
+                return state == 'Z' || state == 'X';
+            }
+        }
+    }
+    if let Ok(status) = std::fs::read_to_string(proc_pid_dir.join("status")) {
+        for line in status.lines() {
+            if let Some(value) = line.strip_prefix("State:") {
+                return value
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|state| state == 'Z' || state == 'X');
+            }
+        }
+    }
+    false
+}
+
+/// Bounded wait for other Desktop `tdeck` processes (same container) to finish
+/// their cleanup and exit before this launch starts Wine in the shared prefix.
+fn wait_for_previous_desktop_processes_for(
+    container_name: &str,
+    proc_root: &Path,
+    exclude_pid: u32,
+    timeout: std::time::Duration,
+    log: &mut dyn FnMut(&str),
+) {
+    let initial = other_desktop_tdeck_processes_in(proc_root, container_name, exclude_pid);
+    if initial.is_empty() {
+        return;
+    }
+    let list = initial
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    log(&format!(
+        "waiting for previous Desktop tdeck process(es) {list} to exit"
+    ));
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = other_desktop_tdeck_processes_in(proc_root, container_name, exclude_pid);
+        if remaining.is_empty() {
+            log(&format!(
+                "previous Desktop tdeck process(es) exited after {}ms; continuing",
+                start.elapsed().as_millis()
+            ));
+            return;
+        }
+        if start.elapsed() >= timeout {
+            let list = remaining
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            log(&format!(
+                "warning: previous Desktop tdeck process(es) {list} still running after {}s; continuing",
+                timeout.as_secs()
+            ));
+            return;
+        }
+        std::thread::sleep(DESKTOP_HANDOFF_POLL.min(timeout.saturating_sub(start.elapsed())));
+    }
+}
+
+const DESKTOP_UTILITY_LAUNCHERS: [(&str, &str); 4] = [
+    ("Winecfg.bat", "winecfg.exe"),
+    ("Taskmgr.bat", "taskmgr.exe"),
+    ("CMD.bat", "cmd.exe"),
+    ("FileManager.bat", "winefile.exe"),
+];
+
+fn sanitize_launcher_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim()
+        .to_string()
+}
+
+fn sanitize_user_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        String::new()
+    } else {
+        trimmed
+    }
+}
+
+fn desktop_user_from_env() -> String {
+    ["USER", "LOGNAME"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| sanitize_user_component(&value))
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "xuser".to_string())
+}
+
+fn windows_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\\\""))
+}
+
+/// Map a host path to a Windows path for the container: files under
+/// `<container>/drive_c` become `C:\...`, everything else uses Wine's `Z:`
+/// drive (`/` -> `Z:\`).
+fn windows_path_for(container_path: &Path, path: &Path) -> String {
+    let drive_c = container_path.join("drive_c");
+    let (drive, rest) = match path.strip_prefix(&drive_c) {
+        Ok(rest) => ("C:", rest),
+        Err(_) => ("Z:", path.strip_prefix("/").unwrap_or(path)),
+    };
+    let mut parts = Vec::new();
+    for component in rest.components() {
+        if let std::path::Component::Normal(name) = component {
+            parts.push(name.to_string_lossy().to_string());
+        }
+    }
+    format!("{drive}\\{}", parts.join("\\"))
+}
+
+fn game_launcher_content(game: &crate::models::GameConfig, container_path: &Path) -> String {
+    let executable = game.executable_path(container_path);
+    let executable_win = windows_path_for(container_path, &executable);
+    let working_dir = game.resolved_working_dir(container_path);
+    let working_dir_win = windows_path_for(container_path, &working_dir);
+    let mut command = format!("start \"\" {}", windows_quote(&executable_win));
+    for arg in &game.args {
+        command.push(' ');
+        command.push_str(&windows_quote(arg));
+    }
+    format!(
+        "@echo off\r\ncd /d {}\r\n{command}\r\n",
+        windows_quote(&working_dir_win)
+    )
+}
+
+fn launcher_file_name(game: &crate::models::GameConfig, used: &mut BTreeSet<String>) -> String {
+    let title = sanitize_launcher_stem(&game.title);
+    let id = sanitize_launcher_stem(&game.id);
+    let base = if !title.is_empty() {
+        title
+    } else if !id.is_empty() {
+        id
+    } else {
+        "game".to_string()
+    };
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while used.contains(&candidate.to_ascii_lowercase()) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    used.insert(candidate.to_ascii_lowercase());
+    format!("{candidate}.bat")
+}
+
+/// Write clickable game launchers and Wine utilities into the container user's
+/// Desktop, Public Desktop and any existing non-Public user desktops. Never
+/// removes unrelated files; known `.bat` launchers are overwritten
+/// idempotently. Returns the number of game launchers.
+pub(crate) fn populate_desktop_shortcuts_with(
+    paths: &DeckPaths,
+    container: &ContainerInfo,
+    raw_user: &str,
+    log: &mut dyn FnMut(&str),
+) -> usize {
+    let user = {
+        let sanitized = sanitize_user_component(raw_user);
+        if sanitized.is_empty() {
+            "xuser".to_string()
+        } else {
+            sanitized
+        }
+    };
+    let users_dir = container.path.join("drive_c/users");
+    let user_desktop = users_dir.join(&user).join("Desktop");
+    let public_desktop = users_dir.join("Public").join("Desktop");
+    let mut desktops = vec![user_desktop.clone()];
+    if public_desktop != user_desktop {
+        desktops.push(public_desktop.clone());
+    }
+    if let Ok(entries) = std::fs::read_dir(&users_dir) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        for name in names {
+            if name == "Public" || name == user {
+                continue;
+            }
+            let desktop = users_dir.join(&name).join("Desktop");
+            if !desktops.contains(&desktop) {
+                desktops.push(desktop);
+            }
+        }
+    }
+    let mut live_desktops = Vec::new();
+    for desktop in desktops {
+        match std::fs::create_dir_all(&desktop) {
+            Ok(()) => live_desktops.push(desktop),
+            Err(err) => log(&format!(
+                "desktop shortcuts: cannot create {}: {err}",
+                desktop.display()
+            )),
+        }
+    }
+    if live_desktops.is_empty() {
+        return 0;
+    }
+
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut used = BTreeSet::new();
+    for (name, command) in DESKTOP_UTILITY_LAUNCHERS {
+        used.insert(name.trim_end_matches(".bat").to_ascii_lowercase());
+        files.push((
+            name.to_string(),
+            format!("@echo off\r\nstart \"\" {command}\r\n"),
+        ));
+    }
+    let games = match crate::config::load_games(&paths.games_dir()) {
+        Ok(games) => games,
+        Err(err) => {
+            log(&format!("desktop shortcuts: could not load games: {err}"));
+            Vec::new()
+        }
+    };
+    for game in &games {
+        let file_name = launcher_file_name(game, &mut used);
+        files.push((file_name, game_launcher_content(game, &container.path)));
+    }
+
+    for desktop in &live_desktops {
+        for (name, content) in &files {
+            let target = desktop.join(name);
+            if let Err(err) = std::fs::write(&target, content.as_bytes()) {
+                log(&format!(
+                    "desktop shortcuts: cannot write {}: {err}",
+                    target.display()
+                ));
+            }
+        }
+    }
+
+    log(&format!(
+        "desktop shortcuts: {} game(s) + {} utilities -> drive_c/users/{user}/Desktop, Public/Desktop",
+        games.len(),
+        DESKTOP_UTILITY_LAUNCHERS.len()
+    ));
+    games.len()
+}
+
+fn populate_desktop_shortcuts(
+    paths: &DeckPaths,
+    container: &ContainerInfo,
+    log: &mut dyn FnMut(&str),
+) -> usize {
+    let user = desktop_user_from_env();
+    populate_desktop_shortcuts_with(paths, container, &user, log)
 }
 
 /// Open the container's virtual desktop.
@@ -1080,7 +1607,8 @@ mod tests {
         .unwrap();
         assert_eq!(plan.args[0], "explorer");
         assert_eq!(plan.args[1], "/desktop=TermuxDeck,1920x1080");
-        assert_eq!(plan.args.last().map(String::as_str), Some("explorer.exe"));
+        assert_eq!(plan.args.len(), 2);
+        assert!(!plan.args.iter().any(|arg| arg == "explorer.exe"));
         assert!(plan.virtual_desktop);
         assert_eq!(plan.cwd, paths.containers_dir().join("direct"));
         assert_eq!(plan.env["BOX64_DYNAREC_BIGBLOCK"], "3");
@@ -1517,7 +2045,10 @@ mod tests {
             &options,
         )
         .unwrap();
+        assert_eq!(plan.args[0], "explorer");
         assert_eq!(plan.args[1], "/desktop=TermuxDeck,800x600");
+        assert_eq!(plan.args.len(), 2);
+        assert!(!plan.args.iter().any(|arg| arg == "explorer.exe"));
 
         let invalid = ContainerLaunchOptions {
             resolution: Some("nope".into()),
@@ -1884,5 +2415,342 @@ mod tests {
             effective_resolution_with(&options, &with_default, &detect),
             "800x600"
         );
+    }
+
+    fn fake_exec_runner(paths: &DeckPaths, name: &str, wineserver_script: &str) {
+        let dir = paths.runners_dir().join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/wine"), b"#!/bin/sh\n").unwrap();
+        let wineserver = dir.join("bin/wineserver");
+        fs::write(&wineserver, wineserver_script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&wineserver).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&wineserver, permissions).unwrap();
+    }
+
+    #[test]
+    fn desktop_cleanup_runs_wrapped_wineserver_kill_then_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let container = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let log_path = tmp.path().join("wineserver.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$WINEPREFIX\" \"$WINEDEBUG\" >> '{}'\n",
+            log_path.display()
+        );
+        fake_exec_runner(&paths, "proton-wine", &script);
+
+        let mut logs = Vec::new();
+        stop_previous_desktop_session(&paths, &container, "proton-wine", &mut |line| {
+            logs.push(line.to_string())
+        });
+
+        let text = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                format!("-k|{}|-all", container.path.display()),
+                format!("-w|{}|-all", container.path.display()),
+            ]
+        );
+    }
+
+    #[test]
+    fn desktop_cleanup_bounds_a_hung_wineserver_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let container = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let script = "#!/bin/sh\nif [ \"$1\" = \"-w\" ]; then sleep 5; fi\n";
+        fake_exec_runner(&paths, "proton-wine", script);
+
+        let started = Instant::now();
+        let mut logs = Vec::new();
+        stop_previous_desktop_session_with_timeouts(
+            &paths,
+            &container,
+            "proton-wine",
+            Duration::from_millis(500),
+            Duration::from_millis(150),
+            Duration::from_millis(100),
+            &mut |line| logs.push(line.to_string()),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wineserver -w should be bounded"
+        );
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("wineserver -w") && line.contains("timed out")));
+    }
+
+    #[test]
+    fn desktop_cleanup_missing_runner_is_best_effort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let container = create_container(&paths, "direct", WineArch::Win64).unwrap();
+        let mut logs = Vec::new();
+        stop_previous_desktop_session(&paths, &container, "no-such-runner", &mut |line| {
+            logs.push(line.to_string())
+        });
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("unavailable") && line.contains("killing prefix")));
+    }
+
+    #[test]
+    fn windows_path_maps_drive_c_and_z() {
+        let container = Path::new("/deck/containers/direct");
+        assert_eq!(
+            windows_path_for(container, &container.join("drive_c/Games/App/game.exe")),
+            "C:\\Games\\App\\game.exe"
+        );
+        assert_eq!(
+            windows_path_for(container, Path::new("/sdcard/Download/My App/setup.exe")),
+            "Z:\\sdcard\\Download\\My App\\setup.exe"
+        );
+        assert_eq!(windows_path_for(container, &container.join("drive_c")), "C:\\");
+    }
+
+    #[test]
+    fn launcher_stems_are_sanitized() {
+        assert_eq!(sanitize_launcher_stem("My: Game?"), "My_ Game_");
+        assert_eq!(sanitize_launcher_stem(" a/b\\c*d\"e<f>g|h "), "a_b_c_d_e_f_g_h");
+        assert_eq!(sanitize_launcher_stem("trailing... "), "trailing");
+        assert_eq!(sanitize_launcher_stem(":?*"), "___");
+    }
+
+    #[test]
+    fn desktop_shortcuts_are_populated_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DeckPaths::new(tmp.path().join("deck"));
+        paths.ensure_layout().unwrap();
+        let container = create_container(&paths, "direct", WineArch::Win64).unwrap();
+
+        let mut internal = crate::models::GameConfig::sample("game-one");
+        internal.title = "My: Game?".to_string();
+        internal.executable = "C:/Games/My Game/game.exe".to_string();
+        internal.args = vec!["-windowed".into(), "--foo bar".into()];
+        internal.container = "direct".to_string();
+        crate::config::save_game(&paths.games_dir(), &internal).unwrap();
+
+        let mut external = crate::models::GameConfig::sample("external");
+        external.title = "Same".to_string();
+        external.executable = "/sdcard/Download/Setup Folder/setup.exe".to_string();
+        external.args = vec!["/quiet".into()];
+        external.container = "direct".to_string();
+        crate::config::save_game(&paths.games_dir(), &external).unwrap();
+
+        let mut duplicate = crate::models::GameConfig::sample("other");
+        duplicate.title = "Same".to_string();
+        duplicate.executable = "C:/Games/other.exe".to_string();
+        duplicate.container = "direct".to_string();
+        crate::config::save_game(&paths.games_dir(), &duplicate).unwrap();
+
+        // Pre-existing user dirs and unrelated files must be kept.
+        let users = container.path.join("drive_c/users");
+        let existing_user_desktop = users.join("steamuser/Desktop");
+        fs::create_dir_all(&existing_user_desktop).unwrap();
+        let user_desktop = users.join("xuser/Desktop");
+        fs::create_dir_all(&user_desktop).unwrap();
+        fs::write(user_desktop.join("keep.txt"), b"mine").unwrap();
+
+        let mut logs = Vec::new();
+        let count =
+            populate_desktop_shortcuts_with(&paths, &container, "xuser", &mut |line| {
+                logs.push(line.to_string())
+            });
+        assert_eq!(count, 3);
+        assert!(logs.iter().any(|line| line
+            == "desktop shortcuts: 3 game(s) + 4 utilities -> drive_c/users/xuser/Desktop, Public/Desktop"));
+
+        for desktop in [
+            user_desktop.clone(),
+            users.join("Public/Desktop"),
+            existing_user_desktop.clone(),
+        ] {
+            for utility in ["Winecfg.bat", "Taskmgr.bat", "CMD.bat", "FileManager.bat"] {
+                let path = desktop.join(utility);
+                assert!(path.is_file(), "missing {}", path.display());
+                let content = fs::read_to_string(&path).unwrap();
+                assert!(content.starts_with("@echo off\r\n"));
+                assert!(content.contains("start \"\" "));
+                assert!(content.contains(".exe"));
+            }
+            assert!(desktop.join("My_ Game_.bat").is_file());
+            assert!(desktop.join("Same.bat").is_file());
+            assert!(desktop.join("Same_2.bat").is_file());
+        }
+
+        let internal_bat = fs::read_to_string(user_desktop.join("My_ Game_.bat")).unwrap();
+        assert!(internal_bat.contains("@echo off\r\n"));
+        assert!(internal_bat.contains("cd /d \"C:\\Games\\My Game\"\r\n"));
+        assert!(internal_bat.contains(
+            "start \"\" \"C:\\Games\\My Game\\game.exe\" \"-windowed\" \"--foo bar\"\r\n"
+        ));
+        let external_bat = fs::read_to_string(user_desktop.join("Same.bat")).unwrap();
+        assert!(external_bat.contains("cd /d \"Z:\\sdcard\\Download\\Setup Folder\"\r\n"));
+        assert!(external_bat.contains(
+            "start \"\" \"Z:\\sdcard\\Download\\Setup Folder\\setup.exe\" \"/quiet\"\r\n"
+        ));
+        assert_eq!(fs::read(user_desktop.join("keep.txt")).unwrap(), b"mine");
+        let utility_content = fs::read_to_string(user_desktop.join("Winecfg.bat")).unwrap();
+        assert_eq!(utility_content, "@echo off\r\nstart \"\" winecfg.exe\r\n");
+
+        // Second call: same files, same content, no duplicates.
+        fs::write(user_desktop.join("unrelated.txt"), b"stay").unwrap();
+        let mut entries_before: Vec<String> = fs::read_dir(&user_desktop)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        entries_before.sort();
+        let second =
+            populate_desktop_shortcuts_with(&paths, &container, "xuser", &mut |_| {});
+        assert_eq!(second, 3);
+        let mut entries_after: Vec<String> = fs::read_dir(&user_desktop)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        entries_after.sort();
+        assert_eq!(entries_before, entries_after);
+        assert_eq!(
+            fs::read_to_string(user_desktop.join("My_ Game_.bat")).unwrap(),
+            internal_bat
+        );
+        assert!(user_desktop.join("unrelated.txt").is_file());
+    }
+
+    #[test]
+    fn container_desktop_cmdline_matching_is_exact_and_ordered() {
+        let name = "Desktop";
+        assert!(cmdline_is_container_desktop_for(
+            &[
+                b"/data/data/com.termux/files/usr/bin/tdeck",
+                b"container",
+                b"desktop",
+                b"Desktop",
+            ],
+            name
+        ));
+        assert!(cmdline_is_container_desktop_for(
+            &[
+                b"tdeck",
+                b"--root",
+                b"/tmp/deck",
+                b"container",
+                b"desktop",
+                b"Desktop",
+                b"--runner",
+                b"fast",
+            ],
+            name
+        ));
+        assert!(!cmdline_is_container_desktop_for(
+            &[b"tdeck", b"container", b"desktop", b"Other"],
+            name
+        ));
+        assert!(!cmdline_is_container_desktop_for(
+            &[b"tdeck", b"container", b"desktop", b"desktop"],
+            name
+        ));
+        assert!(!cmdline_is_container_desktop_for(
+            &[b"tdeck", b"container", b"tool", b"Desktop", b"cmd"],
+            name
+        ));
+        assert!(!cmdline_is_container_desktop_for(
+            &[b"tdeck", b"tui"],
+            name
+        ));
+        assert!(!cmdline_is_container_desktop_for(
+            &[b"tdeck", b"--gui-worker"],
+            name
+        ));
+        assert!(!cmdline_is_container_desktop_for(
+            &[b"/usr/bin/bash", b"container", b"desktop", b"Desktop"],
+            name
+        ));
+    }
+
+    #[test]
+    fn fake_proc_finds_other_desktop_tdeck_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let make = |pid: &str, cmdline: &[u8], stat: Option<&str>| {
+            let dir = proc_root.join(pid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cmdline"), cmdline).unwrap();
+            if let Some(stat) = stat {
+                fs::write(dir.join("stat"), stat).unwrap();
+            }
+        };
+        make("100", b"/usr/bin/tdeck\0container\0desktop\0Desktop\0", None);
+        make("200", b"/usr/bin/tdeck\0container\0desktop\0Desktop\0", None);
+        make("201", b"tdeck\0container\0desktop\0Desktop\0--gui-worker\0", None);
+        make("300", b"/usr/bin/tdeck\0container\0desktop\0Other\0", None);
+        make("400", b"/usr/bin/tdeck\0tui\0", None);
+        make("500", b"/usr/bin/tdeck\0--gui-worker\0", None);
+        make(
+            "600",
+            b"/usr/bin/tdeck\0container\0desktop\0Desktop\0",
+            Some("600 (tdeck) Z 1 1"),
+        );
+        make("700", b"/usr/bin/wine\0container\0desktop\0Desktop\0", None);
+
+        assert_eq!(
+            other_desktop_tdeck_processes_in(&proc_root, "Desktop", 100),
+            vec![200, 201]
+        );
+        assert!(other_desktop_tdeck_processes_in(&proc_root, "Other", 100).contains(&300));
+        assert!(other_desktop_tdeck_processes_in(&proc_root, "Desktop", 100)
+            .iter()
+            .all(|pid| *pid != 100));
+    }
+
+    #[test]
+    fn desktop_handoff_wait_is_bounded_and_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let pid_dir = proc_root.join("777");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::write(
+            pid_dir.join("cmdline"),
+            b"/usr/bin/tdeck\0container\0desktop\0Desktop\0",
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let mut logs = Vec::new();
+        wait_for_previous_desktop_processes_for(
+            "Desktop",
+            &proc_root,
+            100,
+            Duration::from_millis(150),
+            &mut |line| logs.push(line.to_string()),
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(logs.iter().any(|line| {
+            line == "waiting for previous Desktop tdeck process(es) 777 to exit"
+        }));
+        assert!(logs.iter().any(|line| {
+            line.starts_with("warning: previous Desktop tdeck process(es) 777 still running")
+                && line.ends_with("; continuing")
+        }));
+
+        // Different container or only current pid returns immediately.
+        let mut quiet_logs = Vec::new();
+        wait_for_previous_desktop_processes_for(
+            "Other",
+            &proc_root,
+            100,
+            Duration::from_millis(150),
+            &mut |line| quiet_logs.push(line.to_string()),
+        );
+        assert!(quiet_logs.is_empty());
     }
 }

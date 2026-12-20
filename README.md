@@ -745,8 +745,23 @@ tdeck container desktop <name>
 server is adopted as-is; only a server TermuxDeck started is stopped after the
 launch.
 
-A container desktop still starts `explorer /desktop=TermuxDeck,<resolution>
-explorer.exe`, so its shell stays alive until the user closes the window. The
+Live `:N` across all socket candidates is reused without spawning a duplicate:
+stale `$PREFIX/tmp/.XN-lock` / `.X11-unix/XN` dead files are removed before start,
+and shared owned `:0` stays alive while other clients or tdeck processes are using
+it. Live-verified: no more `exit status: 1` on second `termux-x11-extra :0 -ac`.
+
+A container desktop starts `explorer /desktop=TermuxDeck,<resolution>` without
+the redundant `explorer.exe` — the desktop shell itself provides the taskbar and
+file manager, giving a single clean virtual desktop (no overlapping legacy
+`winefile` windows). Before starting it, TermuxDeck stops any previous Wine
+session for that container (`wineserver -k` then `-w`, with a bounded
+prefix-process cleanup fallback) and waits up to 15 seconds for other live
+`tdeck container desktop <name>` processes to exit so double launches never
+stack windows. It populates `drive_c/users/<user>/Desktop/` and
+`drive_c/users/Public/Desktop/` (plus existing user desktop folders) with CRLF
+`.bat` launchers for every configured game (mapped to `C:\...` or `Z:\...`) and
+the utilities `Winecfg.bat`, `Taskmgr.bat`, `CMD.bat` and `FileManager.bat`, so
+the desktop icons launch games and tools. The
 container desktop resolution is auto-detected with `wm size` when neither the
 launch nor the container specifies one: it prefers `Override size`, then
 `Physical size`, normalizes to `max(w,h)xmin(w,h)` and falls back to `1600x720`.
@@ -1232,10 +1247,11 @@ ever installed into `$PREFIX/lib`.
   `container_runner`; from a terminal session they start the selected
   Termux:X11 client automatically, adopt a live X11 server as-is, and fail with
   installation guidance when no client is installed. The desktop runs
-  `explorer /desktop=... explorer.exe`; tools open as normal windows, then
-  TermuxDeck waits for `wineserver -w` up to 60 seconds and sends `wineserver -k`.
-  A `Not connected` canvas usually means the X11 client and server disagree
-  about `$PREFIX/tmp` or the Android activity is not running.
+  `explorer /desktop=TermuxDeck,<resolution>` (without trailing `explorer.exe`);
+  tools open as normal windows, then TermuxDeck waits for `wineserver -w` up to
+  60 seconds and sends `wineserver -k`. A `Not connected` canvas usually means the
+  X11 client and server disagree about `$PREFIX/tmp` or the Android activity is
+  not running.
 * **Ad-hoc `.exe` says `executable not found`** — the path did not resolve. Pass
   an absolute host path such as `/sdcard/Download/game.exe`, a `C:/...` path
   inside the container's `drive_c`, or a path relative to the current directory.

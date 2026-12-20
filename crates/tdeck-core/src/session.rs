@@ -180,6 +180,9 @@ pub fn parse_display_number(display: &str) -> Option<u32> {
 }
 
 /// Find the X11 socket for a display, preferring the runtime directory.
+///
+/// A live candidate wins over a stale file left in an earlier location, so a
+/// stale runtime socket cannot hide a live server in `$PREFIX/tmp`.
 pub fn x11_socket_path(runtime: &Path, display: &str) -> Option<PathBuf> {
     let number = parse_display_number(display.trim())?;
     let name = format!("X{number}");
@@ -188,6 +191,9 @@ pub fn x11_socket_path(runtime: &Path, display: &str) -> Option<PathBuf> {
         prefix_dir().join("tmp/.X11-unix").join(&name),
         PathBuf::from("/tmp/.X11-unix").join(&name),
     ];
+    if let Some(live) = candidates.iter().find(|candidate| socket_is_alive(candidate)) {
+        return Some(live.clone());
+    }
     for candidate in candidates {
         if candidate.exists() {
             return Some(candidate);
@@ -225,10 +231,21 @@ pub fn wait_for_socket(path: &Path, timeout: Duration) -> bool {
 }
 
 /// Is a termux-x11 server for `display` already running?
+///
+/// Every conventional socket location is checked so a stale first candidate
+/// cannot hide a live server in `$PREFIX/tmp/.X11-unix` or `/tmp`.
 pub fn termux_x11_alive(runtime: &Path, display: &str) -> bool {
-    x11_socket_path(runtime, display)
-        .map(|socket| socket_is_alive(&socket))
-        .unwrap_or(false)
+    let Some(number) = parse_display_number(display.trim()) else {
+        return false;
+    };
+    let name = format!("X{number}");
+    [
+        runtime.join(".X11-unix").join(&name),
+        prefix_dir().join("tmp/.X11-unix").join(&name),
+        PathBuf::from("/tmp/.X11-unix").join(&name),
+    ]
+    .iter()
+    .any(|socket| socket_is_alive(socket))
 }
 
 #[cfg(test)]
